@@ -1,7 +1,8 @@
 # Yopo
 
 Yopo é um analisador defensivo e local para AppleScript/`osascript` ofuscado.
-Ele não executa amostras, subprocessos, rede ou automações macOS.
+A análise não executa amostras, subprocessos ou automações macOS. A rede é
+usada somente pelos comandos opcionais do MalwareBazaar.
 
 O nome evoca a ideia de enxergar através da cortina da ofuscação.
 
@@ -10,10 +11,46 @@ O nome evoca a ideia de enxergar através da cortina da ofuscação.
 ```sh
 npm install
 npm run build
-npm exec -- yopo analyze fixtures/obfuscated-shell.applescript --format json
+npm exec --workspace @yopo/cli -- yopo analyze fixtures/obfuscated-shell.applescript --format json
 ```
 
 Use `--format markdown` para um relatório legível e `--output report.json`
 para salvar a saída. Conteúdo decodificado continua não confiável.
 
 Scripts compilados `.scpt` e `.scptd` não são suportados nesta versão.
+
+## Interface web local
+
+```sh
+npm exec --workspace @yopo/cli -- yopo web
+```
+
+Abra o endereço mostrado pelo comando (por padrão, `http://127.0.0.1:8787`).
+Use `--port 9000` para outra porta. Cole um script ou abra um arquivo de texto
+AppleScript. A página usa o mesmo motor de análise do CLI, escuta apenas em
+`127.0.0.1` e não executa o código enviado.
+
+## MalwareBazaar
+
+Configure a variável de ambiente `MALWAREBAZAAR_API_KEY` com sua chave de API.
+Depois consulte um hash SHA-256:
+
+```sh
+npm exec --workspace @yopo/cli -- yopo bazaar info <sha256>
+```
+
+Para baixar o ZIP protegido por senha, escolha explicitamente um diretório de
+quarentena já existente, fora do repositório:
+
+```sh
+mkdir -m 700 /tmp/yopo-quarantine
+npm exec --workspace @yopo/cli -- yopo bazaar fetch <sha256> --dir /tmp/yopo-quarantine
+```
+
+O Yopo valida a estrutura do ZIP e seus indicadores de criptografia AES-128,
+depois salva `<sha256>.zip` com permissão `0600`, sem extrair nem sobrescrever
+arquivos. Ele não verifica o conteúdo criptografado. A resposta informa também
+o SHA-256 do **arquivo ZIP**; ele é diferente
+do hash da amostra contida nele. Downloads podem conter malware real: mantenha
+os arquivos em ambiente controlado. A API do MalwareBazaar exige `Auth-Key` e
+aplica limites de uso e download.

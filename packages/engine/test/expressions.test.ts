@@ -22,3 +22,14 @@ test("retains malformed or dynamic expressions as unresolved", () => {
   assert.equal(evaluateExpression('"zz" as hex', span).resolved, false);
   assert.equal(evaluateExpression("do shell script x", span).resolved, false);
 });
+
+test("decodes a long string id without exhausting the call stack", () => {
+  const input = `string id {${Array(160_000).fill("65").join(",")}}`;
+  const result = evaluateExpression(input, span);
+  assert.equal(result.value, "A".repeat(160_000));
+});
+
+test("treats deeply nested arithmetic as unresolved without throwing", () => {
+  const input = `${"(".repeat(10_000)}1${")".repeat(10_000)}`;
+  assert.equal(evaluateExpression(input, span).resolved, false);
+});

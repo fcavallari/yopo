@@ -1,13 +1,8 @@
-import type { Indicator, SourceSpan } from "./types.js";
-
-const spanFor = (text: string, offset: number, length: number): SourceSpan => {
-  const before = text.slice(0, offset).split("\n");
-  const start = { offset, line: before.length, column: before.at(-1)!.length + 1 };
-  const end = { offset: offset + length, line: start.line, column: start.column + length };
-  return { start, end };
-};
+import type { Indicator } from "./types.js";
+import { createSpanLocator } from "./positions.js";
 
 export function extractIndicators(text: string, sourceKind: "original" | "decoded"): Indicator[] {
+  const span = createSpanLocator(text);
   const patterns: Array<[Indicator["type"], RegExp]> = [
     ["url", /https?:\/\/[^\s"']+/g],
     ["domain", /\b(?:[a-z0-9-]+\.)+[a-z]{2,}\b/gi],
@@ -18,7 +13,7 @@ export function extractIndicators(text: string, sourceKind: "original" | "decode
   const output: Indicator[] = [];
   for (const [type, pattern] of patterns) for (const match of text.matchAll(pattern)) {
     const value = match[0];
-    output.push({ type, value, evidence: value, span: spanFor(text, match.index!, value.length), sourceKind });
+    output.push({ type, value, evidence: value, span: span(match.index!, match.index! + value.length), sourceKind });
   }
   return output;
 }
