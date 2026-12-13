@@ -1,0 +1,7 @@
+{
+  "name": "@yopo/engine",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": "./dist/analyze.js",
+  "scripts": { "test": "tsx --test test/*.test.ts" }
+}
