@@ -25,7 +25,13 @@ function scalar(source: string): string | number | undefined {
   const ascii = text.match(/^ASCII\s+character\s+(\d+)$/i);
   if (ascii) { const n = Number(ascii[1]); return n >= 0 && n <= 127 ? String.fromCharCode(n) : undefined; }
   const ids = text.match(/^string\s+id\s+\{([\d\s,]+)\}$/i);
-  if (ids) { const values = ids[1].split(",").map(Number); return values.every(n => Number.isInteger(n) && n >= 0 && n <= 0x10ffff) ? String.fromCodePoint(...values) : undefined; }
+  if (ids) {
+    const values = ids[1].split(",").map(Number);
+    if (!values.every(n => Number.isInteger(n) && n >= 0 && n <= 0x10ffff)) return undefined;
+    const pieces: string[] = [];
+    for (let index = 0; index < values.length; index += 8192) pieces.push(String.fromCodePoint(...values.slice(index, index + 8192)));
+    return pieces.join("");
+  }
   const hex = text.match(/^"([0-9a-fA-F]+)"\s+as\s+hex$/i);
   if (hex && hex[1].length % 2 === 0) { try { return new TextDecoder("utf-8", { fatal: true }).decode(Buffer.from(hex[1], "hex")); } catch { return undefined; } }
   const b64 = text.match(/^base64\s+"([^"]*)"$/i);
@@ -36,9 +42,17 @@ function scalar(source: string): string | number | undefined {
     const tokens = text.match(/\d+(?:\.\d+)?|[()+*/-]/g);
     if (!tokens || tokens.join("") !== text.replace(/\s/g, "")) return undefined;
     let index = 0;
+    let nesting = 0;
     const primary = (): number | undefined => {
       const token = tokens[index++];
-      if (token === "(") { const value = sum(); if (tokens[index++] !== ")") return undefined; return value; }
+      if (token === "(") {
+        if (nesting >= 100) return undefined;
+        nesting++;
+        const value = sum();
+        nesting--;
+        if (tokens[index++] !== ")") return undefined;
+        return value;
+      }
       return token && /^\d/.test(token) ? Number(token) : undefined;
     };
     const product = (): number | undefined => { let value = primary(); while (value !== undefined && /[*/]/.test(tokens[index] ?? "")) { const op = tokens[index++]; const rhs = primary(); if (rhs === undefined || (op === "/" && rhs === 0)) return undefined; value = op === "*" ? value * rhs : value / rhs; } return value; };

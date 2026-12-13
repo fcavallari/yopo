@@ -36,3 +36,11 @@ test("uses a base64-named variable in a concatenation", () => {
   const result = transformSource('set base64 to "curl"\nset cmd to base64 & " https://x.test"\ndo shell script cmd');
   assert.match(result.text, /do shell script "curl https:\/\/x\.test"/);
 });
+
+test("stops variable expansion before reconstructed text becomes huge", () => {
+  const source = `set a to "${"x".repeat(10_000)}"\nset b to ${Array(120).fill("a").join(" & ")}`;
+  const result = transformSource(source);
+  assert.equal(result.partial, true);
+  assert.ok(result.diagnostics.some(item => item.code === "MAX_TRANSFORM_SIZE"));
+  assert.ok(result.text.length < 100_000);
+});
