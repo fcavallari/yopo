@@ -33,3 +33,15 @@ test("treats deeply nested arithmetic as unresolved without throwing", () => {
   const input = `${"(".repeat(10_000)}1${")".repeat(10_000)}`;
   assert.equal(evaluateExpression(input, span).resolved, false);
 });
+
+test("decodes nested parenthesized character concatenations", () => {
+  const result = evaluateExpression('((character id 99) & (ASCII character 97) & "t ")', span);
+  assert.equal(result.value, "cat ");
+  assert.equal(evaluateExpression('(string id {109, 107}) & "dir"', span).value, "mkdir");
+});
+
+test("keeps quoted ampersands and rejects dynamic operands", () => {
+  assert.equal(evaluateExpression('"a&b" & (character id 99)', span).value, "a&bc");
+  assert.equal(evaluateExpression('(character id 99) & target', span).resolved, false);
+  assert.equal(evaluateExpression(`${"(".repeat(40)}character id 99${")".repeat(40)}`, span).resolved, false);
+});

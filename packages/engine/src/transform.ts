@@ -1,4 +1,5 @@
 import { evaluateExpression } from "./expressions.js";
+import { findStaticFragments } from "./fragments.js";
 import { createSpanLocator } from "./positions.js";
 import type { Diagnostic, Transformation } from "./types.js";
 
@@ -6,6 +7,37 @@ export interface TransformResult { text: string; transformations: Transformation
 const maxExpandedChars = 500_000;
 const maxTotalExpandedChars = 2_000_000;
 class ExpansionLimit extends Error {}
+
+function stripShellTrivia(argument: string): string {
+  let text = ""; let quoted = false; let escaped = false;
+  for (let index = 0; index < argument.length; index++) {
+    const char = argument[index];
+    if (quoted) {
+      text += char;
+      if (char === '"' && !escaped) quoted = false;
+      escaped = char === "\\" && !escaped;
+      if (char !== "\\") escaped = false;
+    } else if (char === '"') { quoted = true; text += char; }
+    else if (char === "(" && argument[index + 1] === "*") {
+      let depth = 1; index += 2;
+      while (index < argument.length && depth > 0) {
+        if (argument[index] === "(" && argument[index + 1] === "*") { depth++; index += 2; }
+        else if (argument[index] === "*" && argument[index + 1] === ")") { depth--; index += 2; }
+        else index++;
+      }
+      if (depth > 0) { text += "(*"; break; }
+      text += " "; index--;
+    }
+    else if (char === "#" || (char === "-" && argument[index + 1] === "-")) {
+      while (index < argument.length && argument[index] !== "\n") index++;
+      text += "\n";
+    } else if (char === "¬" && /^[\t ]*\r?\n/.test(argument.slice(index + 1))) {
+      const continuation = /^[\t ]*\r?\n/.exec(argument.slice(index + 1))![0];
+      index += continuation.length;
+    } else text += char;
+  }
+  return text.replace(/\s+with\s+administrator\s+privileges\s*$/i, "");
+}
 
 function quote(value: string | number): string { return `"${String(value).replace(/\\/g, "\\\\").replace(/"/g, "\\\"")}"`; }
 function syntaxKeyword(expression: string, token: string, at: number): boolean {
@@ -67,6 +99,8 @@ export function transformSource(source: string, maxDepth = 3): TransformResult {
   const replacements: Array<{ start: number; end: number; value: string }> = [];
   let totalExpandedChars = 0;
   const lines = source.split(/\n/); let offset = 0;
+  const lineStarts = [0];
+  for (let index = 0; index < lines.length - 1; index++) lineStarts.push(lineStarts[index] + lines[index].length + 1);
   for (const line of lines) {
     const match = line.match(/^\s*set\s+([A-Za-z_]\w*)\s+to\s+(.+)$/i);
     if (match) {
@@ -109,10 +143,73 @@ export function transformSource(source: string, maxDepth = 3): TransformResult {
           transformations.push({ technique: "variable-propagation", original: shell[2], decoded, sourceSpan: itemSpan, depth: stored.depth });
           replacements.push({ start, end: start + shell[2].length, value: replacement });
         }
+      } else {
+        const literalShell = line.match(/^(\s*do\s+shell\s+script\s+)(.+)$/i);
+        if (literalShell) {
+          const expression = literalShell[2];
+          const start = offset + literalShell[1].length;
+          const result = evaluateExpression(expression, span(start, start + expression.length));
+          if (result.resolved && result.value !== undefined) {
+            const replacement = quote(result.value);
+            const decoded = String(result.value);
+            if (replacement !== expression) {
+              if (maxDepth < 1) diagnostics.push({ code: "MAX_TRANSFORM_DEPTH", message: `Maximum transformation depth (${maxDepth}) reached`, span: result.span });
+              else if (decoded.length > maxExpandedChars || totalExpandedChars + decoded.length + replacement.length > maxTotalExpandedChars) diagnostics.push({ code: "MAX_TRANSFORM_SIZE", message: "Maximum reconstructed size reached", span: result.span });
+              else {
+                totalExpandedChars += decoded.length + replacement.length;
+                transformations.push({ technique: result.technique ?? "literal", original: expression, decoded, sourceSpan: result.span, depth: 1 });
+                replacements.push({ start, end: start + expression.length, value: replacement });
+              }
+            }
+          }
+        }
       }
     }
     offset += line.length + 1;
   }
-  let text = source; for (const item of replacements.sort((a, b) => b.start - a.start)) text = text.slice(0, item.start) + item.value + text.slice(item.end);
+  const reportedShellArguments = new Set<number>();
+  const checkedStatementStarts = new Set<number>();
+  for (const fragment of findStaticFragments(source, replacements)) {
+    const decoded = String(fragment.value);
+    const itemSpan = span(fragment.start, fragment.end);
+    if (maxDepth < 1) {
+      diagnostics.push({ code: "MAX_TRANSFORM_DEPTH", message: `Maximum transformation depth (${maxDepth}) reached`, span: itemSpan });
+      continue;
+    }
+    const replacement = /[A-Za-z0-9_]/.test(source[fragment.start - 1] ?? "") ? `(${quote(fragment.value)})` : quote(fragment.value);
+    if (decoded.length > maxExpandedChars || totalExpandedChars + decoded.length + replacement.length > maxTotalExpandedChars) {
+      diagnostics.push({ code: "MAX_TRANSFORM_SIZE", message: "Maximum reconstructed size reached", span: itemSpan });
+      continue;
+    }
+    totalExpandedChars += decoded.length + replacement.length;
+    transformations.push({ technique: "static-fragment", original: source.slice(fragment.start, fragment.end), decoded, sourceSpan: itemSpan, depth: 1 });
+    replacements.push({ start: fragment.start, end: fragment.end, value: replacement });
+    let lineIndex = itemSpan.start.line - 1;
+    while (lineIndex > 0) {
+      if (!/¬[\t ]*\r?$/.test(lines[lineIndex - 1])) break;
+      lineIndex--;
+    }
+    const lineStart = lineStarts[lineIndex];
+    if (checkedStatementStarts.has(lineStart)) continue;
+    checkedStatementStarts.add(lineStart);
+    const lineEnd = lineStarts[itemSpan.end.line] === undefined ? source.length : lineStarts[itemSpan.end.line] - 1;
+    const originalLine = source.slice(lineStart, lineEnd);
+    const shell = /^\s*do\s+shell\s+script\s+([\s\S]+)$/i.exec(originalLine);
+    if (!shell) continue;
+    const argumentStart = lineStart + shell.index + shell[0].indexOf(shell[1]);
+    if (reportedShellArguments.has(argumentStart)) continue;
+    reportedShellArguments.add(argumentStart);
+    const argument = evaluateExpression(stripShellTrivia(shell[1]), span(argumentStart, lineEnd));
+    if (argument.resolved) continue;
+    diagnostics.push({ code: "UNRESOLVED_DYNAMIC_SHELL_ARGUMENT", message: "Shell command includes an unresolved dynamic expression", span: span(argumentStart, lineEnd) });
+  }
+  const pieces: string[] = [];
+  let cursor = 0;
+  for (const item of replacements.sort((a, b) => a.start - b.start)) {
+    pieces.push(source.slice(cursor, item.start), item.value);
+    cursor = item.end;
+  }
+  pieces.push(source.slice(cursor));
+  const text = pieces.join("");
   return { text, transformations, diagnostics, partial: diagnostics.length > 0 };
 }
