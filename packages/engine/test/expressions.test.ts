@@ -1,0 +1,24 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { evaluateExpression } from "../src/expressions.js";
+
+const span = { start: { offset: 0, line: 1, column: 1 }, end: { offset: 0, line: 1, column: 1 } };
+
+test("decodes supported literal AppleScript expressions", () => {
+  assert.equal(evaluateExpression('"cu" & "rl"', span).value, "curl");
+  assert.equal(evaluateExpression("character id 99", span).value, "c");
+  assert.equal(evaluateExpression("ASCII character 108", span).value, "l");
+  assert.equal(evaluateExpression("string id {99, 117, 114, 108}", span).value, "curl");
+  assert.equal(evaluateExpression('"41" as hex', span).value, "A");
+  assert.equal(evaluateExpression('base64 "Y3VybA=="', span).value, "curl");
+  assert.equal(evaluateExpression("(40 + 2) * 2", span).value, 84);
+  assert.equal(evaluateExpression('quoted form of "a\'b"', span).value, "'a'\\''b'");
+  assert.equal(evaluateExpression('"a&b"', span).value, "a&b");
+});
+
+test("retains malformed or dynamic expressions as unresolved", () => {
+  assert.equal(evaluateExpression('base64 "%%%"', span).resolved, false);
+  assert.equal(evaluateExpression('"zz" as hex', span).resolved, false);
+  assert.equal(evaluateExpression("do shell script x", span).resolved, false);
+});
