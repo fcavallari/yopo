@@ -18,6 +18,13 @@ Use `--format markdown` para um relatório legível e `--output report.json`
 para salvar a saída. Conteúdo decodificado continua não confiável.
 
 Scripts compilados `.scpt` e `.scptd` não são suportados nesta versão.
+O motor reconstrói expressões literais e grupos entre parênteses com
+`character id`, `ASCII character`, `string id` e concatenação. Em comandos
+mistos, ele mostra os trechos estáticos e preserva as partes dinâmicas;
+um diagnóstico indica quando o argumento de `do shell script` segue
+parcialmente desconhecido. Quando o argumento inteiro é literal, ele é
+reconstruído como um comando contínuo para a detecção de comportamento.
+Os spans das transformações apontam para o texto original.
 
 ## Interface web local
 

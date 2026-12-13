@@ -63,14 +63,49 @@ function scalar(source: string): string | number | undefined {
   return undefined;
 }
 
-export function evaluateExpression(source: string, span: SourceSpan): EvaluationResult {
-  const parts: string[] = []; let current = ""; let quoted = false; let escaped = false;
-  for (const char of source) { if (char === '"' && !escaped) quoted = !quoted; if (char === "&" && !quoted) { parts.push(current.trim()); current = ""; } else current += char; escaped = char === "\\" && !escaped; if (char !== "\\") escaped = false; }
-  parts.push(current.trim());
-  if (parts.length > 1) {
-    const values = parts.map(scalar);
-    return values.every((value): value is string | number => value !== undefined) ? { resolved: true, value: values.join(""), technique: "concatenation", span } : unresolved(span);
+function structure(source: string): { parts: string[]; wrapped: boolean } | undefined {
+  const parts: string[] = [];
+  let round = 0; let brace = 0; let quoted = false; let escaped = false;
+  let start = 0;
+  let wrapped = source[0] === "(" && source.at(-1) === ")";
+  for (let index = 0; index < source.length; index++) {
+    const char = source[index];
+    if (quoted) {
+      if (char === '"' && !escaped) quoted = false;
+      escaped = char === "\\" && !escaped;
+      if (char !== "\\") escaped = false;
+      continue;
+    }
+    if (char === '"') { quoted = true; continue; }
+    if (char === "(") round++;
+    else if (char === ")") {
+      if (--round < 0) return undefined;
+      if (round === 0 && index !== source.length - 1) wrapped = false;
+    } else if (char === "{") brace++;
+    else if (char === "}" && --brace < 0) return undefined;
+    else if (char === "&" && round === 0 && brace === 0) { parts.push(source.slice(start, index).trim()); start = index + 1; }
   }
-  const value = scalar(source);
-  return value === undefined ? unresolved(span) : { resolved: true, value, technique: "literal", span };
+  if (round !== 0 || brace !== 0 || quoted) return undefined;
+  parts.push(source.slice(start).trim());
+  return { parts, wrapped };
+}
+
+function literal(source: string, depth: number): { value: string | number; concatenated: boolean } | undefined {
+  if (depth > 32 || source.length > 500_000) return undefined;
+  const text = source.trim();
+  const parsed = structure(text);
+  if (!parsed) return undefined;
+  if (parsed.parts.length > 1) {
+    const values = parsed.parts.map(part => literal(part, depth + 1));
+    if (values.some(value => !value)) return undefined;
+    return { value: values.map(value => value!.value).join(""), concatenated: true };
+  }
+  if (parsed.wrapped) return literal(text.slice(1, -1), depth + 1);
+  const value = scalar(text);
+  return value === undefined ? undefined : { value, concatenated: false };
+}
+
+export function evaluateExpression(source: string, span: SourceSpan): EvaluationResult {
+  const result = literal(source, 0);
+  return result ? { resolved: true, value: result.value, technique: result.concatenated ? "concatenation" : "literal", span } : unresolved(span);
 }

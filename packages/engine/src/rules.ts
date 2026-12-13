@@ -6,7 +6,7 @@ const rules: Array<{ id: string; severity: Finding["severity"]; title: string; p
   { id: "browser-collection", severity: "high", title: "Browser or wallet data collection", pattern: /Library\/Application Support\/(?:Google\/Chrome|Brave|Mozilla|Firefox)|(?:wallet|key4\.db|cookies\.sqlite)/i },
   { id: "persistence", severity: "medium", title: "Potential persistence location", pattern: /LaunchAgents|LaunchDaemons|Login Items/i },
   { id: "host-profiling", severity: "low", title: "Host identity collection", pattern: /\b(?:whoami|system_profiler|id\s+-u|scutil)\b/i },
-  { id: "network-exfiltration", severity: "high", title: "Potential network exfiltration", pattern: /\b(?:curl|wget)\b(?=[\s\S]{0,120}\b(?:-X\s*POST|--data(?:-binary|-raw)?|--form)\b)[\s\S]{0,200}https?:\/\//i },
+  { id: "network-exfiltration", severity: "high", title: "Potential network exfiltration", pattern: /\b(?:curl|wget)\b(?=[\s\S]{0,120}(?:-X\s*POST|--data(?:-binary|-raw)?|--form)\b)[\s\S]{0,200}https?:\/\//i },
 ];
 
 export function detectFindings(text: string, sourceKind: "original" | "decoded"): Finding[] {
