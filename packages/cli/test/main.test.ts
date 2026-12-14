@@ -31,6 +31,61 @@ test("writes a report to the requested output path", async () => {
   assert.equal(JSON.parse(written[0][1]).schemaVersion, "1.0");
 });
 
+test("CLI JSON exposes a selected static-list command and its original use span", async () => {
+  const source = 'set cmds to {"echo", "curl --data x https://example.invalid/a"}\ndo shell script item 2 of cmds';
+  const output: string[] = [];
+  const code = await run(["analyze", "fixture.applescript", "--format", "json"], {
+    readFile: async () => new TextEncoder().encode(source),
+    readStdin: async () => "", writeFile: async () => {},
+    writeOut: text => output.push(text), writeErr: () => {},
+  });
+  const report = JSON.parse(output.join(""));
+  assert.equal(code, 10);
+  assert.equal(report.schemaVersion, "1.0");
+  assert.equal(report.source, source);
+  assert.equal(report.partial, false);
+  assert.match(report.reconstructedSource, /do shell script "curl --data x https:\/\/example\.invalid\/a"$/);
+  const selected = report.transformations.find((entry: { technique: string }) => entry.technique === "list-index");
+  assert.equal(selected.original, "item 2 of cmds");
+  assert.equal(selected.sourceSpan.start.offset, source.indexOf("item 2 of cmds"));
+  assert.ok(report.indicators.some((entry: { type: string; value: string; sourceKind: string; span: { start: { line: number } } }) =>
+    entry.type === "url" && entry.value === "https://example.invalid/a" && entry.sourceKind === "decoded" && entry.span.start.line === 2));
+});
+
+test("CLI JSON preserves a dynamic list index and reports partial analysis", async () => {
+  const source = 'set cmds to {"echo", "curl"}\ndo shell script item n of cmds';
+  const output: string[] = [];
+  const code = await run(["analyze", "fixture.applescript", "--format", "json"], {
+    readFile: async () => new TextEncoder().encode(source),
+    readStdin: async () => "", writeFile: async () => {},
+    writeOut: text => output.push(text), writeErr: () => {},
+  });
+  const report = JSON.parse(output.join(""));
+  assert.equal(code, 20);
+  assert.equal(report.reconstructedSource, source);
+  assert.equal(report.partial, true);
+  assert.ok(report.diagnostics.some((entry: { code: string }) => entry.code === "UNRESOLVED_DYNAMIC_SHELL_ARGUMENT"));
+  assert.equal(report.transformations.length, 0);
+  assert.equal(report.indicators.some((entry: { sourceKind: string }) => entry.sourceKind === "decoded"), false);
+});
+
+test("CLI JSON labels a selected shell prefix as partial lexical evidence", async () => {
+  const source = 'set cmds to {"curl ", "echo"}\ndo shell script (item 1 of cmds) & target';
+  const output: string[] = [];
+  const code = await run(["analyze", "fixture.applescript", "--format", "json"], {
+    readFile: async () => new TextEncoder().encode(source),
+    readStdin: async () => "", writeFile: async () => {},
+    writeOut: text => output.push(text), writeErr: () => {},
+  });
+  const report = JSON.parse(output.join(""));
+  assert.equal(code, 20);
+  assert.equal(report.partial, true);
+  assert.match(report.reconstructedSource, /do shell script \("curl "\) & target$/);
+  assert.ok(report.diagnostics.some((entry: { code: string }) => entry.code === "UNRESOLVED_DYNAMIC_SHELL_ARGUMENT"));
+  assert.ok(report.indicators.some((entry: { type: string; value: string; sourceKind: string; span: { start: { line: number } } }) =>
+    entry.type === "command" && entry.value === "curl" && entry.sourceKind === "decoded" && entry.span.start.line === 2));
+});
+
 test("bazaar info prints selected metadata from a hash query", async () => {
   const output: string[] = [];
   const hash = "b".repeat(64);

