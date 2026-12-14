@@ -168,3 +168,23 @@ o SHA-256 do **arquivo ZIP**; ele é diferente
 do hash da amostra contida nele. Downloads podem conter malware real: mantenha
 os arquivos em ambiente controlado. A API do MalwareBazaar exige `Auth-Key` e
 aplica limites de uso e download.
+
+## GitHub Pages
+
+A versão estática executa a análise inteiramente no navegador, sem enviar o
+script a uma API. Ela oferece a mesma interface de análise; o CLI e a integração
+com MalwareBazaar continuam disponíveis apenas na instalação local.
+
+Para gerar os arquivos estáticos:
+
+```sh
+npm install
+npm run build:site
+```
+
+O resultado fica em `site-dist/`. Para publicar, em **Settings → Pages** do
+repositório, escolha **GitHub Actions** como fonte. O workflow publica após
+cada push para `main` e também pode ser executado manualmente na aba Actions.
+Se a branch principal tiver outro nome, ajuste o gatilho em
+`.github/workflows/static.yml`. A página usa caminhos relativos e funciona
+no endereço de projeto `https://<usuario>.github.io/<repositorio>/`.

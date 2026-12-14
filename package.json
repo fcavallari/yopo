@@ -2,11 +2,18 @@
   "name": "yopo",
   "private": true,
   "version": "0.1.0",
-  "workspaces": ["packages/*"],
+  "workspaces": [
+    "packages/*"
+  ],
   "scripts": {
     "build": "tsc -b",
     "typecheck": "tsc -b --pretty false",
-    "test": "npm run test --workspaces --if-present"
+    "test": "npm run test --workspaces --if-present",
+    "build:site": "npm run build && node --import tsx scripts/build-site.mts"
   },
-  "devDependencies": { "@types/node": "^24.10.1", "tsx": "^4.21.0", "typescript": "^5.9.3" }
+  "devDependencies": {
+    "@types/node": "^24.10.1",
+    "tsx": "^4.21.0",
+    "typescript": "^5.9.3"
+  }
 }
