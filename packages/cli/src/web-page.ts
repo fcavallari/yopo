@@ -13,6 +13,7 @@ export const page = `<!doctype html>
     <div class="local-tag"><span class="pulse"></span> Análise local · sem execução</div>
   </header>
   <main>
+    <nav aria-label="Ferramentas"><a href="/installer">Inspecionar instalador</a></nav>
     <section class="intro">
       <p class="eyebrow">ATRAVÉS DA OFUSCAÇÃO</p>
       <h1>Veja o que o script <em>esconde.</em></h1>

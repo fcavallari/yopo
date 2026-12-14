@@ -4,7 +4,7 @@ import { mkdtemp, readFile, readdir, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { downloadSample, querySample } from "../src/bazaar.js";
+import { downloadSample, querySample, lookupReputation } from "../src/bazaar.js";
 
 const hash = "a".repeat(64);
 const key = "secret-test-key";
@@ -97,4 +97,20 @@ test("rejects inconsistent ZIP headers and unknown AES versions", async () => {
   differentName.write("y", 30 + 1 + 11 + 28 + 46);
   await assert.rejects(downloadSample(hash, key, directory, async () => new Response(differentName)), /ZIP/);
   assert.deepEqual(await readdir(directory), []);
+});
+
+test("queries reputation using only the retained digest and returns public states", async () => {
+  let calls = 0;
+  const found = async (_url: RequestInfo | URL, init?: RequestInit) => {
+    calls++;
+    assert.equal(String(init?.body), `query=get_info&hash=${hash}`);
+    return Response.json({query_status: "ok", data: [{sha256_hash: hash}]});
+  };
+  assert.deepEqual(await lookupReputation(hash, "", found), { state: "unconfigured" });
+  assert.equal(calls, 0);
+  assert.deepEqual(await lookupReputation(hash, key, found), { state: "found", url: `https://bazaar.abuse.ch/sample/${hash}/` });
+  assert.equal(calls, 1);
+  assert.deepEqual(await lookupReputation(hash, key, async () => Response.json({query_status: "hash_not_found"})), { state: "unknown" });
+  assert.deepEqual(await lookupReputation(hash, key, async () => new Response(null, {status: 503})), { state: "unavailable" });
+  assert.deepEqual(await lookupReputation(hash, key, async () => Response.json({query_status: "ok", data: []})), { state: "unavailable" });
 });

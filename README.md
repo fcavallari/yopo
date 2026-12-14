@@ -1,8 +1,8 @@
 # Yopo
 
 Yopo é um analisador defensivo e local para AppleScript/`osascript` ofuscado.
-A análise não executa amostras, subprocessos ou automações macOS. A rede é
-usada somente pelos comandos opcionais do MalwareBazaar.
+A análise não executa amostras, subprocessos ou automações macOS. O analisador de AppleScript funciona offline. A inspeção opcional de instaladores
+e as consultas ao MalwareBazaar podem acessar a rede.
 
 O nome evoca a ideia de enxergar através da cortina da ofuscação.
 
@@ -96,6 +96,53 @@ Use `--port 9000` para outra porta. Cole um script ou abra um arquivo de texto
 AppleScript. A página usa o mesmo motor de análise do CLI, escuta apenas em
 `127.0.0.1` e não executa o código enviado. O relatório mostra diagnósticos
 de análise parcial e a origem de cada achado ou indicador, com número de linha.
+
+## Inspecionar um instalador
+
+Execute `npm run build` e `npm exec --workspace @yopo/cli -- yopo web`. Abra
+**Inspecionar instalador** na página inicial. Cole uma linha simples como
+`curl -fsSL https://exemplo.invalid/install.sh | sh` para ver sua explicação. O formato
+`/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"`
+também é reconhecido. A inspeção lê o conteúdo sem invocar o Bash.
+O domínio de exemplo serve apenas para demonstrar a leitura local. Para
+inspecionar conteúdo, use a URL pública do projeto desejado.
+
+1. Clique em **Inspecionar script** para baixar uma cópia. Confira os efeitos
+   e as linhas de origem. O suporte cobre um subconjunto de shell e sinaliza
+   trechos indeterminados.
+2. Quando houver opções, selecione a plataforma de destino. Confira a URL
+   antes de clicar em **Inspecionar este arquivo também**. Quando necessário,
+   consulte a versão textual primeiro.
+3. Para ELF e Mach-O, confira arquitetura, SHA-256, referência de integridade
+   disponível e contexto de execução. Abra o trecho do instalador para
+   conferir os privilégios. **Salvar cópia inspecionada** entrega os mesmos
+   bytes que produziram o hash.
+4. A consulta opcional ao MalwareBazaar usa a chave do servidor. Sem chave,
+   copie o hash para a busca manual. O VirusTotal pode ser consultado pelo
+   navegador. O envio de uma amostra é manual e pode compartilhá-la com
+   terceiros. Um hash desconhecido deixa a reputação em aberto.
+
+Os downloads se limitam a HTTP(S) público, até 32 MiB por arquivo. A leitura
+de scripts e manifestos cobre até 256 KiB de texto UTF-8. As cópias ficam em
+memória por até 15 minutos ou até o encerramento do servidor. O Yopo faz
+análise estática. A presença de uma assinatura, por si só, mantém a autoria
+sem confirmação.
+
+O campo também reconhece pipes de curl para bash. Um comando escrito como
+argumento literal de echo aparece como texto. Quando Base64 literal alimenta
+um shell, a página exibe a decodificação para revisão local.
+
+Para PowerShell (inclusive pwsh), cmd.exe e mshta.exe, a inspeção identifica
+o programa inicial e preserva os argumentos visíveis. A interface indica o
+modo reconhecido ou marca os argumentos como indeterminados. Essa leitura
+parcial funciona offline.
+
+Para o instalador do rustup, selecione **macOS · Apple Silicon**. O relatório
+mostra o download previsto em ambiente padrão e as linhas que contribuíram
+para a URL. O motor interpreta funções e variáveis sem chamar o shell.
+Funções auxiliares do rustup que dependem do sistema têm comportamento
+modelado para o conjunto de definições revisado. Uma mudança nessas funções
+pode deixar o destino indeterminado até nova revisão.
 
 ## MalwareBazaar
 

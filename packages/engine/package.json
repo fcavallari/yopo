@@ -2,6 +2,16 @@
   "name": "@yopo/engine",
   "version": "0.1.0",
   "type": "module",
-  "exports": "./dist/analyze.js",
-  "scripts": { "test": "tsx --test test/*.test.ts" }
+  "exports": {
+    ".": "./dist/analyze.js",
+    "./installer-command": "./dist/installer-command.js",
+    "./installer-script": "./dist/installer-script.js",
+    "./installer-binary": "./dist/installer-binary.js"
+  },
+  "scripts": {
+    "test": "tsx --test test/*.test.ts"
+  },
+  "dependencies": {
+    "sh-syntax": "^0.8.7"
+  }
 }
