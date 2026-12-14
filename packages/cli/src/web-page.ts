@@ -16,12 +16,13 @@ export const page = `<!doctype html>
 <body>
   <header class="topbar">
     <div class="brand">
-      <svg class="mark" viewBox="0 0 32 32" aria-hidden="true"><g transform="translate(16 16)"><circle r="14"/><circle r="9"/><circle r="4"/></g></svg>
-      <span class="wordmark">yopo</span>
+      <a id="trip" class="mark-link" href="#viagem" aria-label="Modo viagem"><svg class="mark" viewBox="0 0 32 32" aria-hidden="true"><g transform="translate(16 16)"><circle r="14"/><circle r="9"/><circle r="4"/></g></svg></a>
+      <span class="wordmark"><span>y</span><span>o</span><span>p</span><span>o</span></span>
       <span class="acronym" aria-label="You Outfox Pesky Obfuscators"><b>Y</b>ou <b>O</b>utfox <b>P</b>esky <b>O</b>bfuscators</span>
     </div>
     <nav class="tools" aria-label="Ferramentas"><a href="/installer" data-i18n="installer">Inspecionar instalador</a></nav>
     <div class="topbar-end">
+      <button id="trip-exit" type="button" class="text-button trip-exit" data-i18n="tripExit">Voltar ao normal</button>
       <span class="safety"><span class="dot" aria-hidden="true"></span><span data-i18n="local">Local · nada é executado</span></span>
       <label class="language"><span class="sr" data-i18n="language">Idioma</span><select id="language" aria-label="Idioma"><option value="pt">Português</option><option value="en">English</option></select></label>
     </div>
@@ -210,10 +211,49 @@ pre{margin:0;padding:14px 16px;border:1px solid var(--rule);border-radius:4px;ba
 .item .text-button{margin:4px 0 0 -10px}
 footer{margin-top:24px;color:var(--muted);font-size:13px}
 footer p{max-width:90ch}
-@media (prefers-reduced-motion:reduce){*,*::before{animation:none!important;transition:none!important}html{scroll-behavior:auto}}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}html{scroll-behavior:auto}}
 @media (max-width:1000px){.workspace{grid-template-columns:1fr}.source-panel{position:static;height:auto;min-height:0}textarea{flex:none;height:320px}.empty{min-height:0;padding:32px 24px}.moire{width:120px;height:120px;margin-bottom:12px}}
 @media (max-width:640px){:root{--pad:16px}.topbar{height:52px}.acronym{display:none}.topbar-end{gap:10px}main{padding-top:20px}.title-row{margin-bottom:16px}h1{font-size:20px}.title-row p{font-size:13px}.panel-head{padding-left:16px}textarea{padding:14px 16px;height:260px}.panel-foot{padding-left:16px}.verdict{padding:20px 16px 16px}.verdict-title{font-size:22px;line-height:28px}.stats{grid-template-columns:1fr 1fr}.stats a{padding:12px 16px}.stats a:nth-child(3){border-left:0}.stats a:nth-child(n+3){border-top:1px solid var(--rule)}.report-section{padding:16px}.lane{grid-template-columns:72px 1fr;gap:8px}.axis{margin-left:80px}.indicator{grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"type where" "value value"}}
 @media (max-width:480px){.safety,.tools{display:none}}
+.mark-link{display:flex;flex:none;border-radius:50%}
+.wordmark span{display:inline-block}
+.trip-exit{display:none}
+/* Trip mode (the hidden link on the mark, or #viagem). Only the frame trips:
+   panel backgrounds stay opaque and nothing inside the report changes colour,
+   and the hue swing stops short of the reds and ambers that mean severity. */
+@keyframes hue{to{filter:hue-rotate(170deg)}}
+@keyframes hue-cool{to{filter:hue-rotate(-110deg)}}
+@keyframes hue-soft{to{filter:hue-rotate(100deg)}}
+@keyframes wander{from{transform:translate(-3vmax,-2vmax) scale(1)}to{transform:translate(3vmax,2.5vmax) scale(1.05)}}
+@keyframes wave{from{transform:translateY(2px) rotate(-7deg)}to{transform:translateY(-3px) rotate(7deg)}}
+@keyframes chroma{from{text-shadow:-1px 0 rgba(255,92,220,.55),1px 0 rgba(92,226,255,.55)}to{text-shadow:-3px 0 rgba(255,92,220,.55),3px 0 rgba(92,226,255,.55)}}
+@keyframes trip-drift{from{transform:translate(-16px,-10px) scale(.96)}to{transform:translate(16px,12px) scale(1.04)}}
+html.trip body::before,html.trip body::after{content:"";position:fixed;inset:-25vmax;z-index:-1;pointer-events:none}
+html.trip body::before{background:repeating-radial-gradient(circle at 50% 50%,transparent 0 9px,rgba(185,240,113,.13) 9px 12px);animation:hue 24s ease-in-out infinite alternate}
+html.trip body::after{background:repeating-radial-gradient(circle at 50% 50%,transparent 0 9px,rgba(120,200,255,.12) 9px 12px);animation:wander 18s ease-in-out infinite alternate,hue-cool 24s ease-in-out -12s infinite alternate}
+html.trip .topbar{background:rgba(18,21,19,.8)}
+html.trip .title-row p,html.trip footer{color:var(--text);text-shadow:0 0 3px var(--ground),0 0 8px var(--ground),0 0 14px var(--ground)}
+html.trip .mark{animation:breathe 1.6s ease-in-out infinite alternate,hue 6s ease-in-out infinite alternate}
+html.trip .wordmark{color:var(--accent);animation:hue 6s ease-in-out -3s infinite alternate}
+html.trip .wordmark span{animation:wave 1.4s ease-in-out infinite alternate}
+html.trip .wordmark span:nth-child(2){animation-delay:-.35s}
+html.trip .wordmark span:nth-child(3){animation-delay:-.7s}
+html.trip .wordmark span:nth-child(4){animation-delay:-1.05s}
+html.trip .acronym b{color:var(--accent);animation:hue 5s ease-in-out infinite alternate}
+html.trip .acronym b:nth-of-type(2){animation-delay:-1.25s}
+html.trip .acronym b:nth-of-type(3){animation-delay:-2.5s}
+html.trip .acronym b:nth-of-type(4){animation-delay:-3.75s}
+html.trip .dot{animation:hue 4s ease-in-out infinite alternate}
+html.trip h1{animation:chroma 2.6s ease-in-out infinite alternate}
+html.trip .trip-exit{display:inline-flex;color:var(--accent)}
+html.trip .result-panel{position:relative}
+html.trip .panel::after{content:"";position:absolute;inset:-1px;border:1px solid var(--accent);border-radius:inherit;box-shadow:0 0 40px -10px var(--accent);pointer-events:none;animation:hue 14s ease-in-out infinite alternate}
+html.trip .source-panel::after{animation-delay:-7s}
+html.trip .moire{width:260px;height:260px;overflow:visible;animation:hue-soft 6s ease-in-out infinite alternate}
+html.trip .moire .rings:first-child{stroke:#78c8ff}
+html.trip .moire .drift{animation:trip-drift 3.2s ease-in-out infinite alternate}
+@media (max-width:1000px){html.trip .source-panel{position:relative}html.trip .moire{width:180px;height:180px}}
+@media (max-width:640px){html.trip .tools{display:none}}
 `;
 
 export const script = `const source = document.getElementById("source");
@@ -228,8 +268,8 @@ const report = document.getElementById("report");
 const language = document.getElementById("language");
 const L = (pt, en) => locale === "pt" ? pt : en;
 const translations = {
-  pt: { limitsTitle:"Limites da análise", candidateTitle:"Comandos possíveis", candidateText:"São valores possíveis; a execução é desconhecida. O Yopo nunca executa a amostra.", manifestTitle:"Alvos observados no código", manifestText:"Linhas em ordem de origem. A execução é desconhecida; caminhos dinâmicos não são indicadores completos.", local:"Local · nada é executado", installer:"Inspecionar instalador", language:"Idioma", headline:"Análise de AppleScript", intro:"Desfaz a ofuscação lendo o texto. A amostra nunca é executada.", sourceTitle:"Amostra", example:"Carregar exemplo", open:"Abrir arquivo", analyze:"Analisar", resultTitle:"Resultado", emptyTitle:"Nada para desmascarar ainda.", emptyText:"Cole um AppleScript, abra ou arraste um arquivo, ou carregue o exemplo. ⌘ Enter analisa.", transformations:"transformações", findings:"pontos de atenção", indicators:"indicadores", limits:"limites", reconstructed:"Código reconstruído", transformationsTitle:"Transformações", findingsTitle:"Pontos de atenção", indicatorsTitle:"Indicadores", copy:"Copiar", copied:"Copiado", mapTitle:"Onde no script", mapFindings:"Atenção", mapTransforms:"Ofuscação", mapLimits:"Limites", mapNone:"Nada marcado no texto original.", scoreNote:"camadas desfeitas × trechos que seguiram dinâmicos", obfuscators:"Ofuscadores", verdictNone:"Nada suspeito encontrado", verdictNoneDetail:"Nenhuma regra de comportamento disparou. Isso não prova que o script é seguro.", risk_critical:"Risco crítico", risk_high:"Risco alto", risk_medium:"Risco médio", risk_low:"Risco baixo", risk_info:"Só informativo", partialNote:"Análise parcial: parte do script continua dinâmica.", more:"Mais {n}", footer:"Yopo: You Outfox Pesky Obfuscators. Ele só lê texto: o conteúdo reconstruído continua não confiável e nenhum script é executado, nem o dos ofuscadores mais insistentes.", placeholder:"Cole aqui o AppleScript que deseja analisar…", sourceLabel:"Código AppleScript", title:"Yopo — análise de AppleScript", waiting:"Aguardando análise", changed:"Entrada alterada", loading:"Carregando arquivo…", loaded:"carregado", tooLarge:"Arquivo maior que 250 KB", limit:"Texto excede o limite de análise de 256 KB", emptyInput:"Cole ou abra um script primeiro", analyzing:"Analisando…", failed:"Falha na análise", fileFailed:"Falha ao ler arquivo de texto UTF-8", concatenation:"concatenação", none:"Nenhum identificado.", partial:"Análise parcial", complete:"Análise concluída", chars:"caracteres", lines:"linhas", shellExecution:"Execução de comando shell", credentialPrompt:"Solicitação de credenciais", browserCollection:"Coleta de dados de navegador ou carteira", persistence:"Possível local de persistência", profiling:"Coleta de identidade do sistema", exfiltration:"Possível exfiltração de dados", info:"informativo", low:"baixo", medium:"médio", high:"alto", critical:"crítico", url:"URL", domain:"domínio", path:"caminho", command:"comando", blob:"conteúdo codificado", literal:"literal", variable:"propagação de variável", fragment:"fragmento estático" },
-  en: { limitsTitle:"Analysis limitations", candidateTitle:"Possible commands", candidateText:"These are possible values; execution is unknown. Yopo never executes the sample.", manifestTitle:"Targets observed in code", manifestText:"Rows appear in source order. Execution is unknown; dynamic paths are not complete indicators.", local:"Local · nothing runs", installer:"Inspect installer", language:"Language", headline:"AppleScript analysis", intro:"Undoes obfuscation by reading the text. The sample never runs.", sourceTitle:"Sample", example:"Load example", open:"Open file", analyze:"Analyze", resultTitle:"Result", emptyTitle:"Nothing to outfox yet.", emptyText:"Paste an AppleScript, open or drop a file, or load the example. ⌘ Enter analyzes.", transformations:"transformations", findings:"findings", indicators:"indicators", limits:"limits", reconstructed:"Reconstructed code", transformationsTitle:"Transformations", findingsTitle:"Findings", indicatorsTitle:"Indicators", copy:"Copy", copied:"Copied", mapTitle:"Where in the script", mapFindings:"Findings", mapTransforms:"Obfuscation", mapLimits:"Limits", mapNone:"Nothing marked in the original text.", scoreNote:"layers peeled × fragments left dynamic", obfuscators:"Obfuscators", verdictNone:"Nothing suspicious found", verdictNoneDetail:"No behavior rule fired. That does not prove the script is safe.", risk_critical:"Critical risk", risk_high:"High risk", risk_medium:"Medium risk", risk_low:"Low risk", risk_info:"Informational only", partialNote:"Partial analysis: part of the script stays dynamic.", more:"{n} more", footer:"Yopo: You Outfox Pesky Obfuscators. It only reads text: reconstructed content stays untrusted, and no script ever runs, not even the pesky ones.", placeholder:"Paste the AppleScript you want to analyze…", sourceLabel:"AppleScript code", title:"Yopo — AppleScript analysis", waiting:"Waiting for analysis", changed:"Input changed", loading:"Loading file…", loaded:"loaded", tooLarge:"File exceeds 250 KB", limit:"Text exceeds the 256 KB analysis limit", emptyInput:"Paste or open a script first", analyzing:"Analyzing…", failed:"Analysis failed", fileFailed:"Unable to read UTF-8 text file", concatenation:"concatenation", none:"None identified.", partial:"Partial analysis", complete:"Analysis complete", chars:"characters", lines:"lines", shellExecution:"Shell command execution", credentialPrompt:"Credential prompt", browserCollection:"Browser or wallet data collection", persistence:"Potential persistence location", profiling:"Host identity collection", exfiltration:"Potential network exfiltration", info:"info", low:"low", medium:"medium", high:"high", critical:"critical", url:"URL", domain:"domain", path:"path", command:"command", blob:"encoded content", literal:"literal", variable:"variable propagation", fragment:"static fragment" }
+  pt: { limitsTitle:"Limites da análise", candidateTitle:"Comandos possíveis", candidateText:"São valores possíveis; a execução é desconhecida. O Yopo nunca executa a amostra.", manifestTitle:"Alvos observados no código", manifestText:"Linhas em ordem de origem. A execução é desconhecida; caminhos dinâmicos não são indicadores completos.", local:"Local · nada é executado", installer:"Inspecionar instalador", tripEnter:"Modo viagem", tripExit:"Voltar ao normal", headlineTrip:"Análise de AppleScript em technicolor", introTrip:"Só a interface viaja. A análise continua sóbria e a amostra nunca é executada.", emptyTitleTrip:"Os ofuscadores começaram a ver padrões.", footerTrip:"Modo viagem. Clique nos anéis do logo ou aperte Esc para voltar. Nenhum script é executado, nem aqui.", titleTrip:"Yopo — modo viagem", language:"Idioma", headline:"Análise de AppleScript", intro:"Desfaz a ofuscação lendo o texto. A amostra nunca é executada.", sourceTitle:"Amostra", example:"Carregar exemplo", open:"Abrir arquivo", analyze:"Analisar", resultTitle:"Resultado", emptyTitle:"Nada para desmascarar ainda.", emptyText:"Cole um AppleScript, abra ou arraste um arquivo, ou carregue o exemplo. ⌘ Enter analisa.", transformations:"transformações", findings:"pontos de atenção", indicators:"indicadores", limits:"limites", reconstructed:"Código reconstruído", transformationsTitle:"Transformações", findingsTitle:"Pontos de atenção", indicatorsTitle:"Indicadores", copy:"Copiar", copied:"Copiado", mapTitle:"Onde no script", mapFindings:"Atenção", mapTransforms:"Ofuscação", mapLimits:"Limites", mapNone:"Nada marcado no texto original.", scoreNote:"camadas desfeitas × trechos que seguiram dinâmicos", obfuscators:"Ofuscadores", verdictNone:"Nada suspeito encontrado", verdictNoneDetail:"Nenhuma regra de comportamento disparou. Isso não prova que o script é seguro.", risk_critical:"Risco crítico", risk_high:"Risco alto", risk_medium:"Risco médio", risk_low:"Risco baixo", risk_info:"Só informativo", partialNote:"Análise parcial: parte do script continua dinâmica.", more:"Mais {n}", footer:"Yopo: You Outfox Pesky Obfuscators. Ele só lê texto: o conteúdo reconstruído continua não confiável e nenhum script é executado, nem o dos ofuscadores mais insistentes.", placeholder:"Cole aqui o AppleScript que deseja analisar…", sourceLabel:"Código AppleScript", title:"Yopo — análise de AppleScript", waiting:"Aguardando análise", changed:"Entrada alterada", loading:"Carregando arquivo…", loaded:"carregado", tooLarge:"Arquivo maior que 250 KB", limit:"Texto excede o limite de análise de 256 KB", emptyInput:"Cole ou abra um script primeiro", analyzing:"Analisando…", failed:"Falha na análise", fileFailed:"Falha ao ler arquivo de texto UTF-8", concatenation:"concatenação", none:"Nenhum identificado.", partial:"Análise parcial", complete:"Análise concluída", chars:"caracteres", lines:"linhas", shellExecution:"Execução de comando shell", credentialPrompt:"Solicitação de credenciais", browserCollection:"Coleta de dados de navegador ou carteira", persistence:"Possível local de persistência", profiling:"Coleta de identidade do sistema", exfiltration:"Possível exfiltração de dados", info:"informativo", low:"baixo", medium:"médio", high:"alto", critical:"crítico", url:"URL", domain:"domínio", path:"caminho", command:"comando", blob:"conteúdo codificado", literal:"literal", variable:"propagação de variável", fragment:"fragmento estático" },
+  en: { limitsTitle:"Analysis limitations", candidateTitle:"Possible commands", candidateText:"These are possible values; execution is unknown. Yopo never executes the sample.", manifestTitle:"Targets observed in code", manifestText:"Rows appear in source order. Execution is unknown; dynamic paths are not complete indicators.", local:"Local · nothing runs", installer:"Inspect installer", tripEnter:"Trip mode", tripExit:"Back to normal", headlineTrip:"AppleScript analysis in technicolor", introTrip:"Only the interface is tripping. The analysis stays sober and the sample never runs.", emptyTitleTrip:"The obfuscators are starting to see patterns.", footerTrip:"Trip mode. Click the rings in the logo or press Esc to come back. No script runs, not even here.", titleTrip:"Yopo — trip mode", language:"Language", headline:"AppleScript analysis", intro:"Undoes obfuscation by reading the text. The sample never runs.", sourceTitle:"Sample", example:"Load example", open:"Open file", analyze:"Analyze", resultTitle:"Result", emptyTitle:"Nothing to outfox yet.", emptyText:"Paste an AppleScript, open or drop a file, or load the example. ⌘ Enter analyzes.", transformations:"transformations", findings:"findings", indicators:"indicators", limits:"limits", reconstructed:"Reconstructed code", transformationsTitle:"Transformations", findingsTitle:"Findings", indicatorsTitle:"Indicators", copy:"Copy", copied:"Copied", mapTitle:"Where in the script", mapFindings:"Findings", mapTransforms:"Obfuscation", mapLimits:"Limits", mapNone:"Nothing marked in the original text.", scoreNote:"layers peeled × fragments left dynamic", obfuscators:"Obfuscators", verdictNone:"Nothing suspicious found", verdictNoneDetail:"No behavior rule fired. That does not prove the script is safe.", risk_critical:"Critical risk", risk_high:"High risk", risk_medium:"Medium risk", risk_low:"Low risk", risk_info:"Informational only", partialNote:"Partial analysis: part of the script stays dynamic.", more:"{n} more", footer:"Yopo: You Outfox Pesky Obfuscators. It only reads text: reconstructed content stays untrusted, and no script ever runs, not even the pesky ones.", placeholder:"Paste the AppleScript you want to analyze…", sourceLabel:"AppleScript code", title:"Yopo — AppleScript analysis", waiting:"Waiting for analysis", changed:"Input changed", loading:"Loading file…", loaded:"loaded", tooLarge:"File exceeds 250 KB", limit:"Text exceeds the 256 KB analysis limit", emptyInput:"Paste or open a script first", analyzing:"Analyzing…", failed:"Analysis failed", fileFailed:"Unable to read UTF-8 text file", concatenation:"concatenation", none:"None identified.", partial:"Partial analysis", complete:"Analysis complete", chars:"characters", lines:"lines", shellExecution:"Shell command execution", credentialPrompt:"Credential prompt", browserCollection:"Browser or wallet data collection", persistence:"Potential persistence location", profiling:"Host identity collection", exfiltration:"Potential network exfiltration", info:"info", low:"low", medium:"medium", high:"high", critical:"critical", url:"URL", domain:"domain", path:"path", command:"command", blob:"encoded content", literal:"literal", variable:"variable propagation", fragment:"static fragment" }
 };
 const example = [
   'set stage to (character id 99) & "url -fsSL "',
@@ -244,6 +284,9 @@ let statusKey = "waiting";
 let statusDetail = "";
 let currentResult = null;
 const t = key => translations[locale][key] || key;
+const tripLink = document.getElementById("trip");
+let trip = false;
+const tripKey = key => trip && translations[locale][key + "Trip"] ? key + "Trip" : key;
 const rankOf = severity => ({ info: 0, low: 1, medium: 2, high: 3, critical: 4 })[severity] || 0;
 function el(tag, className, text) { const node = document.createElement(tag); if (className) node.className = className; if (text !== undefined) node.textContent = text; return node; }
 function clip(text, max) { return text.length > max ? text.slice(0, max) + "… (+" + (text.length - max) + " " + t("chars") + ")" : text; }
@@ -252,15 +295,33 @@ function setStatus(key, detail = "") { statusKey = key; statusDetail = detail; s
 function updateCount() { const lines = source.value ? source.value.split("\\n").length : 0; const tag = locale === "pt" ? "pt-BR" : "en"; count.textContent = (lines ? lines.toLocaleString(tag) + " " + t("lines") + " · " : "") + source.value.length.toLocaleString(tag) + " " + t("chars"); }
 function updateLanguage() {
   if (document.documentElement) document.documentElement.lang = locale === "pt" ? "pt-BR" : "en";
-  if (document.querySelectorAll) document.querySelectorAll("[data-i18n]").forEach(element => { element.textContent = t(element.getAttribute("data-i18n")); });
+  if (document.querySelectorAll) document.querySelectorAll("[data-i18n]").forEach(element => { element.textContent = t(tripKey(element.getAttribute("data-i18n"))); });
   if (source.setAttribute) { source.setAttribute("placeholder", t("placeholder")); source.setAttribute("aria-label", t("sourceLabel")); language.setAttribute("aria-label", t("language")); }
-  document.title = t("title");
+  if (tripLink.setAttribute) tripLink.setAttribute("aria-label", t(trip ? "tripExit" : "tripEnter"));
+  document.title = t(tripKey("title"));
   updateCount();
   setStatus(statusKey, statusDetail);
   if (currentResult && !report.hidden) renderResult(currentResult);
 }
 language.value = locale;
 language.addEventListener("change", () => { locale = language.value === "en" ? "en" : "pt"; updateLanguage(); });
+// Trip mode: the hash only turns it on, so the summary links (which change the
+// hash) never end the trip; the mark, the exit button and Esc turn it off.
+function tripHash() { return typeof location !== "undefined" && /^#(viagem|trip)$/.test(location.hash); }
+function setTrip(on) {
+  trip = on;
+  const root = document.documentElement;
+  if (root && root.classList) root.classList.toggle("trip", on);
+  if (typeof history !== "undefined" && history.replaceState && typeof location !== "undefined") history.replaceState(null, "", on ? "#viagem" : location.pathname + location.search);
+  updateLanguage();
+}
+tripLink.addEventListener("click", event => { if (event && event.preventDefault) event.preventDefault(); setTrip(!trip); });
+document.getElementById("trip-exit").addEventListener("click", () => setTrip(false));
+if (typeof window !== "undefined" && window.addEventListener) {
+  window.addEventListener("hashchange", () => { if (!trip && tripHash()) setTrip(true); });
+  window.addEventListener("keydown", event => { if (trip && event.key === "Escape") setTrip(false); });
+}
+if (tripHash()) setTrip(true);
 let revision = 0;
 let fileLoad = 0;
 source.addEventListener("input", () => {
