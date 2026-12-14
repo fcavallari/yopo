@@ -107,6 +107,26 @@ test("does not carry a handler's single assignment into another handler", () => 
   assert.deepEqual(commands(source), ["⟨body⟩"]);
 });
 
+test("fails closed when a block opener is not recognized", () => {
+  const nestedIn = (opener: string, closer: string) =>
+    commands(`on f()\n  ${opener}\n    set body to "x"\n  ${closer}\n  repeat\n    do shell script body\n  end repeat\nend f`);
+  assert.deepEqual(nestedIn("if a then ", "end if"), ["⟨body⟩"]);
+  assert.deepEqual(nestedIn("try\t", "end try"), ["⟨body⟩"]);
+  assert.deepEqual(nestedIn("if a ¬\n    then", "end if"), ["⟨body⟩"]);
+  assert.deepEqual(nestedIn("tell (path to me)", "end tell"), ["⟨body⟩"]);
+});
+
+test("a bare end closes a handler", () => {
+  assert.deepEqual(commands('on f()\n  set body to "x"\nend\non g()\n  try\n    do shell script body\n  end try\nend'), ["⟨body⟩"]);
+  assert.deepEqual(commands('property k : "abc"\non f()\n  return\nend\non g(k)\n  do shell script "echo " & k\nend'), ["echo ⟨k⟩"]);
+});
+
+test("on error binds its variable", () => {
+  const local = 'on f()\n  set v to "x"\n  try\n    error "boom"\n  on error v\n  end try\n  try\n    do shell script v\n  end try\nend f';
+  assert.deepEqual(commands(local), ["⟨v⟩"]);
+  assert.deepEqual(commands('property k : "abc"\ntry\n  error "x"\non error k\nend try\ndo shell script k'), ["⟨k⟩"]);
+});
+
 test("keeps the four branches of a task dispatcher distinct", () => {
   const source = [
     'property t : "id1"',

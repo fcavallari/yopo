@@ -93,6 +93,8 @@ function constantProperties(lines: string[], blocked: Set<number>): { constants:
     const copy = /\bcopy\s+.+\s+to\s+(.+)$/i.exec(code);
     if (copy) names(copy[1]).forEach(name => assigned.add(name));
     for (const match of code.matchAll(/\brepeat\s+with\s+([A-Za-z_]\w*)/gi)) assigned.add(match[1].toLowerCase());
+    const caught = /^\s*on\s+error\b(.*)$/i.exec(code);
+    if (caught) names(caught[1]).forEach(name => assigned.add(name));
     const global = /^\s*global\s+(.+)$/i.exec(code);
     if (global) names(global[1]).forEach(name => globals.add(name));
   });
@@ -106,36 +108,63 @@ function constantProperties(lines: string[], blocked: Set<number>): { constants:
   return { constants, globals };
 }
 
-const OPENS_BLOCK = /^\s*(?:if\b.*\bthen|repeat\b.*|try|tell\b(?!.*\bto\b).*|considering\b.*|ignoring\b.*|using\s+terms\s+from\b.*|with\s+(?:timeout|transaction)\b.*)$/i;
-const CLOSES_BLOCK = /^\s*end(?:\s+(?:if|repeat|try|tell|considering|ignoring|using|timeout|transaction))?\s*$/i;
-const codeOnly = (line: string): string => withoutStrings(line).replace(/\s*(?:--|#).*$/, "").replace(/\(\*.*?\*\)/g, " ");
+const OPENS_BLOCK = /^(?:if\b.*\bthen|repeat\b.*|try|tell\b(?!.*\bto\b).*|considering\b.*|ignoring\b.*|using\s+terms\s+from\b.*|with\s+(?:timeout|transaction)\b.*)$/i;
+const CLOSES_BLOCK = /^end(?:\s+(?:if|repeat|try|tell|considering|ignoring|using|timeout|transaction))?$/i;
+const codeOnly = (line: string): string => withoutStrings(line).replace(/\s*(?:--|#).*$/, "").replace(/\(\*.*?\*\)/g, " ").trim();
+
+interface Regions {
+  /** Region of each line: "top" or "handler:<line>". */
+  regionAt: string[];
+  /** Handler parameters and local/global names; they hide properties. */
+  shadow: Map<string, Set<string>>;
+  /** Regions whose block structure could not be followed; no single assignments or constants there. */
+  unreliable: Set<string>;
+  /** Lines whose `set x to` is the only assignment of x in its region, made outside any block. */
+  single: Set<number>;
+}
 
 /**
- * Lines whose `set x to` is the only assignment of x in its handler (or in the top-level code),
- * made outside any block. Such a value holds for every later line of that region.
+ * Splits the source into handler regions and finds assignments that hold for the rest of their region.
+ * Any closer without a recognized opener marks the region unreliable, so a missed opener fails closed.
  */
-function singleAssignments(lines: string[], blocked: Set<number>): Set<number> {
+function scanRegions(lines: string[], blocked: Set<number>): Regions {
+  const regionAt: string[] = [];
+  const shadow = new Map<string, Set<string>>([["top", new Set()]]);
+  const unreliable = new Set<string>();
   const counts = new Map<string, number>();
-  const candidates: Array<{ key: string; line: number }> = [];
+  const candidates: Array<{ key: string; region: string; line: number }> = [];
   let region = "top"; let handler: string | undefined; let depth = 0;
   lines.forEach((raw, index) => {
+    regionAt[index] = region;
     if (blocked.has(index + 1)) return;
     const line = codeOnly(raw.replace(/\r$/, ""));
     const opened = handlerParameters(line);
-    if (opened && handler === undefined) { handler = opened.name; region = `handler:${index}`; depth = 0; return; }
-    if (handler !== undefined && new RegExp(`^\\s*end\\s+${handler}\\b`, "i").test(line)) { handler = undefined; region = "top"; depth = 0; return; }
+    if (opened && handler === undefined) {
+      handler = opened.name; region = `handler:${index}`; depth = 0;
+      regionAt[index] = region; shadow.set(region, new Set(opened.parameters));
+      return;
+    }
+    if (handler !== undefined && depth === 0 && (new RegExp(`^end\\s+${handler}\\b`, "i").test(line) || /^end$/i.test(line))) {
+      handler = undefined; region = "top"; depth = 0;
+      return;
+    }
+    const declaration = /^(?:local|global)\s+(.+)$/i.exec(line);
+    if (declaration && handler !== undefined) names(declaration[1]).forEach(name => shadow.get(region)!.add(name));
     const targets: string[] = [];
     for (const match of line.matchAll(/\bset\s+(.+?)\s+to\b/gi)) targets.push(...names(match[1]));
     const copy = /\bcopy\s+.+\s+to\s+(.+)$/i.exec(line);
     if (copy) targets.push(...names(copy[1]));
     for (const match of line.matchAll(/\brepeat\s+with\s+([A-Za-z_]\w*)/gi)) targets.push(match[1].toLowerCase());
+    const caught = /^on\s+error\b(.*)$/i.exec(line);
+    if (caught) targets.push(...names(caught[1]));
     for (const name of targets) counts.set(`${region}:${name}`, (counts.get(`${region}:${name}`) ?? 0) + 1);
-    const simple = /^\s*set\s+([A-Za-z_]\w*)\s+to\b/i.exec(line);
-    if (simple && depth === 0) candidates.push({ key: `${region}:${simple[1].toLowerCase()}`, line: index });
-    if (CLOSES_BLOCK.test(line)) depth = Math.max(0, depth - 1);
+    const simple = /^set\s+([A-Za-z_]\w*)\s+to\b/i.exec(line);
+    if (simple && depth === 0) candidates.push({ key: `${region}:${simple[1].toLowerCase()}`, region, line: index });
+    if (/^end\b/i.test(line)) { if (CLOSES_BLOCK.test(line) && depth > 0) depth--; else unreliable.add(region); }
     else if (OPENS_BLOCK.test(line)) depth++;
   });
-  return new Set(candidates.filter(candidate => counts.get(candidate.key) === 1).map(candidate => candidate.line));
+  const single = new Set(candidates.filter(candidate => counts.get(candidate.key) === 1 && !unreliable.has(candidate.region)).map(candidate => candidate.line));
+  return { regionAt, shadow, unreliable, single };
 }
 
 function handlerParameters(line: string): { name: string; parameters: string[] } | undefined {
@@ -184,19 +213,22 @@ export function extractShellSinks(source: string): ShellSink[] {
   for (let index = 0; index < lines.length - 1; index++) lineStarts.push(lineStarts[index] + lines[index].length + 1);
   const blocked = nonCodeLineStarts(source);
   const { constants, globals } = constantProperties(lines, blocked);
-  const single = singleAssignments(lines, blocked);
-  const topStable = new Map<string, Parts>();
-  const scope: Scope = { env: new Map(), stable: topStable, constants, shadowed: new Set() };
-  let handler: string | undefined;
+  const { regionAt, shadow, unreliable, single } = scanRegions(lines, blocked);
+  const stableByRegion = new Map<string, Map<string, Parts>>();
+  const scope: Scope = { env: new Map(), stable: new Map(), constants, shadowed: new Set() };
+  let region: string | undefined;
   const sinks: ShellSink[] = [];
   for (let current = 0; current < lines.length && sinks.length < MAX_SINKS; current++) {
     if (blocked.has(current + 1)) continue;
     const line = lines[current].replace(/\r$/, "");
-    const opened = handlerParameters(line);
-    if (opened && handler === undefined) { handler = opened.name; scope.shadowed = new Set(opened.parameters); scope.stable = new Map(); }
-    else if (handler !== undefined && new RegExp(`^\\s*end\\s+${handler}\\b`, "i").test(line)) { handler = undefined; scope.shadowed = new Set(); scope.stable = topStable; }
-    const declaration = /^\s*(?:local|global)\s+(.+)$/i.exec(withoutStrings(line));
-    if (declaration && handler !== undefined) names(declaration[1]).forEach(name => scope.shadowed.add(name));
+    if (regionAt[current] !== region) {
+      region = regionAt[current];
+      if (!stableByRegion.has(region)) stableByRegion.set(region, new Map());
+      scope.stable = stableByRegion.get(region)!;
+      scope.shadowed = shadow.get(region) ?? new Set();
+      scope.constants = unreliable.has(region) ? new Map() : constants;
+      scope.env.clear();
+    }
     if (BLOCK_LINE.test(line)) scope.env.clear();
 
     const shell = shellPrefix(line);
