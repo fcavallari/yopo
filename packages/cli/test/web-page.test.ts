@@ -300,3 +300,40 @@ test("maps a finding seen only after decoding and selects its whole sample line"
   assert.equal(get("source").selectionStart, 13);
   assert.equal(get("source").selectionEnd, twoLineSource.length);
 });
+
+test("trip mode starts from #viagem, survives summary links and turns off from the mark", () => {
+  const classes = new Set<string>();
+  const windowListeners = new Map<string, (event?: { key?: string }) => unknown>();
+  const location = { hash: "#viagem", pathname: "/", search: "" };
+  const urls: string[] = [];
+  const elements = new Map<string, Element>();
+  const document = {
+    title: "",
+    documentElement: { classList: { toggle(name: string, on: boolean) { if (on) classes.add(name); else classes.delete(name); } } },
+    getElementById(id: string) { if (!elements.has(id)) elements.set(id, new Element()); return elements.get(id)!; },
+    createElement(tagName: string) { return new Element(tagName); },
+    createTextNode(text: string) { const node = new Element(); node.textContent = text; return node; },
+  };
+  const window = { addEventListener(name: string, listener: (event?: { key?: string }) => unknown) { windowListeners.set(name, listener); } };
+  const history = { replaceState(_state: unknown, _title: string, url: string) { urls.push(url); location.hash = url.startsWith("#") ? url : ""; } };
+  runInNewContext(script, { document, window, location, history, fetch: async () => Response.json({}), Event, TextDecoder, TextEncoder });
+
+  assert.ok(classes.has("trip"));
+  assert.equal(document.title, "Yopo — modo viagem");
+  assert.match(htmlPage, /<a id="trip" class="mark-link" href="#viagem"/);
+
+  location.hash = "#findings-section";
+  windowListeners.get("hashchange")!();
+  assert.ok(classes.has("trip"));
+
+  document.getElementById("trip").dispatchEvent(new Event("click"));
+  assert.ok(!classes.has("trip"));
+  assert.equal(document.title, "Yopo — análise de AppleScript");
+  assert.equal(urls.at(-1), "/");
+
+  location.hash = "#viagem";
+  windowListeners.get("hashchange")!();
+  assert.ok(classes.has("trip"));
+  windowListeners.get("keydown")!({ key: "Escape" });
+  assert.ok(!classes.has("trip"));
+});
