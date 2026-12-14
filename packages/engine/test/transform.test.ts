@@ -343,3 +343,15 @@ test("keeps credential and line ending parameters outside the shell argument", (
     assert.equal(result.partial, false);
   }
 });
+
+test("uses a variable named password as the operand of quoted form", () => {
+  const result = transformSource('set password to "hello"\ndo shell script quoted form of password');
+  assert.match(result.text, /do shell script "'hello'"/);
+  assert.equal(result.partial, false);
+});
+
+test("invalidates stale values after an unrecognized copy statement", () => {
+  const result = transformSource('set x to "safe"\ncopy "evil" ¬\n to x\ndo shell script x');
+  assert.match(result.text, /do shell script x/);
+  assert.equal(result.partial, true);
+});

@@ -34,7 +34,7 @@ function shellModifier(expression: string): { start: number; end: number } | und
       const match = /^(?:with(?:out)?\s+administrator\s+privileges|with(?:out)?\s+altering\s+line\s+endings|user\s+name|password)\b/i.exec(expression.slice(index, index + 80));
       if (match) return { start: index, end: index + match[0].length };
     } else if ((char === "u" || char === "U" || char === "p" || char === "P") && /\s/.test(expression[index - 1] ?? "")) {
-      if (/[&,(]/.test(preceding)) continue;
+      if (/[&,(]/.test(preceding) || /\b(?:of|as)\s+$/i.test(expression.slice(Math.max(0, index - 12), index))) continue;
       const match = /^(?:user\s+name|password)\b/i.exec(expression.slice(index, index + 80));
       if (match) return { start: index, end: index + match[0].length };
     }
@@ -310,6 +310,7 @@ export function transformSource(source: string, maxDepth = 3): TransformResult {
     const copy = /^\s*copy\s+.+?\s+to\s+([A-Za-z_]\w*)(?:\s*\(\*.*\*\))*\s*(?:(?:--|#).*)?$/i.exec(line);
     if (copy) values.delete(copy[1].toLowerCase());
     const match = line.match(/^\s*set\s+([A-Za-z_]\w*)\s+to\s+(.+)$/i);
+    if (/^\s*(?:copy|set)\b/i.test(line) && !copy && !match) values.clear();
     if (match) {
       const expression = match[2]; const start = offset + line.indexOf(expression);
       let substitution;
