@@ -54,6 +54,15 @@ test("groups findings by rule, most severe first, with source and lines", () => 
   assert.equal(findings.match(/ioreg/g)?.length, 1);
 });
 
+test("merges sources that show the same evidence on the same lines", () => {
+  const report = renderMarkdown({ ...result, indicators: [], findings: [
+    finding("tcc", "low", "tccutil reset", 2, "decoded"),
+    finding("tcc", "low", "tccutil reset", 2, "shell-sink"),
+    finding("tcc", "low", "tccutil reset", 5, "original"),
+  ] });
+  assert.match(report, /### low · TCC\n- Reconstructed, Shell command · line 2\n````\ntccutil reset\n````\n- Original · line 5\n/);
+});
+
 test("groups indicators by type and value", () => {
   const indicator = (value: string, line: number, sourceKind: "original" | "decoded") => ({ type: "command" as const, value, evidence: value, span: at(line), sourceKind });
   const report = renderMarkdown({ ...result, indicators: [indicator("sh", 5, "decoded"), indicator("curl", 2, "decoded"), indicator("sh", 1, "original"), indicator("sh", 5, "decoded")] });

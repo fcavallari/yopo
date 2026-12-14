@@ -109,11 +109,12 @@ test("groups findings by rule and indicators by value, most severe first", async
   const items = (id: string) => descendants(get(id)).filter(element => element.className === "item").map(visibleText);
   const findings = items("findings");
   assert.equal(findings.length, 2);
-  assert.match(findings[0], /^alto.*TCC.*Original · linhas 1, 2 · tccutil reset.*Comando shell · linhas 1, 2 · tccutil reset$/s);
+  assert.match(findings[0], /^alto.*TCC\)Original, Comando shell · linhas 1, 2 · tccutil reset$/s);
   assert.match(findings[1], /^médio.*Original · linhas 1, 2 · do shell script$/s);
+  assert.equal(get("finding-count").textContent, "2");
   get("language").value = "en";
   get("language").dispatchEvent(new Event("change"));
-  assert.match(items("findings")[0], /Shell command · lines 1, 2 · tccutil reset/);
+  assert.match(items("findings")[0], /Original, Shell command · lines 1, 2 · tccutil reset/);
   get("language").value = "pt";
   get("language").dispatchEvent(new Event("change"));
   get("source").value = 'do shell script "curl https://x.invalid"\ndo shell script "curl https://x.invalid"';
@@ -121,6 +122,7 @@ test("groups findings by rule and indicators by value, most severe first", async
   const indicators = items("indicators");
   assert.equal(new Set(indicators).size, indicators.length);
   assert.ok(indicators.includes("URLOriginal · linhas 1, 2 · https://x.invalid"));
+  assert.equal(get("indicator-count").textContent, String(indicators.length));
 });
 
 test("translates the new finding titles and the crypto-address indicator", async () => {

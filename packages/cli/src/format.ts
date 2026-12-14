@@ -62,14 +62,14 @@ export function renderMarkdown(result: AnalysisResult): string {
   for (const group of findingGroups) {
     lines.push("", `### ${group[0].severity} · ${group[0].title}`);
     for (const row of placeRows(group.map(finding => ({ kind: finding.sourceKind, line: finding.span.start.line, text: finding.evidence })))) {
-      lines.push(`- ${SOURCE_LABEL[row.kind]} · ${lineList(row.lines)}`, block(row.text));
+      lines.push(`- ${placeLabel(row)}`, block(row.text));
     }
   }
   lines.push("", "## Indicators");
   const indicatorGroups = groupBy(result.indicators, indicator => `${indicator.type}\u0000${indicator.value}`).sort((a, b) => firstLine(a) - firstLine(b));
   for (const group of indicatorGroups) {
     const places = placeRows(group.map(indicator => ({ kind: indicator.sourceKind, line: indicator.span.start.line, text: "" })));
-    lines.push(`- ${group[0].type} · ${places.map(row => `${SOURCE_LABEL[row.kind]} · ${lineList(row.lines)}`).join("; ")}`, block(group[0].value));
+    lines.push(`- ${group[0].type} · ${places.map(placeLabel).join("; ")}`, block(group[0].value));
   }
   return lines.join("\n") + "\n";
 }
@@ -90,16 +90,28 @@ function groupBy<T>(items: T[], key: (item: T) => string): T[][] {
   return [...groups.values()];
 }
 
-/** One row per source and text, with its lines; exact repeats collapse. Rows run by first line, then original → reconstructed → shell command. */
-function placeRows(occurrences: Array<{ kind: SourceKind; line: number; text: string }>): Array<{ kind: SourceKind; text: string; lines: number[] }> {
-  const rows = new Map<string, { kind: SourceKind; text: string; lines: Set<number> }>();
+/**
+ * One row per source and text, with its lines; exact repeats collapse, and sources with the same text on the
+ * same lines share a row. Rows run by first line, then original → reconstructed → shell command.
+ */
+function placeRows(occurrences: Array<{ kind: SourceKind; line: number; text: string }>): Array<{ kinds: SourceKind[]; text: string; lines: number[] }> {
+  const bySource = new Map<string, { kind: SourceKind; text: string; lines: Set<number> }>();
   for (const occurrence of occurrences) {
-    const key = `${occurrence.kind}\u0000${occurrence.text}`;
-    const row = rows.get(key) ?? { kind: occurrence.kind, text: occurrence.text, lines: new Set<number>() };
+    const key = JSON.stringify([occurrence.kind, occurrence.text]);
+    const row = bySource.get(key) ?? { kind: occurrence.kind, text: occurrence.text, lines: new Set<number>() };
     row.lines.add(occurrence.line);
-    rows.set(key, row);
+    bySource.set(key, row);
   }
-  return [...rows.values()]
-    .map(row => ({ kind: row.kind, text: row.text, lines: [...row.lines].sort((a, b) => a - b) }))
-    .sort((a, b) => a.lines[0] - b.lines[0] || SOURCE_RANK[a.kind] - SOURCE_RANK[b.kind]);
+  const merged = new Map<string, { kinds: SourceKind[]; text: string; lines: number[] }>();
+  for (const row of bySource.values()) {
+    const lines = [...row.lines].sort((a, b) => a - b);
+    const key = JSON.stringify([row.text, lines]);
+    const existing = merged.get(key);
+    if (existing) existing.kinds.push(row.kind); else merged.set(key, { kinds: [row.kind], text: row.text, lines });
+  }
+  const rows = [...merged.values()];
+  for (const row of rows) row.kinds.sort((a, b) => SOURCE_RANK[a] - SOURCE_RANK[b]);
+  return rows.sort((a, b) => a.lines[0] - b.lines[0] || SOURCE_RANK[a.kinds[0]] - SOURCE_RANK[b.kinds[0]]);
 }
+
+const placeLabel = (row: { kinds: SourceKind[]; lines: number[] }): string => `${row.kinds.map(kind => SOURCE_LABEL[kind]).join(", ")} · ${lineList(row.lines)}`;

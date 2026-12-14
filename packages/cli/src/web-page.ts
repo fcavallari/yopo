@@ -211,17 +211,25 @@ function groupBy(items, key) {
   for (const item of items) { const name = key(item); if (groups.has(name)) groups.get(name).push(item); else groups.set(name, [item]); }
   return [...groups.values()];
 }
-// One row per source and text, with its lines; exact repeats collapse.
+// One row per source and text, with its lines; exact repeats collapse, and sources with the same text on the same lines share a row.
 function placeRows(items, text) {
-  const rows = new Map();
+  const bySource = new Map();
   for (const item of items) {
     const name = JSON.stringify([item.sourceKind, text(item)]);
-    if (!rows.has(name)) rows.set(name, { kind: item.sourceKind, text: text(item), lines: new Set() });
-    rows.get(name).lines.add(item.span.start.line);
+    if (!bySource.has(name)) bySource.set(name, { kind: item.sourceKind, text: text(item), lines: new Set() });
+    bySource.get(name).lines.add(item.span.start.line);
   }
-  return [...rows.values()].map(row => ({ kind: row.kind, text: row.text, lines: [...row.lines].sort((a, b) => a - b) }))
-    .sort((a, b) => a.lines[0] - b.lines[0] || sourceRank[a.kind] - sourceRank[b.kind]);
+  const merged = new Map();
+  for (const row of bySource.values()) {
+    const lines = [...row.lines].sort((a, b) => a - b);
+    const name = JSON.stringify([row.text, lines]);
+    if (merged.has(name)) merged.get(name).kinds.push(row.kind); else merged.set(name, { kinds: [row.kind], text: row.text, lines });
+  }
+  const rows = [...merged.values()];
+  for (const row of rows) row.kinds.sort((a, b) => sourceRank[a] - sourceRank[b]);
+  return rows.sort((a, b) => a.lines[0] - b.lines[0] || sourceRank[a.kinds[0]] - sourceRank[b.kinds[0]]);
 }
+function placeLabel(row) { return row.kinds.map(sourceLabel).join(", ") + " · " + lineList(row.lines); }
 const getDiagnosticCopy = () => locale === "pt" ? {
   UNRESOLVED_DYNAMIC_SHELL_ARGUMENT: ["Comando de shell parcialmente dinâmico", "Parte do comando depende de um valor que não pôde ser determinado."],
   MAX_TRANSFORM_SIZE: ["Limite de tamanho atingido", "A reconstrução foi interrompida para limitar o tamanho do resultado."],
@@ -236,8 +244,10 @@ const indicatorKeys = { "encoded-blob":"blob", "crypto-address":"cryptoAddress" 
 const techniqueKeys = { "variable-propagation":"variable", "static-fragment":"fragment" };
 function renderResult(result) {
   document.getElementById("transform-count").textContent = String(result.transformations.length);
-  document.getElementById("finding-count").textContent = String(result.findings.length);
-  document.getElementById("indicator-count").textContent = String(result.indicators.length);
+  const findingGroups = groupBy(result.findings, item => item.id).sort((a, b) => severityRank[a[0].severity] - severityRank[b[0].severity] || firstLine(a) - firstLine(b));
+  const indicatorGroups = groupBy(result.indicators, item => JSON.stringify([item.type, item.value])).sort((a, b) => firstLine(a) - firstLine(b));
+  document.getElementById("finding-count").textContent = String(findingGroups.length);
+  document.getElementById("indicator-count").textContent = String(indicatorGroups.length);
   document.getElementById("reconstructed").textContent = result.reconstructedSource;
   document.getElementById("diagnostic-section").hidden = !(result.diagnostics || []).length;
   showList("diagnostics", result.diagnostics || [], (container, item) => {
@@ -248,12 +258,10 @@ function renderResult(result) {
   showCandidates(result.commandCandidates || []);
   showManifests(result.targetManifests || []);
   showList("transformations", result.transformations, (container, item) => addItem(container, t(techniqueKeys[item.technique] || item.technique), item.original + " → " + item.decoded));
-  const findingGroups = groupBy(result.findings, item => item.id).sort((a, b) => severityRank[a[0].severity] - severityRank[b[0].severity] || firstLine(a) - firstLine(b));
   showList("findings", findingGroups, (container, group) => addItem(container, findingKeys[group[0].id] ? t(findingKeys[group[0].id]) : group[0].title,
-    placeRows(group, item => item.evidence).map(row => sourceLabel(row.kind) + " · " + lineList(row.lines) + " · " + row.text), t(group[0].severity)));
-  const indicatorGroups = groupBy(result.indicators, item => JSON.stringify([item.type, item.value])).sort((a, b) => firstLine(a) - firstLine(b));
+    placeRows(group, item => item.evidence).map(row => placeLabel(row) + " · " + row.text), t(group[0].severity)));
   showList("indicators", indicatorGroups, (container, group) => addItem(container, t(indicatorKeys[group[0].type] || group[0].type),
-    [placeRows(group, () => "").map(row => sourceLabel(row.kind) + " · " + lineList(row.lines)).join("; ") + " · " + group[0].value]));
+    [placeRows(group, () => "").map(placeLabel).join("; ") + " · " + group[0].value]));
 }
 button.addEventListener("click", async () => {
   if (!source.value.trim()) { setStatus("emptyInput"); return; }
