@@ -28,7 +28,7 @@ test("writes a report to the requested output path", async () => {
   });
   assert.equal(code, 0);
   assert.equal(written[0][0], "report.json");
-  assert.equal(JSON.parse(written[0][1]).schemaVersion, "1.2");
+  assert.equal(JSON.parse(written[0][1]).schemaVersion, "1.3");
   assert.deepEqual(JSON.parse(written[0][1]).commandCandidates, []);
 });
 
@@ -42,7 +42,7 @@ test("CLI JSON exposes a selected static-list command and its original use span"
   });
   const report = JSON.parse(output.join(""));
   assert.equal(code, 10);
-  assert.equal(report.schemaVersion, "1.2");
+  assert.equal(report.schemaVersion, "1.3");
   assert.equal(report.source, source);
   assert.equal(report.partial, false);
   assert.deepEqual(report.commandCandidates, []);
@@ -82,7 +82,7 @@ test("CLI JSON reports possible loop commands separately from proven transformat
   });
   const report = JSON.parse(output.join(""));
   assert.equal(code, 20);
-  assert.equal(report.schemaVersion, "1.2");
+  assert.equal(report.schemaVersion, "1.3");
   assert.equal(report.partial, true);
   assert.equal(report.commandCandidates.length, 2);
   assert.deepEqual(report.commandCandidates.map((candidate: { value: string; status: string; execution: string; definitionSpan: { start: { offset: number; column: number } } }) =>
@@ -119,7 +119,7 @@ test("CLI JSON carries ordered manifest fields and exact original spans", async 
   });
   const report = JSON.parse(output.join(""));
   assert.equal(code, 0);
-  assert.equal(report.schemaVersion, "1.2");
+  assert.equal(report.schemaVersion, "1.3");
   assert.deepEqual(report.commandCandidates, []);
   assert.equal(report.targetManifests[0].execution, "unknown");
   assert.deepEqual(report.targetManifests[0].rows.map((row: { label: { status: string }; path: { status: string } }) => [row.label.status, row.path.status]), [["proven", "proven"], ["proven", "symbolic"]]);

@@ -8,6 +8,7 @@ export function extractIndicators(text: string, sourceKind: "original" | "decode
     ["domain", /\b(?:[a-z0-9-]+\.)+[a-z]{2,}\b/gi],
     ["path", /(?:~\/|\/(?:tmp|Users|Library|private|var)\/)(?:[\w .-]+\/)*[\w .-]+/g],
     ["command", /\b(?:curl|wget|osascript|bash|sh|python)\b/gi],
+    ["crypto-address", /\b0x[a-fA-F0-9]{40}\b/g],
     ["encoded-blob", /\b(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)(?=$|[^A-Za-z0-9+/])/g],
   ];
   const output: Indicator[] = [];

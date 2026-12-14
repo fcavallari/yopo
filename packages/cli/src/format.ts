@@ -1,4 +1,4 @@
-import type { AnalysisResult, TargetField } from "@yopo/engine";
+import type { AnalysisResult, Finding, TargetField } from "@yopo/engine";
 export const renderJson = (result: AnalysisResult): string => JSON.stringify(result, null, 2) + "\n";
 const block = (value: string): string => {
   let longest = 3;
@@ -18,7 +18,14 @@ const fieldLines = (name: string, field: TargetField): string[] => {
   return lines;
 };
 export function renderMarkdown(result: AnalysisResult): string {
-  const lines = ["# Yopo analysis report", "", `Schema: \`${result.schemaVersion}\``, `Status: ${result.partial ? "partial" : "complete"}`, "", "## Reconstructed source", block(result.reconstructedSource)];
+  const lines = ["# Yopo analysis report", "", `Schema: \`${result.schemaVersion}\``, `Status: ${result.partial ? "partial" : "complete"}`];
+  if (result.shellSinks.length) {
+    lines.push("", "## Shell commands", "Commands in source order; execution unknown. ⟨…⟩ marks a part Yopo could not prove.");
+    for (const sink of result.shellSinks) {
+      lines.push(`- Line ${sink.span.start.line}, column ${sink.span.start.column} · ${sink.status}${sink.truncated ? " · truncated" : ""}`, block(sink.command));
+    }
+  }
+  lines.push("", "## Reconstructed source", block(result.reconstructedSource));
   if (result.diagnostics.length) {
     lines.push("", "## Analysis limits");
     for (const diagnostic of result.diagnostics) {
@@ -50,8 +57,61 @@ export function renderMarkdown(result: AnalysisResult): string {
     }
   }
   lines.push("", "## Findings");
-  for (const finding of result.findings) lines.push(`- **${finding.severity}** ${finding.title}:\n${block(finding.evidence)}`);
+  const findingGroups = groupBy(result.findings, finding => finding.id)
+    .sort((a, b) => SEVERITY_RANK[a[0].severity] - SEVERITY_RANK[b[0].severity] || firstLine(a) - firstLine(b));
+  for (const group of findingGroups) {
+    lines.push("", `### ${group[0].severity} · ${group[0].title}`);
+    for (const row of placeRows(group.map(finding => ({ kind: finding.sourceKind, line: finding.span.start.line, text: finding.evidence })))) {
+      lines.push(`- ${placeLabel(row)}`, block(row.text));
+    }
+  }
   lines.push("", "## Indicators");
-  for (const indicator of result.indicators) lines.push(`- ${indicator.type}:\n${block(indicator.value)}`);
+  const indicatorGroups = groupBy(result.indicators, indicator => `${indicator.type}\u0000${indicator.value}`).sort((a, b) => firstLine(a) - firstLine(b));
+  for (const group of indicatorGroups) {
+    const places = placeRows(group.map(indicator => ({ kind: indicator.sourceKind, line: indicator.span.start.line, text: "" })));
+    lines.push(`- ${group[0].type} · ${places.map(placeLabel).join("; ")}`, block(group[0].value));
+  }
   return lines.join("\n") + "\n";
 }
+
+type SourceKind = Finding["sourceKind"];
+const SOURCE_LABEL: Record<SourceKind, string> = { original: "Original", decoded: "Reconstructed", "shell-sink": "Shell command" };
+const SOURCE_RANK: Record<SourceKind, number> = { original: 0, decoded: 1, "shell-sink": 2 };
+const SEVERITY_RANK: Record<Finding["severity"], number> = { critical: 0, high: 1, medium: 2, low: 3, info: 4 };
+const lineList = (lines: number[]): string => `${lines.length > 1 ? "lines" : "line"} ${lines.join(", ")}`;
+const firstLine = (items: Array<{ span: { start: { line: number } } }>): number => items.reduce((least, item) => Math.min(least, item.span.start.line), Infinity);
+
+function groupBy<T>(items: T[], key: (item: T) => string): T[][] {
+  const groups = new Map<string, T[]>();
+  for (const item of items) {
+    const group = groups.get(key(item));
+    if (group) group.push(item); else groups.set(key(item), [item]);
+  }
+  return [...groups.values()];
+}
+
+/**
+ * One row per source and text, with its lines; exact repeats collapse, and sources with the same text on the
+ * same lines share a row. Rows run by first line, then original → reconstructed → shell command.
+ */
+function placeRows(occurrences: Array<{ kind: SourceKind; line: number; text: string }>): Array<{ kinds: SourceKind[]; text: string; lines: number[] }> {
+  const bySource = new Map<string, { kind: SourceKind; text: string; lines: Set<number> }>();
+  for (const occurrence of occurrences) {
+    const key = JSON.stringify([occurrence.kind, occurrence.text]);
+    const row = bySource.get(key) ?? { kind: occurrence.kind, text: occurrence.text, lines: new Set<number>() };
+    row.lines.add(occurrence.line);
+    bySource.set(key, row);
+  }
+  const merged = new Map<string, { kinds: SourceKind[]; text: string; lines: number[] }>();
+  for (const row of bySource.values()) {
+    const lines = [...row.lines].sort((a, b) => a - b);
+    const key = JSON.stringify([row.text, lines]);
+    const existing = merged.get(key);
+    if (existing) existing.kinds.push(row.kind); else merged.set(key, { kinds: [row.kind], text: row.text, lines });
+  }
+  const rows = [...merged.values()];
+  for (const row of rows) row.kinds.sort((a, b) => SOURCE_RANK[a] - SOURCE_RANK[b]);
+  return rows.sort((a, b) => a.lines[0] - b.lines[0] || SOURCE_RANK[a.kinds[0]] - SOURCE_RANK[b.kinds[0]]);
+}
+
+const placeLabel = (row: { kinds: SourceKind[]; lines: number[] }): string => `${row.kinds.map(kind => SOURCE_LABEL[kind]).join(", ")} · ${lineList(row.lines)}`;

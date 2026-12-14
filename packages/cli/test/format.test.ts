@@ -3,12 +3,71 @@ import test from "node:test";
 import { renderJson, renderMarkdown } from "../src/format.js";
 import { analyzeSource } from "@yopo/engine";
 
-const result = { schemaVersion: "1.2" as const, source: "curl https://evil.example", reconstructedSource: "curl https://evil.example", transformations: [], diagnostics: [], partial: false, commandCandidates: [], targetManifests: [], indicators: [{ type: "url" as const, value: "https://evil.example", evidence: "https://evil.example", span: { start: { offset: 0, line: 1, column: 1 }, end: { offset: 20, line: 1, column: 21 } }, sourceKind: "decoded" as const }], findings: [] };
+const result = { schemaVersion: "1.3" as const, source: "curl https://evil.example", reconstructedSource: "curl https://evil.example", transformations: [], diagnostics: [], partial: false, commandCandidates: [], targetManifests: [], shellSinks: [], indicators: [{ type: "url" as const, value: "https://evil.example", evidence: "https://evil.example", span: { start: { offset: 0, line: 1, column: 1 }, end: { offset: 20, line: 1, column: 21 } }, sourceKind: "decoded" as const }], findings: [] };
 
 test("renders versioned JSON and inert Markdown", () => {
-  assert.equal(JSON.parse(renderJson(result)).schemaVersion, "1.2");
+  assert.equal(JSON.parse(renderJson(result)).schemaVersion, "1.3");
   assert.match(renderMarkdown(result), /^# Yopo analysis report/);
   assert.match(renderMarkdown(result), /````\nhttps:\/\/evil\.example\n````/);
+});
+
+test("lists shell commands before the reconstructed source", () => {
+  const report = renderMarkdown(analyzeSource('set u to "https://" & host\ndo shell script "curl " & quoted form of u'));
+  const section = report.indexOf("## Shell commands");
+  assert.ok(section > 0 && section < report.indexOf("## Reconstructed source"));
+  assert.match(report, /Commands in source order; execution unknown\. ⟨…⟩ marks a part Yopo could not prove\./);
+  assert.match(report, /- Line 2, column 17 · symbolic\n````\ncurl 'https:\/\/⟨host⟩'\n````/);
+});
+
+test("fences hostile shell command text", () => {
+  const report = renderMarkdown(analyzeSource('do shell script "echo ````\n[click](https://bad.example)"'));
+  assert.match(report, /`````\necho ````\n\[click\]\(https:\/\/bad\.example\)\n`````/);
+});
+
+test("omits the shell command section when there are no sinks", () => {
+  assert.doesNotMatch(renderMarkdown(result), /## Shell commands/);
+});
+
+test("marks a truncated shell command", () => {
+  const report = renderMarkdown(analyzeSource(`do shell script "${"a".repeat(9000)}"`));
+  assert.match(report, /- Line 1, column 17 · proven · truncated/);
+});
+
+const at = (line: number) => ({ start: { offset: 0, line, column: 1 }, end: { offset: 1, line, column: 2 } });
+const finding = (id: string, severity: "low" | "medium" | "critical", evidence: string, line: number, sourceKind: "original" | "decoded" | "shell-sink") =>
+  ({ id, severity, title: id.toUpperCase(), evidence, span: at(line), sourceKind });
+
+test("groups findings by rule, most severe first, with source and lines", () => {
+  const report = renderMarkdown({ ...result, indicators: [], findings: [
+    finding("shell-execution", "medium", "do shell script", 1, "original"),
+    finding("shell-execution", "medium", "do shell script", 3, "original"),
+    finding("shell-execution", "medium", "do shell script", 1, "decoded"),
+    finding("host", "low", "ioreg", 2, "decoded"),
+    finding("host", "low", "ioreg", 2, "decoded"),
+    finding("rce", "critical", "curl x | sh", 4, "shell-sink"),
+    finding("rce", "critical", 'curl x" & " | sh', 3, "decoded"),
+  ] });
+  const findings = report.slice(report.indexOf("## Findings"), report.indexOf("## Indicators"));
+  assert.deepEqual([...findings.matchAll(/^### (.+)$/gm)].map(match => match[1]), ["critical · RCE", "medium · SHELL-EXECUTION", "low · HOST"]);
+  assert.match(findings, /### critical · RCE\n- Reconstructed · line 3\n````\ncurl x" & " \| sh\n````\n- Shell command · line 4\n````\ncurl x \| sh\n````/);
+  assert.match(findings, /- Original · lines 1, 3\n````\ndo shell script\n````\n- Reconstructed · line 1\n/);
+  assert.equal(findings.match(/ioreg/g)?.length, 1);
+});
+
+test("merges sources that show the same evidence on the same lines", () => {
+  const report = renderMarkdown({ ...result, indicators: [], findings: [
+    finding("tcc", "low", "tccutil reset", 2, "decoded"),
+    finding("tcc", "low", "tccutil reset", 2, "shell-sink"),
+    finding("tcc", "low", "tccutil reset", 5, "original"),
+  ] });
+  assert.match(report, /### low · TCC\n- Reconstructed, Shell command · line 2\n````\ntccutil reset\n````\n- Original · line 5\n/);
+});
+
+test("groups indicators by type and value", () => {
+  const indicator = (value: string, line: number, sourceKind: "original" | "decoded") => ({ type: "command" as const, value, evidence: value, span: at(line), sourceKind });
+  const report = renderMarkdown({ ...result, indicators: [indicator("sh", 5, "decoded"), indicator("curl", 2, "decoded"), indicator("sh", 1, "original"), indicator("sh", 5, "decoded")] });
+  const indicators = report.slice(report.indexOf("## Indicators"));
+  assert.match(indicators, /- command · Original · line 1; Reconstructed · line 5\n````\nsh\n````\n- command · Reconstructed · line 2\n````\ncurl\n````/);
 });
 
 test("contains hostile Markdown evidence inside a fenced code block", () => {
