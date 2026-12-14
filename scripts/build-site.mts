@@ -17,7 +17,9 @@ const request = `    const response = await fetch("/api/analyze", { method: "POS
     const result = await response.json();`;
 if (!script.includes(request)) throw new Error("Web analysis request changed; update static build");
 const staticScript = 'import { analyzeSource } from "./engine/analyze.js";\n' + script.replace(request, '    if (/[\\x00-\\x08\\x0e-\\x1f]/.test(source.value)) throw new Error(t("failed"));\n    const result = analyzeSource(source.value);');
-const html = page.replace('    <nav aria-label="Ferramentas"><a href="/installer">Inspecionar instalador</a></nav>\n', "").replace('<meta charset="utf-8">', `<meta charset="utf-8">\n  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'">`).replace('href="/app.css"', 'href="./app.css"').replace('<script src="/app.js" defer></script>', '<script type="module" src="./app.js"></script>');
+const installerLink = '    <nav class="tools" aria-label="Ferramentas"><a href="/installer" data-i18n="installer">Inspecionar instalador</a></nav>\n';
+if (!page.includes(installerLink)) throw new Error("Installer link changed; update static build");
+const html = page.replace(installerLink, "").replace('<meta charset="utf-8">', `<meta charset="utf-8">\n  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'">`).replace('href="/app.css"', 'href="./app.css"').replace('<script src="/app.js" defer></script>', '<script type="module" src="./app.js"></script>');
 await Promise.all([
   writeFile(join(output, "index.html"), html),
   writeFile(join(output, "app.css"), styles),
