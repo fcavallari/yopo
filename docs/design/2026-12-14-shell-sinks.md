@@ -90,7 +90,9 @@ nada que o Yopo não consiga provar.
   256 partes e profundidade 32.
 - Markdown: seção `## Shell commands` logo após o status, antes do código
   reconstruído, com linha, status e bloco cercado.
-- Web: seção "Comandos shell" / "Shell commands" logo após as estatísticas.
+- Web: seção "Comandos shell" / "Shell commands". Depois do merge com o
+  redesign, ela fica abaixo de pontos de atenção e indicadores, antes de
+  "Comandos possíveis".
   Cada item tem botão de linha que seleciona o argumento na origem, selo de
   status e as partes dinâmicas destacadas. O texto é sempre inerte (DOM).
 
