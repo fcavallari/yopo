@@ -49,12 +49,31 @@ test("keeps quoted ampersands and rejects dynamic operands", () => {
 test("evaluates complete scalar lists without splitting decoder or quoted commas", () => {
   const source = '{"echo, now", string id {99, 117, 114, 108}, "tail" & " end"}';
   const list = evaluateStaticList(source);
-  assert.deepEqual(list, { source, elements: ["echo, now", "curl", "tail end"] });
+  assert.deepEqual(list, {
+    source,
+    elements: ["echo, now", "curl", "tail end"],
+    elementRanges: [{ start: 1, end: 12 }, { start: 14, end: 43 }, { start: 45, end: 60 }],
+  });
   assert.deepEqual(resolveStaticListItem(list!, "1", span), { resolved: true, value: "echo, now", technique: "list-index", span });
   assert.equal(resolveStaticListItem(list!, "+2", span).value, "curl");
   assert.equal(resolveStaticListItem(list!, "-1", span).value, "tail end");
   assert.equal(resolveStaticListItem(list!, "-3", span).value, "echo, now");
   assert.deepEqual(evaluateStaticList('{42, "string id {99, }"}')?.elements, [42, "string id {99, }"]);
+});
+
+test("records trimmed element ranges relative to the original list source", () => {
+  const source = ' \t{  "a" ,\t"a", ( "b" & "c" )  }  ';
+  const list = evaluateStaticList(source)!;
+  assert.equal(list.source, source);
+  assert.deepEqual(list.elements, ["a", "a", "bc"]);
+  assert.deepEqual(list.elementRanges, [
+    { start: 5, end: 8 },
+    { start: 11, end: 14 },
+    { start: 16, end: 29 },
+  ]);
+  assert.deepEqual(list.elementRanges.map(({ start, end }) => source.slice(start, end)), ['"a"', '"a"', '( "b" & "c" )']);
+  assert.equal(Object.isFrozen(list.elementRanges), true);
+  assert.equal(list.elementRanges.every(Object.isFrozen), true);
 });
 
 test("rejects incomplete, nested, dynamic, and multiline lists as a whole", () => {

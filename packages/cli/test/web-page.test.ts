@@ -5,10 +5,15 @@ import { analyzeSource } from "@yopo/engine";
 import { script } from "../src/web-page.js";
 
 class Element {
+  constructor(readonly tagName = "div") {}
   value = "";
   textContent = "";
   hidden = false;
   disabled = false;
+  type = "";
+  focused = false;
+  selectionStart = 0;
+  selectionEnd = 0;
   files: Array<{ size: number; name: string; arrayBuffer(): Promise<ArrayBuffer> }> = [];
   className = "";
   children: Element[] = [];
@@ -17,21 +22,24 @@ class Element {
   dispatchEvent(event: Event): unknown { return this.listeners.get(event.type)?.(); }
   append(...children: Element[]): void { this.children.push(...children); }
   replaceChildren(): void { this.children = []; }
+  focus(): void { this.focused = true; }
+  setSelectionRange(start: number, end: number): void { this.selectionStart = start; this.selectionEnd = end; }
 }
 
 function page(fetcher: typeof fetch) {
   const elements = new Map<string, Element>();
   const document = {
     getElementById(id: string) { if (!elements.has(id)) elements.set(id, new Element()); return elements.get(id)!; },
-    createElement() { return new Element(); },
+    createElement(tagName: string) { return new Element(tagName); },
     createTextNode(text: string) { const node = new Element(); node.textContent = text; return node; },
   };
   runInNewContext(script, { document, fetch: fetcher, Event, TextDecoder, TextEncoder });
   return document.getElementById.bind(document);
 }
 
-const resultFor = (source: string) => Response.json({ schemaVersion: "1.0", source, transformations: [], diagnostics: [], findings: [], indicators: [], reconstructedSource: source, partial: false });
+const resultFor = (source: string) => Response.json({ schemaVersion: "1.1", source, transformations: [], diagnostics: [], commandCandidates: [], findings: [], indicators: [], reconstructedSource: source, partial: false });
 const visibleText = (element: Element): string => element.textContent + element.children.map(visibleText).join("");
+const descendants = (element: Element): Element[] => element.children.flatMap(child => [child, ...descendants(child)]);
 const enginePage = () => page(async (url, init) => {
   assert.equal(url, "/api/analyze");
   return Response.json(analyzeSource(JSON.parse(String(init?.body)).source));
@@ -58,6 +66,43 @@ test("renders a dynamic list index unchanged with partial status", async () => {
   assert.match(visibleText(get("diagnostics")), /Comando de shell parcialmente dinâmico/);
   assert.equal(get("diagnostic-section").hidden, false);
   assert.doesNotMatch(visibleText(get("transformations")), /list-index/);
+  assert.equal(get("candidate-section").hidden, true);
+});
+
+test("renders real loop candidates as possible and selects each exact definition", async () => {
+  const get = enginePage();
+  const source = 'set cmds to {"id", "id"}\nrepeat with c in cmds\n  do shell script c\nend repeat';
+  get("source").value = source;
+  await get("analyze").dispatchEvent(new Event("click"));
+  assert.equal(get("candidate-section").hidden, false);
+  assert.equal(get("status").textContent, "Análise parcial");
+  assert.match(visibleText(get("diagnostics")), /UNRESOLVED_DYNAMIC_SHELL_ARGUMENT/);
+  assert.match(visibleText(get("candidates")), /Comando possível.*execução desconhecida/i);
+  assert.match(visibleText(get("candidates")), /linha 1, coluna 14/);
+  assert.match(visibleText(get("candidates")), /linha 1, coluna 20/);
+  const buttons = descendants(get("candidates")).filter(element => element.tagName === "button");
+  assert.equal(buttons.length, 2);
+  assert.ok(buttons.every(button => button.type === "button"));
+  buttons[1].dispatchEvent(new Event("click"));
+  assert.equal(get("source").focused, true);
+  assert.equal(get("source").selectionStart, 19);
+  assert.equal(get("source").selectionEnd, 23);
+});
+
+test("renders hostile candidate text inertly", async () => {
+  const source = 'set cmds to {"<img src=x onerror=alert(1)>"}';
+  const get = page(async () => Response.json({
+    schemaVersion: "1.1", source, reconstructedSource: source, transformations: [], diagnostics: [], findings: [], indicators: [], partial: true,
+    commandCandidates: [{ value: "<img src=x onerror=alert(1)>", status: "possible", execution: "unknown",
+      definitionSpan: { start: { offset: 13, line: 1, column: 14 }, end: { offset: 43, line: 1, column: 44 } },
+      loopSpan: { start: { offset: 44, line: 2, column: 1 }, end: { offset: 65, line: 2, column: 22 } },
+      sinkSpan: { start: { offset: 84, line: 3, column: 19 }, end: { offset: 85, line: 3, column: 20 } },
+    }],
+  }));
+  get("source").value = source;
+  await get("analyze").dispatchEvent(new Event("click"));
+  assert.match(visibleText(get("candidates")), /<img src=x onerror=alert\(1\)>/);
+  assert.equal(descendants(get("candidates")).some(element => element.tagName === "img"), false);
 });
 
 test("labels a selected shell prefix as partial and its command indicator as reconstructed", async () => {
@@ -120,7 +165,7 @@ test("explains partial diagnostics and labels alert provenance", async () => {
   const position = { offset: 16, line: 2, column: 1 };
   const span = { start: position, end: { offset: 22, line: 2, column: 7 } };
   const get = page(async () => Response.json({
-    schemaVersion: "1.0", source: "do shell script target", reconstructedSource: "do shell script target", transformations: [], partial: true,
+    schemaVersion: "1.1", source: "do shell script target", reconstructedSource: "do shell script target", transformations: [], commandCandidates: [], partial: true,
     diagnostics: [{ code: "UNRESOLVED_DYNAMIC_SHELL_ARGUMENT", message: "Shell command includes an unresolved dynamic expression", span }],
     findings: [{ id: "shell-execution", severity: "medium", title: "Shell command execution", evidence: "do shell script target", span, sourceKind: "decoded" }],
     indicators: [{ type: "url", value: "https://example.invalid", evidence: "https://example.invalid", span, sourceKind: "original" }],
@@ -141,4 +186,5 @@ test("keeps the diagnostics section hidden for a complete analysis", async () =>
   get("source").value = "return";
   await get("analyze").dispatchEvent(new Event("click"));
   assert.equal(get("diagnostic-section").hidden, true);
+  assert.equal(get("candidate-section").hidden, true);
 });

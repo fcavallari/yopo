@@ -3,6 +3,96 @@ import test from "node:test";
 
 import { transformSource } from "../src/transform.js";
 
+test("reports possible loop shell commands only after a safe complete body", () => {
+  const source = [
+    'set cmds to {"id", (character id 119) & "hoami"}',
+    'repeat with c in cmds',
+    '  try',
+    '    set out to do shell script c -- note',
+    '    if length of out is 36 then',
+    '      if out contains "-" then',
+    '        return out',
+    '      end if',
+    '    end if',
+    '  end try',
+    'end repeat',
+  ].join("\n");
+  const result = transformSource(source);
+  const candidates = result.commandCandidates;
+  assert.deepEqual(candidates.map(item => [item.value, item.status, item.execution]), [
+    ["id", "possible", "unknown"], ["whoami", "possible", "unknown"],
+  ]);
+  assert.deepEqual(candidates.map(item => source.slice(item.definitionSpan.start.offset, item.definitionSpan.end.offset)), ['"id"', '(character id 119) & "hoami"']);
+  assert.ok(candidates.every(item => source.slice(item.sinkSpan.start.offset, item.sinkSpan.end.offset) === "c"));
+  assert.ok(candidates.every(item => item.loopSpan.start.line === 2 && item.sinkSpan.start.line === 4));
+  assert.match(result.text, /do shell script c -- note/);
+  assert.equal(result.partial, true);
+});
+
+test("rejects a candidate set when a later iteration could see a mutation", () => {
+  const source = 'set cmds to {"id", "whoami"}\nrepeat with c in cmds\n  do shell script c\n  set item 2 of cmds to "evil"\nend repeat';
+  assert.deepEqual(transformSource(source).commandCandidates, []);
+});
+
+test("rejects an unconditional return that makes later list members unreachable", () => {
+  const source = 'set cmds to {"id", "whoami"}\nrepeat with c in cmds\n  set out to do shell script c\n  return out\nend repeat';
+  assert.deepEqual(transformSource(source).commandCandidates, []);
+});
+
+test("does not trust a loop after a skipped block-comment closing line", () => {
+  const source = 'set cmds to {"id", "whoami"}\n(* note\n*) set item 2 of cmds to "evil"\nrepeat with c in cmds\n  do shell script c\nend repeat';
+  assert.deepEqual(transformSource(source).commandCandidates, []);
+});
+
+test("rejects unsupported loop syntax and unknown statements", () => {
+  for (const body of [
+    '  set c to "evil"\n  do shell script c',
+    '  do shell script c & suffix',
+    '  do shell script c\n  my mutate(cmds)',
+    '  repeat with d in cmds\n    do shell script d\n  end repeat',
+  ]) {
+    const source = `set cmds to {"id", "whoami"}\nrepeat with c in cmds\n${body}\nend repeat`;
+    assert.deepEqual(transformSource(source).commandCandidates, [], body);
+  }
+});
+
+test("preserves duplicate values, exact CRLF offsets, and contents-of syntax", () => {
+  const source = 'set cmds to { "id", "id" }\r\nrepeat with c in cmds\r\n  do shell script contents of c\r\nend repeat';
+  const candidates = transformSource(source).commandCandidates;
+  assert.equal(candidates.length, 2);
+  assert.deepEqual(candidates.map(item => item.definitionSpan.start.column), [15, 21]);
+  assert.ok(candidates.every(item => source.slice(item.sinkSpan.start.offset, item.sinkSpan.end.offset) === "contents of c"));
+});
+
+test("does not claim candidates from incomplete, non-text, or oversized loops", () => {
+  const loops = [
+    'set cmds to {42}\nrepeat with c in cmds\n  do shell script c\nend repeat',
+    'set cmds to {"id"}\nrepeat with c in cmds\n  do shell script c',
+    `set cmds to {${Array(33).fill('"id"').join(",")}}\nrepeat with c in cmds\n  do shell script c\nend repeat`,
+    `set cmds to {"id"}\nrepeat with c in cmds\n${"\n".repeat(101)}  do shell script c\nend repeat`,
+  ];
+  for (const source of loops) assert.deepEqual(transformSource(source).commandCandidates, []);
+  assert.deepEqual(transformSource('set cmds to {"id"}\nrepeat with c in cmds\n  do shell script c\nend repeat', 0).commandCandidates, []);
+});
+
+test("caps decoded candidate characters and total candidate count", () => {
+  const loop = (name: string, members: string[]) => `set ${name} to {${members.map(value => JSON.stringify(value)).join(",")}}\nrepeat with c in ${name}\n  do shell script c\nend repeat`;
+  const withinChars = loop("cmds", ["x".repeat(50_000), "y".repeat(50_000)]);
+  assert.equal(transformSource(withinChars).commandCandidates.length, 2);
+  const beyondChars = loop("cmds", ["x".repeat(50_000), "y".repeat(50_001)]);
+  assert.deepEqual(transformSource(beyondChars).commandCandidates, []);
+
+  const source = Array.from({ length: 9 }, (_, index) => loop(`cmds${index}`, Array(32).fill("id"))).join("\n");
+  const candidates = transformSource(source).commandCandidates;
+  assert.equal(candidates.length, 256);
+  assert.equal(candidates.at(-1)?.loopSpan.start.line, 30);
+});
+
+test("ignores loop-looking text inside a multiline string", () => {
+  const source = 'set note to "set cmds to {\\"id\\"}\nrepeat with c in cmds\ndo shell script c\nend repeat"';
+  assert.deepEqual(transformSource(source).commandCandidates, []);
+});
+
 test("propagates a proven assignment into a shell-sink reference", () => {
   const result = transformSource('set x to "cu" & "rl"\ndo shell script x');
   assert.match(result.text, /do shell script "curl"/);

@@ -15,6 +15,17 @@ export function renderMarkdown(result: AnalysisResult): string {
       lines.push(`- **${diagnostic.code}**${location}:\n${block(diagnostic.message)}`);
     }
   }
+  if (result.commandCandidates.length) {
+    lines.push("", "## Possible shell command candidates", "These commands are possible only; execution is unknown. Yopo never executes the sample.");
+    for (const [index, candidate] of result.commandCandidates.entries()) {
+      const { start, end } = candidate.definitionSpan;
+      const excerptEnd = Math.min(end.offset, start.offset + 160);
+      const originalMember = result.source.slice(start.offset, excerptEnd) + (excerptEnd < end.offset ? "…" : "");
+      lines.push("", `### Candidate ${index + 1} — possible`,
+        `Definition: line ${start.line}, column ${start.column}; loop: line ${candidate.loopSpan.start.line}, column ${candidate.loopSpan.start.column}; shell argument: line ${candidate.sinkSpan.start.line}, column ${candidate.sinkSpan.start.column}`,
+        "Possible value:", block(candidate.value), "Original member:", block(originalMember));
+    }
+  }
   lines.push("", "## Findings");
   for (const finding of result.findings) lines.push(`- **${finding.severity}** ${finding.title}:\n${block(finding.evidence)}`);
   lines.push("", "## Indicators");
