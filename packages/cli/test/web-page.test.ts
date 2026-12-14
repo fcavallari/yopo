@@ -266,3 +266,37 @@ test("keeps the diagnostics section hidden for a complete analysis", async () =>
   assert.equal(get("diagnostic-section").hidden, true);
   assert.equal(get("candidate-section").hidden, true);
 });
+
+const twoLineSource = 'set x to "a"\ndisplay dialog "Senha" default answer "" with hidden answer';
+const dialogSpan = { start: { offset: 13, line: 2, column: 1 }, end: { offset: 72, line: 2, column: 60 } };
+const reportedTwice = () => page(async () => Response.json({
+  schemaVersion: "1.2", source: twoLineSource, reconstructedSource: twoLineSource, transformations: [], diagnostics: [], commandCandidates: [], targetManifests: [], partial: false,
+  findings: (["original", "decoded"] as const).map(sourceKind => ({ id: "credential-prompt", severity: "high", title: "Credential prompt", evidence: "display dialog", span: dialogSpan, sourceKind })),
+  indicators: (["original", "decoded"] as const).map(sourceKind => ({ type: "domain", value: "example.invalid", evidence: "example.invalid", span: dialogSpan, sourceKind })),
+}));
+
+test("counts a match found in both the original and reconstructed text once", async () => {
+  const get = reportedTwice();
+  get("source").value = twoLineSource;
+  await get("analyze").dispatchEvent(new Event("click"));
+  assert.equal(get("finding-count").textContent, "1");
+  assert.equal(get("indicator-count").textContent, "1");
+  assert.equal(get("verdict").textContent, "Risco alto");
+  assert.doesNotMatch(get("verdict-detail").textContent, /×/);
+  assert.match(visibleText(get("findings")), /Original e reconstruído · linha 2/);
+  assert.equal(get("indicators").children.length, 1);
+});
+
+test("maps a finding seen only after decoding and selects its whole sample line", async () => {
+  const get = page(async () => Response.json({
+    schemaVersion: "1.2", source: twoLineSource, reconstructedSource: twoLineSource, transformations: [], diagnostics: [], commandCandidates: [], targetManifests: [], indicators: [], partial: false,
+    findings: [{ id: "shell-execution", severity: "medium", title: "Shell command execution", evidence: "do shell script", span: { start: { offset: 400, line: 2, column: 1 }, end: { offset: 415, line: 2, column: 16 } }, sourceKind: "decoded" }],
+  }));
+  get("source").value = twoLineSource;
+  await get("analyze").dispatchEvent(new Event("click"));
+  const ticks = descendants(get("map")).filter(element => element.tagName === "button");
+  assert.equal(ticks.length, 1);
+  ticks[0].dispatchEvent(new Event("click"));
+  assert.equal(get("source").selectionStart, 13);
+  assert.equal(get("source").selectionEnd, twoLineSource.length);
+});
