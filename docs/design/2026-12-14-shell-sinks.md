@@ -68,8 +68,11 @@ nada que o Yopo não consiga provar.
   (ou no código de nível superior), e está fora de qualquer bloco, o valor vale
   para todas as linhas seguintes do mesmo handler, mesmo depois de
   `repeat`/`try`/`if`. Foi acrescentado durante a implementação, depois de
-  ver que o corpo JSON-RPC da amostra só aparecia como `⟨_GaGYmP8⟩`. É minha
-  decisão e continua dentro da opção A, porque é uma prova.
+  ver que o corpo JSON-RPC da amostra só aparecia como `⟨_GaGYmP8⟩`. Continua
+  dentro da opção A, porque é uma prova. Mantida com aprovação do usuário.
+  Se o Yopo não consegue seguir a estrutura de blocos de uma região (um
+  fechamento sem abertura reconhecida), a regra e as properties constantes
+  ficam desligadas nessa região.
 - Uma property só é constante se:
   - é declarada uma vez com valor estático;
   - não aparece como alvo de `set`/`copy` no arquivo;
