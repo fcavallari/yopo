@@ -38,12 +38,58 @@ function page(fetcher: typeof fetch) {
   return document.getElementById.bind(document);
 }
 
-const resultFor = (source: string) => Response.json({ schemaVersion: "1.2", source, transformations: [], diagnostics: [], commandCandidates: [], targetManifests: [], findings: [], indicators: [], reconstructedSource: source, partial: false });
+const resultFor = (source: string) => Response.json({ schemaVersion: "1.3", source, transformations: [], diagnostics: [], commandCandidates: [], targetManifests: [], findings: [], indicators: [], reconstructedSource: source, partial: false });
 const visibleText = (element: Element): string => element.textContent + element.children.map(visibleText).join("");
 const descendants = (element: Element): Element[] => element.children.flatMap(child => [child, ...descendants(child)]);
 const enginePage = () => page(async (url, init) => {
   assert.equal(url, "/api/analyze");
   return Response.json(analyzeSource(JSON.parse(String(init?.body)).source));
+});
+
+test("renders shell sinks with dynamic parts marked and selects the argument", async () => {
+  assert.match(htmlPage, /id="sink-section"/);
+  const get = enginePage();
+  const source = 'set u to "https://" & host\ndo shell script "curl " & quoted form of u';
+  get("source").value = source;
+  await get("analyze").dispatchEvent(new Event("click"));
+  assert.equal(get("sink-section").hidden, false);
+  const content = visibleText(get("sinks"));
+  assert.match(content, /linha 2, coluna 17/);
+  assert.match(content, /simbólico/);
+  const dynamic = descendants(get("sinks")).filter(element => element.className === "dyn");
+  assert.deepEqual(dynamic.map(element => element.textContent), ["⟨host⟩"]);
+  const code = descendants(get("sinks")).find(element => element.tagName === "code")!;
+  assert.equal(visibleText(code), "curl 'https://⟨host⟩'");
+  const [select] = descendants(get("sinks")).filter(element => element.tagName === "button");
+  assert.equal(select.type, "button");
+  select.dispatchEvent(new Event("click"));
+  const sink = analyzeSource(source).shellSinks[0];
+  assert.equal(get("source").focused, true);
+  assert.equal(get("source").selectionStart, sink.span.start.offset);
+  assert.equal(get("source").selectionEnd, sink.span.end.offset);
+});
+
+test("hides the shell sink section without sinks and renders hostile commands inertly", async () => {
+  const get = enginePage();
+  get("source").value = "return";
+  await get("analyze").dispatchEvent(new Event("click"));
+  assert.equal(get("sink-section").hidden, true);
+  get("source").value = 'do shell script "<img src=x onerror=alert(1)>"';
+  get("source").dispatchEvent(new Event("input"));
+  await get("analyze").dispatchEvent(new Event("click"));
+  assert.match(visibleText(get("sinks")), /<img src=x onerror=alert\(1\)>/);
+  assert.equal(descendants(get("sinks")).some(element => element.tagName === "img"), false);
+});
+
+test("translates shell sink labels to English", async () => {
+  const get = enginePage();
+  get("source").value = 'do shell script "id" & x';
+  await get("analyze").dispatchEvent(new Event("click"));
+  get("language").value = "en";
+  get("language").dispatchEvent(new Event("change"));
+  const [select] = descendants(get("sinks")).filter(element => element.tagName === "button");
+  assert.equal(select.textContent, "line 1, column 17");
+  assert.match(visibleText(get("sinks")), /symbolic · execution unknown/);
 });
 
 test("renders the reconstructed static-list command and decoded indicator", async () => {
@@ -149,7 +195,7 @@ test("marks an interrupted manifest as an observed prefix", async () => {
 test("renders hostile candidate text inertly", async () => {
   const source = 'set cmds to {"<img src=x onerror=alert(1)>"}';
   const get = page(async () => Response.json({
-    schemaVersion: "1.2", source, reconstructedSource: source, transformations: [], diagnostics: [], targetManifests: [], findings: [], indicators: [], partial: true,
+    schemaVersion: "1.3", source, reconstructedSource: source, transformations: [], diagnostics: [], targetManifests: [], findings: [], indicators: [], partial: true,
     commandCandidates: [{ value: "<img src=x onerror=alert(1)>", status: "possible", execution: "unknown",
       definitionSpan: { start: { offset: 13, line: 1, column: 14 }, end: { offset: 43, line: 1, column: 44 } },
       loopSpan: { start: { offset: 44, line: 2, column: 1 }, end: { offset: 65, line: 2, column: 22 } },
@@ -243,7 +289,7 @@ test("explains partial diagnostics and labels alert provenance", async () => {
   const position = { offset: 16, line: 2, column: 1 };
   const span = { start: position, end: { offset: 22, line: 2, column: 7 } };
   const get = page(async () => Response.json({
-    schemaVersion: "1.2", source: "do shell script target", reconstructedSource: "do shell script target", transformations: [], commandCandidates: [], targetManifests: [], partial: true,
+    schemaVersion: "1.3", source: "do shell script target", reconstructedSource: "do shell script target", transformations: [], commandCandidates: [], targetManifests: [], partial: true,
     diagnostics: [{ code: "UNRESOLVED_DYNAMIC_SHELL_ARGUMENT", message: "Shell command includes an unresolved dynamic expression", span }],
     findings: [{ id: "shell-execution", severity: "medium", title: "Shell command execution", evidence: "do shell script target", span, sourceKind: "decoded" }],
     indicators: [{ type: "url", value: "https://example.invalid", evidence: "https://example.invalid", span, sourceKind: "original" }],
