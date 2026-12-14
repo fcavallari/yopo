@@ -2,9 +2,9 @@ import { evaluateExpression, evaluateStaticList, staticListItemValue } from "./e
 import type { StaticListValue } from "./expressions.js";
 import { findStaticFragments } from "./fragments.js";
 import { createSpanLocator } from "./positions.js";
-import type { Diagnostic, Transformation } from "./types.js";
+import type { CommandCandidate, Diagnostic, Transformation } from "./types.js";
 
-export interface TransformResult { text: string; transformations: Transformation[]; diagnostics: Diagnostic[]; partial: boolean; }
+export interface TransformResult { text: string; transformations: Transformation[]; commandCandidates: CommandCandidate[]; diagnostics: Diagnostic[]; partial: boolean; }
 const maxExpandedChars = 500_000;
 const maxTotalExpandedChars = 2_000_000;
 const maxKnownLists = 256;
@@ -399,6 +399,85 @@ function shellContinues(expression: string): boolean {
   return quoted || depth > 0 || lastCode === "&" || lastCode === "¬";
 }
 
+/** A narrow, whole-body proof for list items that may reach a shell sink. */
+function loopCommandCandidates(
+  source: string, maxDepth: number, lines: string[], lineStarts: number[],
+  blockedLines: Set<number>, span: ReturnType<typeof createSpanLocator>,
+): CommandCandidate[] {
+  if (maxDepth < 1) return [];
+  const candidates: CommandCandidate[] = [];
+  const maxLoopCandidates = 32;
+  const maxTotalCandidates = 256;
+  const maxLoopChars = 100_000;
+  for (let index = 0; index + 1 < lines.length; index++) {
+    if (blockedLines.has(index + 1) || blockedLines.has(index + 2)) continue;
+    const assignmentLine = lines[index].replace(/\r$/, "");
+    const assignmentPrefix = /^[ \t]*set[ \t]+([A-Za-z_]\w*)[ \t]+to[ \t]+/i.exec(assignmentLine);
+    if (!assignmentPrefix) continue;
+    const loopLine = lines[index + 1].replace(/\r$/, "");
+    const loop = /^[ \t]*repeat[ \t]+with[ \t]+([A-Za-z_]\w*)[ \t]+in[ \t]+([A-Za-z_]\w*)[ \t]*$/i.exec(loopLine);
+    if (!loop || loop[2].toLowerCase() !== assignmentPrefix[1].toLowerCase() || loop[1].toLowerCase() === loop[2].toLowerCase()) continue;
+    const list = evaluateStaticList(assignmentLine.slice(assignmentPrefix[0].length));
+    if (!list || list.elements.length > maxLoopCandidates || !list.elements.every((value): value is string => typeof value === "string")) continue;
+    if (list.elements.reduce((total, value) => total + value.length, 0) > maxLoopChars || candidates.length + list.elements.length > maxTotalCandidates) continue;
+    const loopVar = loop[1].toLowerCase();
+    const listName = loop[2].toLowerCase();
+    const loopStart = lineStarts[index + 1] + loopLine.search(/\S/);
+    const loopSpan = span(loopStart, lineStarts[index + 1] + loopLine.length);
+    const definitionStart = lineStarts[index] + assignmentPrefix[0].length;
+    let sinkSpan: ReturnType<typeof span> | undefined;
+    let resultVar: string | undefined;
+    const blocks: ("repeat" | "try" | "if")[] = ["repeat"];
+    let proven = false;
+    for (let bodyIndex = index + 2; bodyIndex < lines.length && bodyIndex - index - 1 <= 100; bodyIndex++) {
+      if (blockedLines.has(bodyIndex + 1)) break;
+      const bodyLine = lines[bodyIndex].replace(/\r$/, "");
+      if (!bodyLine.trim() || /^[ \t]*(?:--|#)/.test(bodyLine)) continue;
+      if (!sinkSpan) {
+        if (/^[ \t]*try[ \t]*$/i.test(bodyLine) && blocks.length === 1) { blocks.push("try"); continue; }
+        const sink = /^[ \t]*(?:set[ \t]+([A-Za-z_]\w*)[ \t]+to[ \t]+)?do[ \t]+shell[ \t]+script[ \t]+((?:contents[ \t]+of[ \t]+)?[A-Za-z_]\w*)(?:[ \t]*(?:--|#).*)?$/i.exec(bodyLine);
+        if (!sink) break;
+        const argumentName = sink[2].replace(/^contents[ \t]+of[ \t]+/i, "").toLowerCase();
+        if (argumentName !== loopVar || sink[1]?.toLowerCase() === loopVar || sink[1]?.toLowerCase() === listName) break;
+        const shellHead = /\bdo[ \t]+shell[ \t]+script[ \t]+/i.exec(bodyLine);
+        if (!shellHead) break;
+        const argumentStart = lineStarts[bodyIndex] + shellHead.index + shellHead[0].length;
+        sinkSpan = span(argumentStart, argumentStart + sink[2].length);
+        resultVar = sink[1]?.toLowerCase();
+        continue;
+      }
+      if (/^[ \t]*end[ \t]+repeat[ \t]*$/i.test(bodyLine)) {
+        proven = blocks.length === 1;
+        break;
+      }
+      if (/^[ \t]*end[ \t]+try[ \t]*$/i.test(bodyLine) && blocks.at(-1) === "try") { blocks.pop(); continue; }
+      if (/^[ \t]*end[ \t]+if[ \t]*$/i.test(bodyLine) && blocks.at(-1) === "if") { blocks.pop(); continue; }
+      if (!resultVar) break;
+      const resultName = resultVar.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      if (new RegExp(`^[ \\t]*if[ \\t]+length[ \\t]+of[ \\t]+${resultName}[ \\t]+is[ \\t]+[0-9]+[ \\t]+then[ \\t]*$`, "i").test(bodyLine) ||
+          new RegExp(`^[ \\t]*if[ \\t]+${resultName}[ \\t]+contains[ \\t]+\"(?:[^\"\\\\]|\\\\.)*\"[ \\t]+then[ \\t]*$`, "i").test(bodyLine)) {
+        blocks.push("if");
+        continue;
+      }
+      if (blocks.at(-1) === "if" && new RegExp(`^[ \\t]*return[ \\t]+${resultName}[ \\t]*$`, "i").test(bodyLine)) continue;
+      break;
+    }
+    if (!proven || !sinkSpan) continue;
+    for (let item = 0; item < list.elements.length; item++) {
+      const range = list.elementRanges[item];
+      candidates.push({
+        value: list.elements[item] as string,
+        status: "possible",
+        execution: "unknown",
+        definitionSpan: span(definitionStart + range.start, definitionStart + range.end),
+        loopSpan,
+        sinkSpan,
+      });
+    }
+  }
+  return candidates;
+}
+
 export function transformSource(source: string, maxDepth = 3): TransformResult {
   const span = createSpanLocator(source);
   const values = new Map<string, { value: string | number; depth: number }>();
@@ -591,5 +670,5 @@ export function transformSource(source: string, maxDepth = 3): TransformResult {
   }
   pieces.push(source.slice(cursor));
   const text = pieces.join("");
-  return { text, transformations, diagnostics, partial: diagnostics.length > 0 };
+  return { text, transformations, commandCandidates: loopCommandCandidates(source, maxDepth, lines, lineStarts, blockedLines, span), diagnostics, partial: diagnostics.length > 0 };
 }

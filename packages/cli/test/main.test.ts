@@ -28,7 +28,8 @@ test("writes a report to the requested output path", async () => {
   });
   assert.equal(code, 0);
   assert.equal(written[0][0], "report.json");
-  assert.equal(JSON.parse(written[0][1]).schemaVersion, "1.0");
+  assert.equal(JSON.parse(written[0][1]).schemaVersion, "1.1");
+  assert.deepEqual(JSON.parse(written[0][1]).commandCandidates, []);
 });
 
 test("CLI JSON exposes a selected static-list command and its original use span", async () => {
@@ -41,9 +42,10 @@ test("CLI JSON exposes a selected static-list command and its original use span"
   });
   const report = JSON.parse(output.join(""));
   assert.equal(code, 10);
-  assert.equal(report.schemaVersion, "1.0");
+  assert.equal(report.schemaVersion, "1.1");
   assert.equal(report.source, source);
   assert.equal(report.partial, false);
+  assert.deepEqual(report.commandCandidates, []);
   assert.match(report.reconstructedSource, /do shell script "curl --data x https:\/\/example\.invalid\/a"$/);
   const selected = report.transformations.find((entry: { technique: string }) => entry.technique === "list-index");
   assert.equal(selected.original, "item 2 of cmds");
@@ -66,7 +68,29 @@ test("CLI JSON preserves a dynamic list index and reports partial analysis", asy
   assert.equal(report.partial, true);
   assert.ok(report.diagnostics.some((entry: { code: string }) => entry.code === "UNRESOLVED_DYNAMIC_SHELL_ARGUMENT"));
   assert.equal(report.transformations.length, 0);
+  assert.deepEqual(report.commandCandidates, []);
   assert.equal(report.indicators.some((entry: { sourceKind: string }) => entry.sourceKind === "decoded"), false);
+});
+
+test("CLI JSON reports possible loop commands separately from proven transformations", async () => {
+  const source = 'set cmds to {"id", "id"}\nrepeat with c in cmds\n  do shell script c\nend repeat';
+  const output: string[] = [];
+  const code = await run(["analyze", "fixture.applescript", "--format", "json"], {
+    readFile: async () => new TextEncoder().encode(source),
+    readStdin: async () => "", writeFile: async () => {},
+    writeOut: text => output.push(text), writeErr: () => {},
+  });
+  const report = JSON.parse(output.join(""));
+  assert.equal(code, 20);
+  assert.equal(report.schemaVersion, "1.1");
+  assert.equal(report.partial, true);
+  assert.equal(report.commandCandidates.length, 2);
+  assert.deepEqual(report.commandCandidates.map((candidate: { value: string; status: string; execution: string; definitionSpan: { start: { offset: number; column: number } } }) =>
+    [candidate.value, candidate.status, candidate.execution, candidate.definitionSpan.start.offset, candidate.definitionSpan.start.column]),
+    [["id", "possible", "unknown", 13, 14], ["id", "possible", "unknown", 19, 20]]);
+  assert.equal(report.reconstructedSource, source);
+  assert.ok(report.diagnostics.some((entry: { code: string }) => entry.code === "UNRESOLVED_DYNAMIC_SHELL_ARGUMENT"));
+  assert.equal(report.transformations.some((entry: { decoded: string }) => entry.decoded === "id"), false);
 });
 
 test("CLI JSON labels a selected shell prefix as partial lexical evidence", async () => {

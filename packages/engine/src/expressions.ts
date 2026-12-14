@@ -10,6 +10,7 @@ export interface EvaluationResult {
 export interface StaticListValue {
   readonly source: string;
   readonly elements: readonly (string | number)[];
+  readonly elementRanges: readonly { readonly start: number; readonly end: number }[];
 }
 
 const MAX_LIST_SOURCE = 500_000;
@@ -151,6 +152,15 @@ export function evaluateStaticList(source: string): StaticListValue | undefined 
   if (!text.startsWith("{") || !text.endsWith("}") || /[\r\n]/.test(source)) return undefined;
 
   const parts: string[] = [];
+  const elementRanges: { start: number; end: number }[] = [];
+  const sourceStart = source.length - source.trimStart().length;
+  const pushPart = (end: number): void => {
+    const raw = text.slice(start, end);
+    const part = raw.trim();
+    const partStart = sourceStart + start + raw.length - raw.trimStart().length;
+    parts.push(part);
+    elementRanges.push({ start: partStart, end: partStart + part.length });
+  };
   let start = 1;
   let braces = 0;
   let parentheses = 0;
@@ -170,14 +180,14 @@ export function evaluateStaticList(source: string): StaticListValue | undefined 
     else if (char === "(") parentheses++;
     else if (char === ")" && --parentheses < 0) return undefined;
     else if (char === "," && braces === 0 && parentheses === 0) {
-      parts.push(text.slice(start, index).trim());
+      pushPart(index);
       if (parts.length >= MAX_LIST_ELEMENTS) return undefined;
       start = index + 1;
     }
     if (braces + parentheses > MAX_LIST_PARSE_DEPTH) return undefined;
   }
   if (quoted || braces !== 0 || parentheses !== 0) return undefined;
-  parts.push(text.slice(start, -1).trim());
+  pushPart(text.length - 1);
   if (parts.some(part => part.length === 0 || part.length > MAX_LIST_ELEMENT_SOURCE)) return undefined;
 
   const elements: (string | number)[] = [];
@@ -192,7 +202,7 @@ export function evaluateStaticList(source: string): StaticListValue | undefined 
     if (expansion > MAX_LIST_EXPANSION) return undefined;
     elements.push(result.value);
   }
-  return { source, elements };
+  return { source, elements, elementRanges: Object.freeze(elementRanges.map(range => Object.freeze(range))) };
 }
 
 /** Selects a constant AppleScript item index, counting negative indices from the end. */

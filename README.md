@@ -46,6 +46,28 @@ Após mutação, cópia, alias ou fluxo de controle que impeça provar o valor, 
 referência permanece no código reconstruído. A análise tem limites de tamanho,
 quantidade de listas e profundidade de expansão.
 
+Para uma lista estática imediatamente antes de um `repeat with`, o Yopo pode
+mostrar cada elemento como **comando possível** quando o corpo do loop passa
+pela verificação conservadora e usa o elemento diretamente em `do shell script`.
+Por exemplo:
+
+```applescript
+set cmds to {"id", "whoami"}
+repeat with c in cmds
+  do shell script c
+end repeat
+```
+
+O relatório JSON (`schemaVersion: "1.1"`) inclui `commandCandidates` separado
+de transformações, achados e indicadores. Cada entrada tem `status: "possible"`,
+`execution: "unknown"`, o valor e os spans da definição, do loop e do argumento
+de shell. Isso não comprova que algum comando tenha sido executado. O argumento
+continua sem resolução no código reconstruído, e o diagnóstico de análise
+parcial permanece. O Markdown mostra a linha, a coluna e um trecho limitado do
+elemento original; a interface web permite selecionar exatamente esse elemento
+no código de entrada. Se a lista ou o corpo do loop não puderem ser comprovados,
+`commandCandidates` fica vazio.
+
 Achados e indicadores extraídos do texto reconstruído são **evidência lexical**:
 mostram texto presente na reconstrução, não comprovam que um comando será
 executado. Se parte do argumento de `do shell script` continuar dinâmica, o

@@ -32,6 +32,7 @@ export const page = `<!doctype html>
           <div class="stats"><div><strong id="transform-count">0</strong><span>transformações</span></div><div><strong id="finding-count">0</strong><span>pontos de atenção</span></div><div><strong id="indicator-count">0</strong><span>indicadores</span></div></div>
           <div class="report-section"><h3>Código reconstruído</h3><pre id="reconstructed"></pre></div>
           <div id="diagnostic-section" class="report-section" hidden><h3>Limites da análise</h3><div id="diagnostics"></div></div>
+          <div id="candidate-section" class="report-section" hidden><h3>Comandos possíveis</h3><p class="none">São valores possíveis; a execução é desconhecida. O Yopo nunca executa a amostra.</p><div id="candidates"></div></div>
           <div class="report-section"><h3>Transformações</h3><div id="transformations"></div></div>
           <div class="report-section"><h3>Pontos de atenção</h3><div id="findings"></div></div>
           <div class="report-section"><h3>Indicadores</h3><div id="indicators"></div></div>
@@ -91,6 +92,23 @@ function showList(id, items, render) {
   if (!items.length) { const none = document.createElement("p"); none.className = "none"; none.textContent = "Nenhum identificado."; container.append(none); return; }
   for (const item of items) render(container, item);
 }
+function showCandidates(items) {
+  const section = document.getElementById("candidate-section");
+  const container = document.getElementById("candidates");
+  container.replaceChildren();
+  section.hidden = !items.length;
+  for (const item of items) {
+    const card = document.createElement("div"); card.className = "item";
+    const heading = document.createElement("strong"); heading.textContent = "Comando possível · execução desconhecida";
+    const value = document.createElement("pre"); value.textContent = item.value;
+    const detail = document.createElement("small");
+    detail.textContent = "Definição: linha " + item.definitionSpan.start.line + ", coluna " + item.definitionSpan.start.column + " · loop: linha " + item.loopSpan.start.line + ", coluna " + item.loopSpan.start.column + " · argumento: linha " + item.sinkSpan.start.line + ", coluna " + item.sinkSpan.start.column;
+    const select = document.createElement("button"); select.type = "button";
+    select.textContent = "Ver definição na linha " + item.definitionSpan.start.line + ", coluna " + item.definitionSpan.start.column;
+    select.addEventListener("click", () => { source.focus(); source.setSelectionRange(item.definitionSpan.start.offset, item.definitionSpan.end.offset); });
+    card.append(heading, value, detail, select); container.append(card);
+  }
+}
 function origin(item) { return (item.sourceKind === "decoded" ? "Reconstruído" : "Original") + " · linha " + item.span.start.line; }
 const diagnosticCopy = {
   UNRESOLVED_DYNAMIC_SHELL_ARGUMENT: ["Comando de shell parcialmente dinâmico", "Parte do comando depende de um valor que não pôde ser determinado."],
@@ -118,6 +136,7 @@ button.addEventListener("click", async () => {
       const copy = diagnosticCopy[item.code];
       addItem(container, copy ? copy[0] : item.code, item.code + " · " + (copy ? copy[1] : item.message) + (item.span ? " · linha " + item.span.start.line : ""));
     });
+    showCandidates(result.commandCandidates);
     showList("transformations", result.transformations, (container, item) => addItem(container, item.technique, item.original + " → " + item.decoded));
     showList("findings", result.findings, (container, item) => addItem(container, item.title, origin(item) + " · " + item.evidence, item.severity));
     showList("indicators", result.indicators, (container, item) => addItem(container, item.type, origin(item) + " · " + item.value));

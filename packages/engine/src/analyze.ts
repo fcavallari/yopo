@@ -7,7 +7,7 @@ export function analyzeSource(source: string, options: AnalyzeOptions = {}): Ana
   const transformed = transformSource(source, options.maxDepth);
   const decoded = transformed.text;
   const changed = decoded !== source;
-  return { schemaVersion: "1.0", source, reconstructedSource: decoded, transformations: transformed.transformations, diagnostics: transformed.diagnostics, findings: [...detectFindings(source, "original"), ...(changed ? detectFindings(decoded, "decoded") : [])], indicators: [...extractIndicators(source, "original"), ...(changed ? extractIndicators(decoded, "decoded") : [])], partial: transformed.partial };
+  return { schemaVersion: "1.1", source, reconstructedSource: decoded, transformations: transformed.transformations, commandCandidates: transformed.commandCandidates, diagnostics: transformed.diagnostics, findings: [...detectFindings(source, "original"), ...(changed ? detectFindings(decoded, "decoded") : [])], indicators: [...extractIndicators(source, "original"), ...(changed ? extractIndicators(decoded, "decoded") : [])], partial: transformed.partial };
 }
 
-export type { AnalysisResult, AnalyzeOptions, Diagnostic, Finding, Indicator, SourceSpan, Transformation } from "./types.js";
+export type { AnalysisResult, AnalyzeOptions, CommandCandidate, Diagnostic, Finding, Indicator, SourceSpan, Transformation } from "./types.js";

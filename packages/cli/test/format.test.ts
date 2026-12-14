@@ -2,10 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { renderJson, renderMarkdown } from "../src/format.js";
 
-const result = { schemaVersion: "1.0" as const, source: "curl https://evil.example", reconstructedSource: "curl https://evil.example", transformations: [], diagnostics: [], partial: false, indicators: [{ type: "url" as const, value: "https://evil.example", evidence: "https://evil.example", span: { start: { offset: 0, line: 1, column: 1 }, end: { offset: 20, line: 1, column: 21 } }, sourceKind: "decoded" as const }], findings: [] };
+const result = { schemaVersion: "1.1" as const, source: "curl https://evil.example", reconstructedSource: "curl https://evil.example", transformations: [], diagnostics: [], partial: false, commandCandidates: [], indicators: [{ type: "url" as const, value: "https://evil.example", evidence: "https://evil.example", span: { start: { offset: 0, line: 1, column: 1 }, end: { offset: 20, line: 1, column: 21 } }, sourceKind: "decoded" as const }], findings: [] };
 
 test("renders versioned JSON and inert Markdown", () => {
-  assert.equal(JSON.parse(renderJson(result)).schemaVersion, "1.0");
+  assert.equal(JSON.parse(renderJson(result)).schemaVersion, "1.1");
   assert.match(renderMarkdown(result), /^# Yopo analysis report/);
   assert.match(renderMarkdown(result), /````\nhttps:\/\/evil\.example\n````/);
 });
@@ -36,4 +36,39 @@ test("includes partial-analysis diagnostics in the Markdown report", () => {
   assert.match(report, /## Analysis limits/);
   assert.match(report, /UNRESOLVED_DYNAMIC_SHELL_ARGUMENT/);
   assert.match(report, /line 2/);
+});
+
+test("renders possible commands separately with distinct source columns and original members", () => {
+  const source = 'set cmds to {"id", "id"}\nrepeat with c in cmds\n  do shell script c\nend repeat';
+  const candidate = (start: number, end: number) => ({
+    value: "id", status: "possible" as const, execution: "unknown" as const,
+    definitionSpan: { start: { offset: start, line: 1, column: start + 1 }, end: { offset: end, line: 1, column: end + 1 } },
+    loopSpan: { start: { offset: 25, line: 2, column: 1 }, end: { offset: 46, line: 2, column: 22 } },
+    sinkSpan: { start: { offset: 65, line: 3, column: 19 }, end: { offset: 66, line: 3, column: 20 } },
+  });
+  const report = renderMarkdown({ ...result, source, reconstructedSource: source, partial: true, commandCandidates: [candidate(13, 17), candidate(19, 23)] });
+  assert.match(report, /## Possible shell command candidates/);
+  assert.match(report, /execution is unknown/i);
+  assert.match(report, /line 1, column 14/);
+  assert.match(report, /line 1, column 20/);
+  assert.equal((report.match(/Original member:/g) ?? []).length, 2);
+  assert.match(report, /Original member:\n````\n"id"\n````/);
+});
+
+test("fences hostile candidate text and bounds its original-member excerpt", () => {
+  const member = '"' + "x".repeat(400) + '"';
+  const source = `set cmds to {${member}}`;
+  const report = renderMarkdown({ ...result, source, commandCandidates: [{
+    value: '```\n[click](https://bad.example)', status: "possible" as const, execution: "unknown" as const,
+    definitionSpan: { start: { offset: 13, line: 1, column: 14 }, end: { offset: 13 + member.length, line: 1, column: 14 + member.length } },
+    loopSpan: { start: { offset: 0, line: 2, column: 1 }, end: { offset: 0, line: 2, column: 1 } },
+    sinkSpan: { start: { offset: 0, line: 3, column: 1 }, end: { offset: 0, line: 3, column: 1 } },
+  }] });
+  assert.match(report, /````\n```\n\[click\]\(https:\/\/bad\.example\)\n````/);
+  assert.doesNotMatch(report, /x{200}/);
+  assert.match(report, /Original member:\n````\n"x+…\n````/);
+});
+
+test("omits the candidate section when no candidate is proven", () => {
+  assert.doesNotMatch(renderMarkdown(result), /## Possible shell command candidates/);
 });

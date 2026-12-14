@@ -3,17 +3,30 @@ import test from "node:test";
 
 import { analyzeSource } from "../src/analyze.js";
 
-test("returns the stable empty v1 contract for an otherwise inert script", () => {
+test("returns the stable empty v1.1 contract for an otherwise inert script", () => {
   assert.deepEqual(analyzeSource("return"), {
-    schemaVersion: "1.0",
+    schemaVersion: "1.1",
     source: "return",
     reconstructedSource: "return",
     transformations: [],
+    commandCandidates: [],
     diagnostics: [],
     findings: [],
     indicators: [],
     partial: false,
   });
+});
+
+test("keeps loop commands as possible-only evidence outside findings and indicators", () => {
+  const source = 'set cmds to {"id", "whoami"}\nrepeat with c in cmds\n  do shell script c\nend repeat';
+  const result = analyzeSource(source);
+  assert.equal(result.schemaVersion, "1.1");
+  assert.deepEqual(result.commandCandidates.map(item => [item.value, item.status, item.execution]), [
+    ["id", "possible", "unknown"], ["whoami", "possible", "unknown"],
+  ]);
+  assert.match(result.reconstructedSource, /do shell script c/);
+  assert.equal(result.partial, true);
+  assert.equal(result.indicators.filter(item => item.type === "command").length, 0);
 });
 
 test("exposes readable source and retains original and decoded evidence locations", () => {
