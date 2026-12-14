@@ -8,10 +8,12 @@ const maxExpandedChars = 500_000;
 const maxTotalExpandedChars = 2_000_000;
 class ExpansionLimit extends Error {}
 
-function adminModifier(expression: string): { start: number; end: number } | undefined {
-  let quoted = false; let escaped = false; let lineComment = false; let blockDepth = 0;
+function shellModifier(expression: string): { start: number; end: number } | undefined {
+  let quoted = false; let escaped = false; let lineComment = false; let blockDepth = 0; let previousNonWhitespace = "";
   for (let index = 0; index < expression.length; index++) {
     const char = expression[index]; const next = expression[index + 1];
+    const preceding = previousNonWhitespace;
+    if (!/\s/.test(char)) previousNonWhitespace = char;
     if (lineComment) { if (char === "\n") lineComment = false; continue; }
     if (blockDepth) {
       if (char === "(" && next === "*") { blockDepth++; index++; }
@@ -28,7 +30,12 @@ function adminModifier(expression: string): { start: number; end: number } | und
     if (char === "#" || (char === "-" && next === "-")) { lineComment = true; if (char === "-") index++; continue; }
     if (char === "(" && next === "*") { blockDepth = 1; index++; continue; }
     if ((char === "w" || char === "W") && /\s/.test(expression[index - 1] ?? "")) {
-      const match = /^with\s+administrator\s+privileges\b/i.exec(expression.slice(index, index + 80));
+      if (/[&,(]/.test(preceding)) continue;
+      const match = /^(?:with(?:out)?\s+administrator\s+privileges|with(?:out)?\s+altering\s+line\s+endings|user\s+name|password)\b/i.exec(expression.slice(index, index + 80));
+      if (match) return { start: index, end: index + match[0].length };
+    } else if ((char === "u" || char === "U" || char === "p" || char === "P") && /\s/.test(expression[index - 1] ?? "")) {
+      if (/[&,(]/.test(preceding)) continue;
+      const match = /^(?:user\s+name|password)\b/i.exec(expression.slice(index, index + 80));
       if (match) return { start: index, end: index + match[0].length };
     }
   }
@@ -63,8 +70,8 @@ function stripShellTrivia(argument: string): string {
       index += continuation.length;
     } else text += char;
   }
-  const modifier = adminModifier(text);
-  if (modifier && /^(?:without\s+altering\s+line\s+endings)?$/i.test(text.slice(modifier.end).trim())) return text.slice(0, modifier.start).trimEnd();
+  const modifier = shellModifier(text);
+  if (modifier) return text.slice(0, modifier.start).trimEnd();
   return text;
 }
 
@@ -140,7 +147,7 @@ function shellSyntaxWord(expression: string, token: string, index: number): bool
 
 function knownShellReferences(expression: string, values: Map<string, { value: string | number; depth: number }>): KnownReference[] {
   const references: KnownReference[] = [];
-  const modifier = adminModifier(expression);
+  const modifier = shellModifier(expression);
   const commandEnd = modifier ? modifier.start : expression.length;
   let quoted = false; let escaped = false; let lineComment = false; let blockDepth = 0;
   for (let index = 0; index < commandEnd; index++) {
@@ -220,6 +227,69 @@ function nonCodeLineStarts(source: string): Set<number> {
   return blocked;
 }
 
+function shellPrefix(line: string): { start: number; end: number } | undefined {
+  let quoted = false; let escaped = false; let blockDepth = 0;
+  const prefixEnd = (start: number): number | undefined => {
+    let cursor = start;
+    for (const word of ["do", "shell", "script"]) {
+      if (line.slice(cursor, cursor + word.length).toLowerCase() !== word) return undefined;
+      cursor += word.length;
+      if (!/[\t ]/.test(line[cursor] ?? "")) return undefined;
+      while (/[\t ]/.test(line[cursor] ?? "")) cursor++;
+    }
+    return cursor;
+  };
+  for (let index = 0; index < line.length; index++) {
+    const char = line[index]; const next = line[index + 1];
+    if (blockDepth) {
+      if (char === "(" && next === "*") { blockDepth++; index++; }
+      else if (char === "*" && next === ")") { blockDepth--; index++; }
+      continue;
+    }
+    if (quoted) {
+      if (char === '"' && !escaped) quoted = false;
+      escaped = char === "\\" && !escaped;
+      if (char !== "\\") escaped = false;
+      continue;
+    }
+    if (char === '"') { quoted = true; continue; }
+    if (char === "#" || (char === "-" && next === "-")) break;
+    if (char === "(" && next === "*") { blockDepth = 1; index++; continue; }
+    if ((char === "d" || char === "D") && !/[A-Za-z_\d]/.test(line[index - 1] ?? "")) {
+      const end = prefixEnd(index);
+      if (end !== undefined) return { start: index, end };
+    }
+  }
+  return undefined;
+}
+
+function shellContinues(expression: string): boolean {
+  let quoted = false; let escaped = false; let depth = 0; let lineComment = false; let blockDepth = 0; let lastCode = "";
+  for (let index = 0; index < expression.length; index++) {
+    const char = expression[index]; const next = expression[index + 1];
+    if (char === "\n") { lineComment = false; continue; }
+    if (lineComment) continue;
+    if (blockDepth) {
+      if (char === "(" && next === "*") { blockDepth++; index++; }
+      else if (char === "*" && next === ")") { blockDepth--; index++; }
+      continue;
+    }
+    if (quoted) {
+      if (char === '"' && !escaped) quoted = false;
+      escaped = char === "\\" && !escaped;
+      if (char !== "\\") escaped = false;
+    } else if (char === '"') { quoted = true; lastCode = char; }
+    else if (char === "#" || (char === "-" && next === "-")) { lineComment = true; if (char === "-") index++; }
+    else if (char === "(" && next === "*") { blockDepth = 1; index++; }
+    else {
+      if (char === "(") depth++;
+      else if (char === ")") depth--;
+      if (!/\s/.test(char)) lastCode = char;
+    }
+  }
+  return quoted || depth > 0 || lastCode === "&" || lastCode === "¬";
+}
+
 export function transformSource(source: string, maxDepth = 3): TransformResult {
   const span = createSpanLocator(source);
   const values = new Map<string, { value: string | number; depth: number }>();
@@ -233,10 +303,12 @@ export function transformSource(source: string, maxDepth = 3): TransformResult {
   for (let index = 0; index < lines.length - 1; index++) lineStarts.push(lineStarts[index] + lines[index].length + 1);
   const blockedLines = nonCodeLineStarts(source);
   for (let currentLine = 0; currentLine < lines.length; currentLine++) {
-    const line = lines[currentLine];
+    const line = lines[currentLine].replace(/\r$/, "");
     const offset = lineStarts[currentLine];
     if (blockedLines.has(currentLine + 1)) continue;
     if (/^\s*(?:if|else|repeat|try|tell|on|end)\b/i.test(line)) values.clear();
+    const copy = /^\s*copy\s+.+?\s+to\s+([A-Za-z_]\w*)(?:\s*\(\*.*\*\))*\s*(?:(?:--|#).*)?$/i.exec(line);
+    if (copy) values.delete(copy[1].toLowerCase());
     const match = line.match(/^\s*set\s+([A-Za-z_]\w*)\s+to\s+(.+)$/i);
     if (match) {
       const expression = match[2]; const start = offset + line.indexOf(expression);
@@ -266,16 +338,16 @@ export function transformSource(source: string, maxDepth = 3): TransformResult {
           }
         }
       }
-    } else {
-      const shell = line.match(/^(\s*do\s+shell\s+script\s+)(.+)$/i);
+    }
+      const shell = shellPrefix(line);
       if (shell) {
-        let expression = shell[2];
+        let expression = lines[currentLine].slice(shell.end);
         let lastLine = currentLine;
-        while (/¬\s*$/.test(lines[lastLine]) && lastLine + 1 < lines.length) {
+        while (shellContinues(expression) && lastLine + 1 < lines.length && expression.length < maxExpandedChars) {
           lastLine++;
           expression += "\n" + lines[lastLine];
         }
-        const start = offset + shell[1].length;
+        const start = offset + shell.end;
         const itemSpan = span(start, start + expression.length);
         const references = knownShellReferences(expression, values);
         let expanded: string;
@@ -318,7 +390,6 @@ export function transformSource(source: string, maxDepth = 3): TransformResult {
           shellDiagnosticStarts.add(start);
         }
       }
-    }
   }
   const reportedShellArguments = new Set<number>();
   const checkedStatementStarts = new Set<number>();

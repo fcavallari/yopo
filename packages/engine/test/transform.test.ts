@@ -279,3 +279,67 @@ test("can still resolve quoted form of a proven variable", () => {
   assert.match(result.text, /do shell script "'hello'"/);
   assert.equal(result.partial, false);
 });
+
+test("marks CRLF shell commands with unknown arguments as partial", () => {
+  const result = transformSource('do shell script target\r\n');
+  assert.equal(result.partial, true);
+  assert.equal(result.diagnostics[0]?.code, "UNRESOLVED_DYNAMIC_SHELL_ARGUMENT");
+});
+
+test("marks shell commands nested in assignment and tell statements", () => {
+  for (const source of ['set output to do shell script target', 'tell application "X" to do shell script target']) {
+    const result = transformSource(source);
+    assert.equal(result.partial, true, source);
+    assert.equal(result.diagnostics[0]?.code, "UNRESOLVED_DYNAMIC_SHELL_ARGUMENT");
+  }
+});
+
+test("invalidates a proven value when copy writes to that variable", () => {
+  const result = transformSource('set cmd to "echo hello"\ncopy "curl" to cmd\ndo shell script cmd & " -l"');
+  assert.match(result.text, /do shell script cmd & " -l"/);
+  assert.equal(result.partial, true);
+});
+
+test("keeps words in without administrator privileges outside the argument", () => {
+  const result = transformSource('set administrator to "bad"\ndo shell script "echo ok" without administrator privileges');
+  assert.match(result.text, /do shell script "echo ok" without administrator privileges/);
+  assert.equal(result.partial, false);
+});
+
+test("treats without altering line endings as a shell parameter", () => {
+  const result = transformSource('do shell script "echo ok" without altering line endings');
+  assert.equal(result.partial, false);
+});
+
+test("collects a parenthesized shell argument on the next line", () => {
+  const result = transformSource('do shell script ("echo " &\n "ok")');
+  assert.equal(result.partial, false);
+});
+
+test("preserves source offsets for CRLF shell continuations", () => {
+  const result = transformSource('set x to "curl"\r\ndo shell script ¬\r\n x');
+  assert.match(result.text, /do shell script ¬\r\n\s*"curl"/);
+  assert.equal(result.partial, false);
+});
+
+test("ignores continuation marks inside shell comments", () => {
+  const result = transformSource('do shell script "echo ok" -- note &\nset x to "curl"');
+  assert.equal(result.partial, false);
+  assert.match(result.text, /set x to "curl"/);
+});
+
+test("invalidates copy targets even when the line has a comment", () => {
+  for (const comment of ["-- note", "# note", "(* note *)", "(* nested (* note *) *)"]) {
+    const result = transformSource(`set x to "safe"\ncopy "evil" to x ${comment}\ndo shell script x`);
+    assert.match(result.text, /do shell script x/, comment);
+    assert.equal(result.partial, true, comment);
+  }
+});
+
+test("keeps credential and line ending parameters outside the shell argument", () => {
+  for (const [name, parameter] of [["name", 'user name "joe"'], ["password", 'password "abc"'], ["line", "with altering line endings"]]) {
+    const result = transformSource(`set ${name} to "bad"\ndo shell script "echo ok" ${parameter}`);
+    assert.match(result.text, new RegExp(`do shell script "echo ok" ${parameter.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+    assert.equal(result.partial, false);
+  }
+});
