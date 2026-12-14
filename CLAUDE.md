@@ -1,0 +1,5 @@
+- Run the CLI with `npm exec --workspace "@yopo/cli" -- yopo <command>` after `npm run build`.
+- Keep `commandCandidates` entries at status `possible` and execution `unknown`; never mark them as executed.
+- Describe findings and indicators as lexical evidence, not proof that a command will run.
+- Never execute samples, subprocesses, or macOS automation while analyzing scripts.
+- Run `npm run build` before using the CLI, since its binary is built from `dist/`.

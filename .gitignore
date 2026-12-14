@@ -3,3 +3,6 @@ packages/*/dist/
 packages/*/*.tsbuildinfo
 .superpowers/
 site-dist/
+.taste-skill/
+.claude/launch.json
+.claude/*.local.json
