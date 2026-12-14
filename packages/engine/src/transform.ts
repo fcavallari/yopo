@@ -1,4 +1,5 @@
-import { evaluateExpression } from "./expressions.js";
+import { evaluateExpression, evaluateStaticList, staticListItemValue } from "./expressions.js";
+import type { StaticListValue } from "./expressions.js";
 import { findStaticFragments } from "./fragments.js";
 import { createSpanLocator } from "./positions.js";
 import type { Diagnostic, Transformation } from "./types.js";
@@ -6,6 +7,7 @@ import type { Diagnostic, Transformation } from "./types.js";
 export interface TransformResult { text: string; transformations: Transformation[]; diagnostics: Diagnostic[]; partial: boolean; }
 const maxExpandedChars = 500_000;
 const maxTotalExpandedChars = 2_000_000;
+const maxKnownLists = 256;
 class ExpansionLimit extends Error {}
 
 function shellModifier(expression: string): { start: number; end: number } | undefined {
@@ -92,15 +94,117 @@ function syntaxKeyword(expression: string, token: string, at: number): boolean {
   return false;
 }
 
-function substitute(expression: string, values: Map<string, { value: string | number; depth: number }>): { text: string; depths: number[] } {
+interface IndexedReference { start: number; end: number; value?: string | number; depth: number; }
+
+function indexedReferences(expression: string, lists: Map<string, StaticListValue>): IndexedReference[] {
+  if (expression.length > maxExpandedChars) throw new ExpansionLimit();
+  const references: IndexedReference[] = [];
+  let quoted = false; let escaped = false; let lineComment = false; let blockDepth = 0;
+  const headPattern = /item\s+([^\s]+)\s+of\s+/iy;
+  const namePattern = /[A-Za-z_]\w*/y;
+  for (let index = 0; index < expression.length; index++) {
+    const char = expression[index]; const next = expression[index + 1];
+    if (lineComment) { if (char === "\n") lineComment = false; continue; }
+    if (blockDepth) {
+      if (char === "(" && next === "*") { blockDepth++; index++; }
+      else if (char === "*" && next === ")") { blockDepth--; index++; }
+      continue;
+    }
+    if (quoted) {
+      if (char === '"' && !escaped) quoted = false;
+      escaped = char === "\\" && !escaped;
+      if (char !== "\\") escaped = false;
+      continue;
+    }
+    if (char === '"') { quoted = true; continue; }
+    if (char === "#" || (char === "-" && next === "-")) { lineComment = true; if (char === "-") index++; continue; }
+    if (char === "(" && next === "*") { blockDepth = 1; index++; continue; }
+    if (expression.slice(index, index + 4).toLowerCase() !== "item" || /[A-Za-z_\d]/.test(expression[index - 1] ?? "") || /[A-Za-z_\d]/.test(expression[index + 4] ?? "")) continue;
+    headPattern.lastIndex = index;
+    const head = headPattern.exec(expression);
+    if (!head) continue;
+    const operandStart = index + head[0].length;
+    let end = operandStart;
+    let list: StaticListValue | undefined;
+    if (expression[operandStart] === "{" || expression[operandStart] === "(") {
+      const delimiter = expression[operandStart];
+      const closing = delimiter === "{" ? "}" : ")";
+      let depth = 0; let inString = false; let stringEscape = false;
+      let complete = false;
+      for (; end < expression.length; end++) {
+        const current = expression[end];
+        if (inString) {
+          if (current === '"' && !stringEscape) inString = false;
+          stringEscape = current === "\\" && !stringEscape;
+          if (current !== "\\") stringEscape = false;
+        } else if (current === '"') inString = true;
+        else if (current === delimiter) depth++;
+        else if (current === closing && --depth === 0) { end++; complete = true; break; }
+      }
+      if (complete && delimiter === "{") list = evaluateStaticList(expression.slice(operandStart, end));
+    } else {
+      namePattern.lastIndex = operandStart;
+      const name = namePattern.exec(expression);
+      if (name) { end += name[0].length; list = lists.get(name[0].toLowerCase()); }
+    }
+    if (/^\s*(?:of\b|[.(['])/i.test(expression.slice(end, end + 12))) list = undefined;
+    // Reserve the range even when the index or list is unknown, so syntax
+    // words cannot be mistaken for scalar variables.
+    references.push({ start: index, end, value: list ? staticListItemValue(list, head[1]) : undefined, depth: 1 });
+    index = Math.max(index, end - 1);
+  }
+  return references;
+}
+
+function referencesKnownList(expression: string, lists: Map<string, StaticListValue>, indexed: IndexedReference[]): boolean {
+  let quoted = false; let escaped = false; let lineComment = false; let blockDepth = 0; let indexedCursor = 0;
+  const namePattern = /[A-Za-z_]\w*/y;
+  for (let index = 0; index < expression.length; index++) {
+    const item = indexed[indexedCursor];
+    if (item && index === item.start) { index = item.end - 1; indexedCursor++; continue; }
+    const char = expression[index]; const next = expression[index + 1];
+    if (lineComment) { if (char === "\n") lineComment = false; continue; }
+    if (blockDepth) {
+      if (char === "(" && next === "*") { blockDepth++; index++; }
+      else if (char === "*" && next === ")") { blockDepth--; index++; }
+      continue;
+    }
+    if (quoted) {
+      if (char === '"' && !escaped) quoted = false;
+      escaped = char === "\\" && !escaped;
+      if (char !== "\\") escaped = false;
+      continue;
+    }
+    if (char === '"') { quoted = true; continue; }
+    if (char === "#" || (char === "-" && next === "-")) { lineComment = true; if (char === "-") index++; continue; }
+    if (char === "(" && next === "*") { blockDepth = 1; index++; continue; }
+    if (/[A-Za-z_]/.test(char) && !/[A-Za-z_\d]/.test(expression[index - 1] ?? "")) {
+      namePattern.lastIndex = index;
+      const name = namePattern.exec(expression);
+      if (name) {
+        if (lists.has(name[0].toLowerCase())) return true;
+        index += name[0].length - 1;
+      }
+    }
+  }
+  return false;
+}
+
+function substitute(expression: string, values: Map<string, { value: string | number; depth: number }>, indexed: IndexedReference[] = []): { text: string; depths: number[] } {
   const depths: number[] = [];
-  let text = ""; let index = 0;
+  let text = ""; let index = 0; let indexedCursor = 0;
   const append = (part: string): void => {
     if (text.length + part.length > maxExpandedChars) throw new ExpansionLimit();
     text += part;
   };
   if (expression.length > maxExpandedChars) throw new ExpansionLimit();
   while (index < expression.length) {
+    const reference = indexed[indexedCursor];
+    if (reference && index === reference.start) {
+      if (reference.value === undefined) append(expression.slice(reference.start, reference.end));
+      else { append(quote(reference.value)); depths.push(reference.depth); }
+      index = reference.end; indexedCursor++; continue;
+    }
     if (expression[index] === '"') {
       const start = index++;
       while (index < expression.length) {
@@ -127,7 +231,7 @@ function substitute(expression: string, values: Map<string, { value: string | nu
   return { text, depths };
 }
 
-interface KnownReference { start: number; end: number; value: string | number; depth: number; }
+interface KnownReference { start: number; end: number; value: string | number; depth: number; technique?: string; }
 
 function shellSyntaxWord(expression: string, token: string, index: number): boolean {
   const before = expression.slice(Math.max(0, index - 32), index);
@@ -145,12 +249,17 @@ function shellSyntaxWord(expression: string, token: string, index: number): bool
   return false;
 }
 
-function knownShellReferences(expression: string, values: Map<string, { value: string | number; depth: number }>): KnownReference[] {
+function knownShellReferences(expression: string, values: Map<string, { value: string | number; depth: number }>, indexed: IndexedReference[] = []): KnownReference[] {
   const references: KnownReference[] = [];
   const modifier = shellModifier(expression);
   const commandEnd = modifier ? modifier.start : expression.length;
-  let quoted = false; let escaped = false; let lineComment = false; let blockDepth = 0;
+  let quoted = false; let escaped = false; let lineComment = false; let blockDepth = 0; let indexedCursor = 0;
   for (let index = 0; index < commandEnd; index++) {
+    const item = indexed[indexedCursor];
+    if (item && index === item.start) {
+      if (item.value !== undefined && item.end <= commandEnd) references.push({ start: item.start, end: item.end, value: item.value, depth: item.depth, technique: "list-index" });
+      index = item.end - 1; indexedCursor++; continue;
+    }
     const char = expression[index]; const next = expression[index + 1];
     if (lineComment) { if (char === "\n") lineComment = false; continue; }
     if (blockDepth) {
@@ -293,6 +402,7 @@ function shellContinues(expression: string): boolean {
 export function transformSource(source: string, maxDepth = 3): TransformResult {
   const span = createSpanLocator(source);
   const values = new Map<string, { value: string | number; depth: number }>();
+  const lists = new Map<string, StaticListValue>();
   const transformations: Transformation[] = [];
   const diagnostics: Diagnostic[] = [];
   const replacements: Array<{ start: number; end: number; value: string }> = [];
@@ -306,41 +416,74 @@ export function transformSource(source: string, maxDepth = 3): TransformResult {
     const line = lines[currentLine].replace(/\r$/, "");
     const offset = lineStarts[currentLine];
     if (blockedLines.has(currentLine + 1)) continue;
-    if (/^\s*(?:if|else|repeat|try|tell|on|end)\b/i.test(line)) values.clear();
-    const copy = /^\s*copy\s+.+?\s+to\s+([A-Za-z_]\w*)(?:\s*\(\*.*\*\))*\s*(?:(?:--|#).*)?$/i.exec(line);
-    if (copy) values.delete(copy[1].toLowerCase());
+    if (/^\s*(?:if|else|repeat|try|tell|on|end)\b/i.test(line)) { values.clear(); lists.clear(); }
+    const copy = /^\s*copy\s+(.+?)\s+to\s+([A-Za-z_]\w*)(?:\s*\(\*.*\*\))*\s*(?:(?:--|#).*)?$/i.exec(line);
+    if (copy) {
+      values.delete(copy[2].toLowerCase()); lists.delete(copy[2].toLowerCase());
+      try {
+        const indexed = indexedReferences(copy[1], lists);
+        if (lists.size > 0 && referencesKnownList(copy[1], lists, indexed)) lists.clear();
+      } catch (error) {
+        if (!(error instanceof ExpansionLimit)) throw error;
+        lists.clear();
+      }
+    }
     const match = line.match(/^\s*set\s+([A-Za-z_]\w*)\s+to\s+(.+)$/i);
-    if (/^\s*(?:copy|set)\b/i.test(line) && !copy && !match) values.clear();
+    if (/^\s*(?:copy|set)\b/i.test(line) && !copy && !match) { values.clear(); lists.clear(); }
     if (match) {
       const expression = match[2]; const start = offset + line.indexOf(expression);
-      let substitution;
-      try { substitution = substitute(expression, values); }
+      const target = match[1].toLowerCase();
+      values.delete(target); lists.delete(target);
+      const staticList = evaluateStaticList(expression);
+      if (staticList) {
+        const trackedChars = [...lists.values()].reduce((total, item) => total + item.source.length, 0);
+        if (lists.size < maxKnownLists && trackedChars + staticList.source.length <= maxTotalExpandedChars) lists.set(target, staticList);
+        continue;
+      }
+      let substitution; let indexed: IndexedReference[] = [];
+      try {
+        indexed = indexedReferences(expression, lists);
+        if (lists.size > 0 && referencesKnownList(expression, lists, indexed)) lists.clear();
+        substitution = substitute(expression, values, indexed);
+      }
       catch (error) {
         if (!(error instanceof ExpansionLimit)) throw error;
         diagnostics.push({ code: "MAX_TRANSFORM_SIZE", message: "Maximum reconstructed size reached", span: span(start, start + expression.length) });
-        values.delete(match[1].toLowerCase()); continue;
+        values.delete(target); continue;
       }
       const result = evaluateExpression(substitution.text, span(start, start + expression.length));
-      if (!result.resolved || result.value === undefined) values.delete(match[1].toLowerCase());
+      if (!result.resolved || result.value === undefined) {
+        values.delete(target);
+        const withoutTrivia = stripShellTrivia(expression);
+        if (withoutTrivia === expression || !evaluateExpression(withoutTrivia, result.span).resolved) lists.clear();
+      }
       else {
         const depth = Math.max(1, ...substitution.depths);
-        if (depth > maxDepth) { diagnostics.push({ code: "MAX_TRANSFORM_DEPTH", message: `Maximum transformation depth (${maxDepth}) reached`, span: result.span }); values.delete(match[1].toLowerCase()); }
+        if (depth > maxDepth) { diagnostics.push({ code: "MAX_TRANSFORM_DEPTH", message: `Maximum transformation depth (${maxDepth}) reached`, span: result.span }); values.delete(target); }
         else {
           const decoded = String(result.value);
           if (decoded.length > maxExpandedChars || totalExpandedChars + decoded.length * 3 > maxTotalExpandedChars) {
             diagnostics.push({ code: "MAX_TRANSFORM_SIZE", message: "Maximum reconstructed size reached", span: result.span });
-            values.delete(match[1].toLowerCase());
+            values.delete(target);
           } else {
             const replacement = quote(result.value);
             totalExpandedChars += decoded.length + replacement.length;
-            values.set(match[1].toLowerCase(), { value: result.value, depth });
-            transformations.push({ technique: result.technique ?? "literal", original: expression, decoded, sourceSpan: result.span, depth });
+            values.set(target, { value: result.value, depth });
+            const selectedItem = indexed.length === 1 && indexed[0].value !== undefined && expression.trim() === expression.slice(indexed[0].start, indexed[0].end);
+            transformations.push({ technique: selectedItem ? "list-index" : result.technique ?? "literal", original: expression, decoded, sourceSpan: result.span, depth });
+            if (!selectedItem) for (const reference of indexed) {
+              if (reference.value === undefined) continue;
+              transformations.push({ technique: "list-index", original: expression.slice(reference.start, reference.end), decoded: String(reference.value), sourceSpan: span(start + reference.start, start + reference.end), depth: reference.depth });
+            }
             replacements.push({ start, end: start + expression.length, value: replacement });
           }
         }
       }
     }
       const shell = shellPrefix(line);
+      if (!match && !copy && (!shell || stripShellTrivia(line.slice(0, shell.start)).trim()) && stripShellTrivia(line).trim()) {
+        lists.clear();
+      }
       if (shell) {
         let expression = lines[currentLine].slice(shell.end);
         let lastLine = currentLine;
@@ -350,9 +493,12 @@ export function transformSource(source: string, maxDepth = 3): TransformResult {
         }
         const start = offset + shell.end;
         const itemSpan = span(start, start + expression.length);
-        const references = knownShellReferences(expression, values);
+        let references: KnownReference[];
         let expanded: string;
-        try { expanded = applyKnownReferences(expression, references); }
+        try {
+          references = knownShellReferences(expression, values, indexedReferences(expression, lists));
+          expanded = applyKnownReferences(expression, references);
+        }
         catch (error) {
           if (!(error instanceof ExpansionLimit)) throw error;
           diagnostics.push({ code: "MAX_TRANSFORM_SIZE", message: "Maximum reconstructed size reached", span: itemSpan });
@@ -369,7 +515,12 @@ export function transformSource(source: string, maxDepth = 3): TransformResult {
           else if (decoded.length > maxExpandedChars || totalExpandedChars + decoded.length + wholeReplacement.length > maxTotalExpandedChars) diagnostics.push({ code: "MAX_TRANSFORM_SIZE", message: "Maximum reconstructed size reached", span: itemSpan });
           else {
             totalExpandedChars += decoded.length + wholeReplacement.length;
-            transformations.push({ technique: references.length ? "variable-propagation" : result.technique ?? "literal", original: expression, decoded, sourceSpan: itemSpan, depth });
+            const selectedItem = references.length === 1 && references[0].technique === "list-index" && expression.trim() === expression.slice(references[0].start, references[0].end);
+            transformations.push({ technique: selectedItem ? "list-index" : references.length ? "variable-propagation" : result.technique ?? "literal", original: expression, decoded, sourceSpan: itemSpan, depth });
+            if (!selectedItem) for (const reference of references) {
+              if (reference.technique !== "list-index") continue;
+              transformations.push({ technique: "list-index", original: expression.slice(reference.start, reference.end), decoded: String(reference.value), sourceSpan: span(start + reference.start, start + reference.end), depth: reference.depth });
+            }
             replacements.push({ start, end: start + expression.length, value: wholeReplacement });
           }
         } else {
@@ -377,12 +528,16 @@ export function transformSource(source: string, maxDepth = 3): TransformResult {
             const replacement = quote(reference.value);
             const decoded = String(reference.value);
             const referenceSpan = span(start + reference.start, start + reference.end);
+            if (reference.depth > maxDepth) {
+              diagnostics.push({ code: "MAX_TRANSFORM_DEPTH", message: `Maximum transformation depth (${maxDepth}) reached`, span: referenceSpan });
+              continue;
+            }
             if (totalExpandedChars + decoded.length + replacement.length > maxTotalExpandedChars) {
               diagnostics.push({ code: "MAX_TRANSFORM_SIZE", message: "Maximum reconstructed size reached", span: referenceSpan });
               continue;
             }
             totalExpandedChars += decoded.length + replacement.length;
-            transformations.push({ technique: "variable-propagation", original: expression.slice(reference.start, reference.end), decoded, sourceSpan: referenceSpan, depth: reference.depth });
+            transformations.push({ technique: reference.technique ?? "variable-propagation", original: expression.slice(reference.start, reference.end), decoded, sourceSpan: referenceSpan, depth: reference.depth });
             replacements.push({ start: start + reference.start, end: start + reference.end, value: replacement });
           }
         }

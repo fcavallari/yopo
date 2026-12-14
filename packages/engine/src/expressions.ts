@@ -7,6 +7,17 @@ export interface EvaluationResult {
   span: SourceSpan;
 }
 
+export interface StaticListValue {
+  readonly source: string;
+  readonly elements: readonly (string | number)[];
+}
+
+const MAX_LIST_SOURCE = 500_000;
+const MAX_LIST_ELEMENTS = 256;
+const MAX_LIST_ELEMENT_SOURCE = 100_000;
+const MAX_LIST_EXPANSION = 500_000;
+const MAX_LIST_PARSE_DEPTH = 32;
+
 const unresolved = (span: SourceSpan): EvaluationResult => ({ resolved: false, span });
 
 function decodeBase64(input: string): string | undefined {
@@ -108,4 +119,94 @@ function literal(source: string, depth: number): { value: string | number; conca
 export function evaluateExpression(source: string, span: SourceSpan): EvaluationResult {
   const result = literal(source, 0);
   return result ? { resolved: true, value: result.value, technique: result.concatenated ? "concatenation" : "literal", span } : unresolved(span);
+}
+
+function hasMalformedStringIds(source: string): boolean {
+  const decoderPattern = /string\s+id\s*\{([^{}]*)\}/iy;
+  let quoted = false;
+  let escaped = false;
+  for (let index = 0; index < source.length; index++) {
+    const char = source[index];
+    if (quoted) {
+      if (char === '"' && !escaped) quoted = false;
+      escaped = char === "\\" && !escaped;
+      if (char !== "\\") escaped = false;
+      continue;
+    }
+    if (char === '"') { quoted = true; continue; }
+    decoderPattern.lastIndex = index;
+    const decoder = decoderPattern.exec(source);
+    if (decoder) {
+      if (!/^\s*\d+(?:\s*,\s*\d+)*\s*$/.test(decoder[1])) return true;
+      index += decoder[0].length - 1;
+    }
+  }
+  return false;
+}
+
+/** Returns a complete, bounded list only when every element has a proven scalar value. */
+export function evaluateStaticList(source: string): StaticListValue | undefined {
+  if (source.length > MAX_LIST_SOURCE) return undefined;
+  const text = source.trim();
+  if (!text.startsWith("{") || !text.endsWith("}") || /[\r\n]/.test(source)) return undefined;
+
+  const parts: string[] = [];
+  let start = 1;
+  let braces = 0;
+  let parentheses = 0;
+  let quoted = false;
+  let escaped = false;
+  for (let index = 1; index < text.length - 1; index++) {
+    const char = text[index];
+    if (quoted) {
+      if (char === '"' && !escaped) quoted = false;
+      escaped = char === "\\" && !escaped;
+      if (char !== "\\") escaped = false;
+      continue;
+    }
+    if (char === '"') { quoted = true; continue; }
+    if (char === "{") braces++;
+    else if (char === "}" && --braces < 0) return undefined;
+    else if (char === "(") parentheses++;
+    else if (char === ")" && --parentheses < 0) return undefined;
+    else if (char === "," && braces === 0 && parentheses === 0) {
+      parts.push(text.slice(start, index).trim());
+      if (parts.length >= MAX_LIST_ELEMENTS) return undefined;
+      start = index + 1;
+    }
+    if (braces + parentheses > MAX_LIST_PARSE_DEPTH) return undefined;
+  }
+  if (quoted || braces !== 0 || parentheses !== 0) return undefined;
+  parts.push(text.slice(start, -1).trim());
+  if (parts.some(part => part.length === 0 || part.length > MAX_LIST_ELEMENT_SOURCE)) return undefined;
+
+  const elements: (string | number)[] = [];
+  let expansion = 0;
+  for (const part of parts) {
+    if (hasMalformedStringIds(part)) return undefined;
+    const result = literal(part, 0);
+    if (!result) return undefined;
+    const length = String(result.value).length;
+    if (length > MAX_LIST_ELEMENT_SOURCE) return undefined;
+    expansion += length;
+    if (expansion > MAX_LIST_EXPANSION) return undefined;
+    elements.push(result.value);
+  }
+  return { source, elements };
+}
+
+/** Selects a constant AppleScript item index, counting negative indices from the end. */
+export function staticListItemValue(list: StaticListValue, indexSource: string): string | number | undefined {
+  const text = indexSource.trim();
+  if (!/^[+-]?[1-9]\d*$/.test(text)) return undefined;
+  const index = Number(text);
+  if (!Number.isSafeInteger(index)) return undefined;
+  const offset = index > 0 ? index - 1 : list.elements.length + index;
+  return list.elements[offset];
+}
+
+/** Resolves a proven item value at its original use site. */
+export function resolveStaticListItem(list: StaticListValue, indexSource: string, span: SourceSpan): EvaluationResult {
+  const value = staticListItemValue(list, indexSource);
+  return value === undefined ? unresolved(span) : { resolved: true, value, technique: "list-index", span };
 }

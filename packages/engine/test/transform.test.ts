@@ -355,3 +355,132 @@ test("invalidates stale values after an unrecognized copy statement", () => {
   assert.match(result.text, /do shell script x/);
   assert.equal(result.partial, true);
 });
+
+test("resolves a selected list item at its original shell use site", () => {
+  const source = 'set cmds to {"echo", "curl"}\ndo shell script item 2 of cmds';
+  const result = transformSource(source);
+  assert.match(result.text, /do shell script "curl"$/);
+  assert.equal(result.partial, false);
+  const item = result.transformations.find(entry => entry.original === "item 2 of cmds");
+  assert.equal(item?.decoded, "curl");
+  assert.equal(item?.technique, "list-index");
+  assert.equal(item?.sourceSpan.start.offset, source.indexOf("item 2 of cmds"));
+  assert.equal(item?.sourceSpan.end.offset, source.length);
+});
+
+test("keeps an unknown shell operand beside a proven selected prefix", () => {
+  const source = 'set cmds to {"curl ", "echo"}\ndo shell script (item 1 of cmds) & target';
+  const result = transformSource(source);
+  assert.match(result.text, /do shell script \("curl "\) & target$/);
+  assert.equal(result.diagnostics.filter(entry => entry.code === "UNRESOLVED_DYNAMIC_SHELL_ARGUMENT").length, 1);
+  assert.equal(result.transformations.find(entry => entry.original === "item 1 of cmds")?.sourceSpan.start.offset, source.indexOf("item 1 of cmds"));
+  assert.equal(result.transformations.find(entry => entry.original === "item 1 of cmds")?.technique, "list-index");
+});
+
+test("resolves a direct literal list and negative index through assignment", () => {
+  const result = transformSource('set selected to item -1 of {"echo", "curl"}\ndo shell script selected');
+  assert.match(result.text, /set selected to "curl"\ndo shell script "curl"/);
+  assert.equal(result.transformations.find(entry => entry.original === 'item -1 of {"echo", "curl"}')?.technique, "list-index");
+  assert.equal(result.partial, false);
+});
+
+test("never substitutes a scalar named item into indexed syntax", () => {
+  const result = transformSource('set item to "bad"\nset cmds to {"echo", "curl"}\ndo shell script item 2 of cmds');
+  assert.match(result.text, /do shell script "curl"$/);
+});
+
+test("invalidates list proof after writes, aliases, and flow barriers", () => {
+  const changes = [
+    'set cmds to unknown',
+    'set item 1 of cmds to "other"',
+    'copy "other" to cmds',
+    'copy "other" to end of cmds',
+    'set alias to cmds\nset item 1 of alias to "other"',
+    'if flag then',
+    'repeat 2 times',
+  ];
+  for (const change of changes) {
+    const result = transformSource(`set cmds to {"echo", "curl"}\n${change}\ndo shell script item 2 of cmds`);
+    assert.match(result.text, /do shell script item 2 of cmds$/, change);
+    assert.equal(result.partial, true, change);
+  }
+});
+
+test("preserves unsupported indexes and unrelated quoted or commented item text", () => {
+  for (const index of ["0", "3", "-3", "1.5", "n"]) {
+    const source = `set cmds to {"echo", "curl"}\ndo shell script item ${index} of cmds`;
+    const result = transformSource(source);
+    assert.match(result.text, new RegExp(`do shell script item ${index.replace(".", "\\.")} of cmds$`));
+    assert.equal(result.partial, true);
+  }
+  const source = '-- item 1 of cmds\nset note to "item 1 of cmds"\n(* item 1 of cmds *)';
+  assert.equal(transformSource(source).text, source);
+});
+
+test("drops list proof when a parenthesized or uncertain alias can refer to it", () => {
+  for (const alias of ["(cmds)", "cmds & unknown"]) {
+    const result = transformSource(`set cmds to {"echo", "curl"}\nset alias to ${alias}\ndo shell script item 2 of cmds`);
+    assert.match(result.text, /do shell script item 2 of cmds$/, alias);
+    assert.equal(result.partial, true, alias);
+  }
+});
+
+test("drops list proof when copy creates an alias", () => {
+  const result = transformSource('set cmds to {"echo", "curl"}\ncopy cmds to alias\ndo shell script item 2 of cmds');
+  assert.match(result.text, /do shell script item 2 of cmds$/);
+  assert.equal(result.partial, true);
+});
+
+test("keeps list proof when its name appears only in a string or comment", () => {
+  const result = transformSource('set cmds to {"echo", "curl"}\nset note to "cmds" -- cmds\ndo shell script item 2 of cmds');
+  assert.match(result.text, /do shell script "curl"$/);
+  assert.equal(result.partial, false);
+});
+
+test("reserves unsupported indexed operand syntax from a scalar named item", () => {
+  const result = transformSource('set item to "bad"\nset cmds to {"echo", "curl"}\ndo shell script item 1 of (cmds)');
+  assert.match(result.text, /do shell script item 1 of \(cmds\)$/);
+  assert.equal(result.partial, true);
+});
+
+test("keeps the indexed use-site offset across CRLF continuation", () => {
+  const source = 'set cmds to {"echo", "curl"}\r\ndo shell script ¬\r\n item 2 of cmds';
+  const result = transformSource(source);
+  const item = result.transformations.find(entry => entry.original === "item 2 of cmds");
+  assert.equal(item?.sourceSpan.start.offset, source.indexOf("item 2 of cmds"));
+  assert.match(result.text, /do shell script ¬\r\n "curl"$/);
+});
+
+test("bounds the number of tracked static lists", () => {
+  const definitions = Array.from({ length: 257 }, (_, index) => `set list${index} to {"curl"}`);
+  const result = transformSource([...definitions, "do shell script item 1 of list256"].join("\n"));
+  assert.match(result.text, /do shell script item 1 of list256$/);
+  assert.equal(result.partial, true);
+});
+
+test("invalidates a list after an unrecognized handler call", () => {
+  for (const call of ["mutate(cmds)", "(* note *) mutate(cmds)", "set ignored to mutate()"]) {
+    const source = `set cmds to {"echo", "curl"}\n${call}\ndo shell script item 2 of cmds`;
+    const result = transformSource(source);
+    assert.match(result.text, /do shell script item 2 of cmds$/, call);
+    assert.equal(result.partial, true, call);
+  }
+});
+
+test("respects maxDepth for an indexed prefix in a partial shell command", () => {
+  const source = 'set cmds to {"curl ", "echo"}\ndo shell script (item 1 of cmds) & target';
+  const result = transformSource(source, 0);
+  assert.match(result.text, /do shell script \(item 1 of cmds\) & target$/);
+  assert.equal(result.transformations.some(item => item.technique === "list-index"), false);
+  assert.ok(result.diagnostics.some(item => item.code === "MAX_TRANSFORM_DEPTH"));
+});
+
+test("records every indexed use site in complete composite expressions", () => {
+  const source = 'set cmds to {"cu", "rl"}\nset word to (item 1 of cmds) & (item 2 of cmds)\ndo shell script (item 1 of cmds) & (item 2 of cmds)';
+  const result = transformSource(source);
+  const indexed = result.transformations.filter(item => item.technique === "list-index");
+  assert.equal(indexed.length, 4);
+  for (const match of source.matchAll(/item [12] of cmds/g)) {
+    assert.ok(indexed.some(item => item.sourceSpan.start.offset === match.index && item.sourceSpan.end.offset === match.index! + match[0].length));
+  }
+});

@@ -28,6 +28,29 @@ desconhecido, mesmo sem ofuscação detectada. Quando o argumento inteiro é lit
 reconstruído como um comando contínuo para a detecção de comportamento.
 Os spans das transformações apontam para o texto original.
 
+O motor também resolve `item N of` para listas AppleScript completas em uma
+única linha, quando todos os elementos são expressões escalares determinísticas
+que ele já consegue avaliar. Por exemplo:
+
+```applescript
+set cmds to {"echo ok", "curl https://example.invalid/a"}
+do shell script item 2 of cmds
+```
+
+O índice é constante e começa em 1; índices negativos contam do fim da lista
+(`item -1 of cmds` seleciona o último elemento). Também é aceita uma lista
+literal completa diretamente após `of`. Índice zero, fora do intervalo,
+fracionário ou dinâmico não é resolvido. Listas malformadas, aninhadas,
+multilinha ou com algum elemento desconhecido não recebem um valor presumido.
+Após mutação, cópia, alias ou fluxo de controle que impeça provar o valor, a
+referência permanece no código reconstruído. A análise tem limites de tamanho,
+quantidade de listas e profundidade de expansão.
+
+Achados e indicadores extraídos do texto reconstruído são **evidência lexical**:
+mostram texto presente na reconstrução, não comprovam que um comando será
+executado. Se parte do argumento de `do shell script` continuar dinâmica, o
+CLI e a interface web marcam a análise como parcial e preservam essa parte.
+
 ## Interface web local
 
 ```sh

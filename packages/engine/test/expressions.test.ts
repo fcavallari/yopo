@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { evaluateExpression } from "../src/expressions.js";
+import { evaluateExpression, evaluateStaticList, resolveStaticListItem } from "../src/expressions.js";
 
 const span = { start: { offset: 0, line: 1, column: 1 }, end: { offset: 0, line: 1, column: 1 } };
 
@@ -44,4 +44,42 @@ test("keeps quoted ampersands and rejects dynamic operands", () => {
   assert.equal(evaluateExpression('"a&b" & (character id 99)', span).value, "a&bc");
   assert.equal(evaluateExpression('(character id 99) & target', span).resolved, false);
   assert.equal(evaluateExpression(`${"(".repeat(40)}character id 99${")".repeat(40)}`, span).resolved, false);
+});
+
+test("evaluates complete scalar lists without splitting decoder or quoted commas", () => {
+  const source = '{"echo, now", string id {99, 117, 114, 108}, "tail" & " end"}';
+  const list = evaluateStaticList(source);
+  assert.deepEqual(list, { source, elements: ["echo, now", "curl", "tail end"] });
+  assert.deepEqual(resolveStaticListItem(list!, "1", span), { resolved: true, value: "echo, now", technique: "list-index", span });
+  assert.equal(resolveStaticListItem(list!, "+2", span).value, "curl");
+  assert.equal(resolveStaticListItem(list!, "-1", span).value, "tail end");
+  assert.equal(resolveStaticListItem(list!, "-3", span).value, "echo, now");
+  assert.deepEqual(evaluateStaticList('{42, "string id {99, }"}')?.elements, [42, "string id {99, }"]);
+});
+
+test("rejects incomplete, nested, dynamic, and multiline lists as a whole", () => {
+  for (const source of [
+    "{}", '{"a",}', '{, "a"}', '{"a", {"b"}}', '{"a", target}',
+    '{"a", "b"', '"a", "b"}', '{"a"} extra', '{"a"\n, "b"}',
+    '{string id {99, }}', '{"a", ("b" & target)}',
+  ]) {
+    assert.equal(evaluateStaticList(source), undefined, source);
+  }
+});
+
+test("rejects zero, fractional, dynamic, and out-of-range item indices", () => {
+  const list = evaluateStaticList('{"echo", "curl"}')!;
+  assert.deepEqual(list.elements, ["echo", "curl"]);
+  for (const index of ["0", "3", "-3", "1.5", "foo", "1 + 1", "1e0", "--1", "", "9007199254740992"]) {
+    assert.deepEqual(resolveStaticListItem(list, index, span), { resolved: false, span }, index);
+  }
+});
+
+test("bounds list input, element size, count, and expanded content", () => {
+  assert.equal(evaluateStaticList(`{"${"x".repeat(100_001)}"}`), undefined);
+  assert.equal(evaluateStaticList(`{${Array(257).fill('"x"').join(",")}}`), undefined);
+  assert.equal(evaluateStaticList(`{"${"x".repeat(500_001)}"}`), undefined);
+  const expandedElement = `quoted form of "${"'".repeat(20_000)}"`;
+  assert.equal(evaluateStaticList(`{${Array(7).fill(expandedElement).join(",")}}`), undefined);
+  assert.equal(evaluateStaticList(`{quoted form of "${"'".repeat(25_000)}"}`), undefined);
 });
