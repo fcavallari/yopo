@@ -15,3 +15,9 @@ test("every element requested by the web script exists in the page", () => {
     assert.equal(markupIds.filter(markupId => markupId === id).length, 1, `expected exactly one #${id} in the page`);
   }
 });
+
+test("results prioritize limitations and findings before reconstructed source", () => {
+  const report = page.slice(page.indexOf('id="report"'));
+  assert.ok(report.indexOf('id="diagnostic-section"') < report.indexOf('id="reconstructed"'));
+  assert.ok(report.indexOf('id="findings"') < report.indexOf('id="reconstructed"'));
+});
