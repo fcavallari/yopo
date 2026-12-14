@@ -7,5 +7,13 @@ export interface Finding { id: string; severity: Severity; title: string; eviden
 export interface Indicator { type: "url" | "domain" | "path" | "command" | "encoded-blob"; value: string; evidence: string; span: SourceSpan; sourceKind: "original" | "decoded"; }
 export interface Transformation { technique: string; original: string; decoded: string; sourceSpan: SourceSpan; depth: number; }
 export interface CommandCandidate { value: string; status: "possible"; execution: "unknown"; definitionSpan: SourceSpan; loopSpan: SourceSpan; sinkSpan: SourceSpan; }
+export interface TargetTextFragment { value: string; span: SourceSpan; }
+export type TargetField = { expression: string; span: SourceSpan } & (
+  | { status: "proven"; value: string; fragments?: never }
+  | { status: "symbolic"; value?: never; fragments: TargetTextFragment[] }
+  | { status: "unknown"; value?: never; fragments?: never }
+);
+export interface TargetManifestRow { appendSpan: SourceSpan; label: TargetField; path: TargetField; }
+export interface TargetManifest { accumulator: string; status: "observed"; execution: "unknown"; initializerSpan: SourceSpan; interrupted: boolean; rows: TargetManifestRow[]; }
 export interface AnalyzeOptions { maxDepth?: number; }
-export interface AnalysisResult { schemaVersion: "1.1"; source: string; reconstructedSource: string; transformations: Transformation[]; commandCandidates: CommandCandidate[]; diagnostics: Diagnostic[]; findings: Finding[]; indicators: Indicator[]; partial: boolean; }
+export interface AnalysisResult { schemaVersion: "1.2"; source: string; reconstructedSource: string; transformations: Transformation[]; commandCandidates: CommandCandidate[]; targetManifests: TargetManifest[]; diagnostics: Diagnostic[]; findings: Finding[]; indicators: Indicator[]; partial: boolean; }

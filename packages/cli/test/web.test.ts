@@ -21,7 +21,7 @@ test("analyzes AppleScript text with the shared engine", async t => {
   const response = await fetch(`${app.url}/api/analyze`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ source }) });
   assert.equal(response.status, 200);
   const report = await response.json();
-  assert.equal(report.schemaVersion, "1.1");
+  assert.equal(report.schemaVersion, "1.2");
   assert.deepEqual(report.commandCandidates, []);
   assert.equal(report.source, source);
   assert.ok(report.findings.some((finding: { id: string }) => finding.id.includes("shell")));
@@ -34,9 +34,24 @@ test("serves possible command candidates from a static loop", async t => {
   const response = await fetch(`${app.url}/api/analyze`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ source }) });
   assert.equal(response.status, 200);
   const report = await response.json();
-  assert.equal(report.schemaVersion, "1.1");
+  assert.equal(report.schemaVersion, "1.2");
   assert.deepEqual(report.commandCandidates.map((item: { value: string }) => item.value), ["id", "whoami"]);
   assert.ok(report.commandCandidates.every((item: { status: string; execution: string }) => item.status === "possible" && item.execution === "unknown"));
+});
+
+test("serves source-observed target manifests from the shared engine", async t => {
+  const app = await startWebServer(0);
+  t.after(() => app.close());
+  const source = 'set t to {}\nset t to t & {{"A", "/tmp/A"}}\nset t to t & {{"B", root & "Library"}}';
+  const response = await fetch(`${app.url}/api/analyze`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ source }) });
+  assert.equal(response.status, 200);
+  const report = await response.json();
+  assert.equal(report.schemaVersion, "1.2");
+  assert.deepEqual(report.commandCandidates, []);
+  assert.equal(report.targetManifests.length, 1);
+  assert.equal(report.targetManifests[0].execution, "unknown");
+  assert.deepEqual(report.targetManifests[0].rows.map((row: { label: { value: string }; path: { status: string } }) => [row.label.value, row.path.status]), [["A", "proven"], ["B", "symbolic"]]);
+  assert.equal(source.slice(report.targetManifests[0].rows[1].path.span.start.offset, report.targetManifests[0].rows[1].path.span.end.offset), 'root & "Library"');
 });
 
 test("rejects oversized and malformed requests", async t => {

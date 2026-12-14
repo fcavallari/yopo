@@ -13,11 +13,18 @@ export interface StaticListValue {
   readonly elementRanges: readonly { readonly start: number; readonly end: number }[];
 }
 
+export interface TargetPairAppend {
+  readonly accumulator: string;
+  readonly labelRange: { readonly start: number; readonly end: number };
+  readonly pathRange: { readonly start: number; readonly end: number };
+}
+
 const MAX_LIST_SOURCE = 500_000;
 const MAX_LIST_ELEMENTS = 256;
 const MAX_LIST_ELEMENT_SOURCE = 100_000;
 const MAX_LIST_EXPANSION = 500_000;
 const MAX_LIST_PARSE_DEPTH = 32;
+export const MAX_TARGET_APPEND_LINE = 16_384;
 
 const unresolved = (span: SourceSpan): EvaluationResult => ({ resolved: false, span });
 
@@ -28,15 +35,28 @@ function decodeBase64(input: string): string | undefined {
   try { return text.decode(bytes); } catch { return undefined; }
 }
 
+function decodeAppleScriptString(content: string): string | undefined {
+  let valid = true;
+  const decoded = content.replace(/\\(.)/g, (_match, escaped: string) => {
+    if (escaped === "n") return "\n";
+    if (escaped === "t") return "\t";
+    if (escaped === "r") return "\r";
+    if (escaped === "\\" || escaped === '"') return escaped;
+    valid = false;
+    return "";
+  });
+  return valid ? decoded : undefined;
+}
+
 function scalar(source: string): string | number | undefined {
   const text = source.trim();
   const quote = text.match(/^"((?:[^"\\]|\\.)*)"$/);
-  if (quote) return quote[1].replace(/\\([\\"])/g, "$1");
+  if (quote) return decodeAppleScriptString(quote[1]);
   const char = text.match(/^(?:ASCII\s+)?character\s+id\s+(\d+)$/i);
   if (char) { const n = Number(char[1]); return n >= 0 && n <= 0x10ffff ? String.fromCodePoint(n) : undefined; }
   const ascii = text.match(/^ASCII\s+character\s+(\d+)$/i);
   if (ascii) { const n = Number(ascii[1]); return n >= 0 && n <= 127 ? String.fromCharCode(n) : undefined; }
-  const ids = text.match(/^string\s+id\s+\{([\d\s,]+)\}$/i);
+  const ids = text.match(/^string\s+id\s+\{\s*(\d+(?:\s*,\s*\d+)*)\s*\}$/i);
   if (ids) {
     const values = ids[1].split(",").map(Number);
     if (!values.every(n => Number.isInteger(n) && n >= 0 && n <= 0x10ffff)) return undefined;
@@ -49,7 +69,10 @@ function scalar(source: string): string | number | undefined {
   const b64 = text.match(/^base64\s+"([^"]*)"$/i);
   if (b64) return decodeBase64(b64[1]);
   const quoted = text.match(/^quoted\s+form\s+of\s+"((?:[^"\\]|\\.)*)"$/i);
-  if (quoted) return `'${quoted[1].replace(/\\([\\"])/g, "$1").replace(/'/g, "'\\''")}'`;
+  if (quoted) {
+    const decoded = decodeAppleScriptString(quoted[1]);
+    return decoded === undefined ? undefined : `'${decoded.replace(/'/g, "'\\''")}'`;
+  }
   if (/^[\d\s+*()/-]+$/.test(text)) {
     const tokens = text.match(/\d+(?:\.\d+)?|[()+*/-]/g);
     if (!tokens || tokens.join("") !== text.replace(/\s/g, "")) return undefined;
@@ -203,6 +226,83 @@ export function evaluateStaticList(source: string): StaticListValue | undefined 
     elements.push(result.value);
   }
   return { source, elements, elementRanges: Object.freeze(elementRanges.map(range => Object.freeze(range))) };
+}
+
+/** Parses one complete, single-line self-append without evaluating either field. */
+export function parseTargetPairAppend(source: string): TargetPairAppend | undefined {
+  if (source.length > MAX_TARGET_APPEND_LINE || /[\r\n]/.test(source)) return undefined;
+  const match = /^([ \t]*set[ \t]+)([A-Za-z_][A-Za-z0-9_]*)([ \t]+to[ \t]+)([A-Za-z_][A-Za-z0-9_]*)([ \t]*&[ \t]*)(.*)$/i.exec(source);
+  if (!match || match[2].toLowerCase() !== match[4].toLowerCase()) return undefined;
+
+  const expressionStart = match[1].length + match[2].length + match[3].length + match[4].length + match[5].length;
+  const stack: ("{" | "(")[] = [];
+  let quoted = false;
+  let escaped = false;
+  let innerStart = -1;
+  let innerEnd = -1;
+  let separator = -1;
+  let outerEnd = -1;
+
+  for (let index = expressionStart; index < source.length; index++) {
+    const char = source[index];
+    if (quoted) {
+      if (escaped) escaped = false;
+      else if (char === "\\") escaped = true;
+      else if (char === '"') quoted = false;
+      continue;
+    }
+    if (char === '"') {
+      if (stack.length < 2) return undefined;
+      quoted = true;
+      continue;
+    }
+    if (char === "#" || (char === "-" && source[index + 1] === "-") ||
+        (char === "(" && source[index + 1] === "*") ||
+        (char === "*" && source[index + 1] === ")")) return undefined;
+
+    if (char === "{") {
+      if (stack.length === 0 && (index !== expressionStart || outerEnd !== -1)) return undefined;
+      if (stack.length === 1) {
+        if (innerStart !== -1) return undefined;
+        innerStart = index;
+      }
+      stack.push("{");
+      if (stack.length > MAX_LIST_PARSE_DEPTH) return undefined;
+    } else if (char === "(") {
+      if (stack.length < 2) return undefined;
+      stack.push("(");
+      if (stack.length > MAX_LIST_PARSE_DEPTH) return undefined;
+    } else if (char === "}" || char === ")") {
+      if (stack.at(-1) !== (char === "}" ? "{" : "(")) return undefined;
+      if (char === "}" && stack.length === 2) innerEnd = index + 1;
+      if (char === "}" && stack.length === 1) {
+        if (innerEnd === -1 || separator === -1) return undefined;
+        outerEnd = index + 1;
+      }
+      stack.pop();
+    } else if (char === ",") {
+      if (stack.length < 2) return undefined;
+      if (stack.length === 2) {
+        if (separator !== -1) return undefined;
+        separator = index;
+      }
+    } else if (stack.length < 2 && char !== " " && char !== "\t") {
+      return undefined;
+    }
+  }
+  if (quoted || stack.length !== 0 || outerEnd === -1 || innerStart === -1 || innerEnd === -1) return undefined;
+
+  const trimmedRange = (start: number, end: number): { start: number; end: number } | undefined => {
+    const raw = source.slice(start, end);
+    const text = raw.trim();
+    if (!text) return undefined;
+    const fieldStart = start + raw.length - raw.trimStart().length;
+    return { start: fieldStart, end: fieldStart + text.length };
+  };
+  const labelRange = trimmedRange(innerStart + 1, separator);
+  const pathRange = trimmedRange(separator + 1, innerEnd - 1);
+  if (!labelRange || !pathRange) return undefined;
+  return { accumulator: match[2].toLowerCase(), labelRange, pathRange };
 }
 
 /** Selects a constant AppleScript item index, counting negative indices from the end. */

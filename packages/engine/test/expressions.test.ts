@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { evaluateExpression, evaluateStaticList, resolveStaticListItem } from "../src/expressions.js";
+import { evaluateExpression, evaluateStaticList, parseTargetPairAppend, resolveStaticListItem } from "../src/expressions.js";
 
 const span = { start: { offset: 0, line: 1, column: 1 }, end: { offset: 0, line: 1, column: 1 } };
 
@@ -21,6 +21,19 @@ test("retains malformed or dynamic expressions as unresolved", () => {
   assert.equal(evaluateExpression('base64 "%%%"', span).resolved, false);
   assert.equal(evaluateExpression('"zz" as hex', span).resolved, false);
   assert.equal(evaluateExpression("do shell script x", span).resolved, false);
+  for (const input of ["string id {65,}", "string id {,65}", "string id {65,,66}", "string id {   }"]) {
+    assert.equal(evaluateExpression(input, span).resolved, false, input);
+  }
+  assert.equal(evaluateExpression('"a\\q"', span).resolved, false);
+});
+
+test("decodes AppleScript string escapes without claiming a different value", () => {
+  assert.equal(evaluateExpression('"a\\nb"', span).value, "a\nb");
+  assert.equal(evaluateExpression('"a\\tb"', span).value, "a\tb");
+  assert.equal(evaluateExpression('"a\\rb"', span).value, "a\rb");
+  assert.equal(evaluateExpression('"a\\\\b"', span).value, "a\\b");
+  assert.equal(evaluateExpression('"a\\\"b"', span).value, 'a"b');
+  assert.equal(evaluateExpression('quoted form of "a\\nb"', span).value, "'a\nb'");
 });
 
 test("decodes a long string id without exhausting the call stack", () => {
@@ -101,4 +114,61 @@ test("bounds list input, element size, count, and expanded content", () => {
   const expandedElement = `quoted form of "${"'".repeat(20_000)}"`;
   assert.equal(evaluateStaticList(`{${Array(7).fill(expandedElement).join(",")}}`), undefined);
   assert.equal(evaluateStaticList(`{quoted form of "${"'".repeat(25_000)}"}`), undefined);
+});
+
+test("parses one self-append pair with exact source-relative field ranges", () => {
+  const line = '  SeT targets TO TARGETS & {{ "A, B", string id {65, 66} }}  ';
+  const pair = parseTargetPairAppend(line);
+  assert.deepEqual(pair, {
+    accumulator: "targets",
+    labelRange: { start: 30, end: 36 },
+    pathRange: { start: 38, end: 56 },
+  });
+  assert.equal(line.slice(pair!.labelRange.start, pair!.labelRange.end), '"A, B"');
+  assert.equal(line.slice(pair!.pathRange.start, pair!.pathRange.end), "string id {65, 66}");
+
+  const source = `ignored\r\n${line}\r\n`;
+  const start = source.indexOf(line);
+  assert.equal(source.slice(start + pair!.labelRange.start, start + pair!.labelRange.end), '"A, B"');
+  assert.equal(source.slice(start + pair!.pathRange.start, start + pair!.pathRange.end), "string id {65, 66}");
+  assert.equal(evaluateStaticList('{{"A", "/tmp/A"}}'), undefined);
+  const escaped = 'set targets to targets & {{"A, \\"B\\" -- #", ("/tmp/" & "A")}}';
+  const escapedPair = parseTargetPairAppend(escaped)!;
+  assert.equal(escaped.slice(escapedPair.labelRange.start, escapedPair.labelRange.end), '"A, \\"B\\" -- #"');
+  assert.equal(escaped.slice(escapedPair.pathRange.start, escapedPair.pathRange.end), '("/tmp/" & "A")');
+});
+
+test("rejects malformed pair shapes and pseudo-appends", () => {
+  for (const line of [
+    'set targets to targets & {{"A", "/tmp/A"}, {"B", "/tmp/B"}}',
+    'set targets to targets & {{"A", "/tmp/A", "extra"}}',
+    'set targets to targets & {{"A", "/tmp/A"}',
+    'set targets to targets & {"A", "/tmp/A"}',
+    'set targets to targets & {{{"A", "/tmp/A"}}}',
+    'set targets to targets & {{"A", ("/tmp/A"}}',
+    'set targets to targets & {{"A", "/tmp/A"}} extra',
+    'set targets to targets & {{"A", "/tmp/A"}},',
+    'set targets to targets & {{, "/tmp/A"}}',
+    'set targets to targets & {{"A", }}',
+    'set targets to other & {{"A", "/tmp/A"}}',
+    'set targets to targets & {{"A", "/tmp/A"}}\n',
+    'set targets to targets & {{"A", "/tmp/A"}}\r\n',
+    '"set targets to targets & {{\\"A\\", \\"/tmp/A\\"}}"',
+    '-- set targets to targets & {{"A", "/tmp/A"}}',
+    '(* set targets to targets & {{"A", "/tmp/A"}} *)',
+    'set targets to targets & {{"A", "/tmp/A"}} -- comment',
+    'set targets to targets & {{"A", "/tmp/A"}} # comment',
+  ]) {
+    assert.equal(parseTargetPairAppend(line), undefined, line);
+  }
+});
+
+test("bounds append line length and delimiter depth", () => {
+  const prefix = 'set targets to targets & {{"';
+  const suffix = '", "/tmp/A"}}';
+  assert.ok(parseTargetPairAppend(`${prefix}${"x".repeat(16_384 - prefix.length - suffix.length)}${suffix}`));
+  assert.equal(parseTargetPairAppend(`${prefix}${"x".repeat(16_385 - prefix.length - suffix.length)}${suffix}`), undefined);
+  const withDepth = (count: number): string => `set targets to targets & {{${"(".repeat(count)}"A"${")".repeat(count)}, "/tmp/A"}}`;
+  assert.ok(parseTargetPairAppend(withDepth(30)));
+  assert.equal(parseTargetPairAppend(withDepth(31)), undefined);
 });

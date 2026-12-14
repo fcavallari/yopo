@@ -144,6 +144,152 @@ test("reveals a static shell fragment while preserving a dynamic operand", () =>
   assert.ok(result.diagnostics.some(item => item.code === "UNRESOLVED_DYNAMIC_SHELL_ARGUMENT"));
 });
 
+test("records ordered target rows with exact original field spans and independent proof", () => {
+  const source = 'set Targets to {}\r\nset targets to TARGETS & {{"A", "/tmp/A"}}\r\nset targets to targets & {{(string id {66}), root & ((character id 47) & "Library")}}';
+  const result = transformSource(source);
+  assert.equal(result.targetManifests.length, 1);
+  const manifest = result.targetManifests[0];
+  assert.equal(manifest.status, "observed");
+  assert.equal(manifest.execution, "unknown");
+  assert.equal(manifest.interrupted, false);
+  assert.equal(manifest.rows.length, 2);
+  assert.deepEqual(manifest.rows.map(row => [row.label.status, row.path.status]), [["proven", "proven"], ["proven", "symbolic"]]);
+  assert.equal(manifest.rows[0].label.value, "A");
+  assert.equal(manifest.rows[0].path.value, "/tmp/A");
+  assert.equal(manifest.rows[1].label.value, "B");
+  assert.equal(manifest.rows[1].path.expression, 'root & ((character id 47) & "Library")');
+  assert.deepEqual(manifest.rows[1].path.fragments?.map(fragment => fragment.value), ["/Library"]);
+  for (const row of manifest.rows) for (const field of [row.label, row.path]) {
+    assert.equal(source.slice(field.span.start.offset, field.span.end.offset), field.expression);
+  }
+  assert.equal(manifest.rows[0].appendSpan.start.line, 2);
+  assert.equal(manifest.rows[1].path.span.start.line, 3);
+  assert.equal(result.partial, false);
+});
+
+test("keeps unknown and numeric-left fields from becoming proven paths", () => {
+  const source = 'set t to {}\nset t to t & {{mystery, "/safe"}}\nset t to t & {{"n", 1 & "x"}}';
+  const rows = transformSource(source).targetManifests[0].rows;
+  assert.equal(rows[0].label.status, "unknown");
+  assert.equal(rows[0].label.value, undefined);
+  assert.equal(rows[0].label.fragments, undefined);
+  assert.equal(rows[0].path.value, "/safe");
+  assert.equal(rows[1].path.status, "symbolic");
+  assert.equal(rows[1].path.value, undefined);
+  assert.deepEqual(rows[1].path.fragments?.map(fragment => fragment.value), ["x"]);
+});
+
+test("interrupts accepted target prefixes and only a fresh initializer resumes", () => {
+  const source = 'set t to {}\nset t to t & {{"a", "p"}}\nset t to other\nset t to t & {{"stale", "p"}}\nset t to {}\nset t to t & {{"b", "q"}}';
+  const result = transformSource(source);
+  assert.deepEqual(result.targetManifests.map(manifest => [manifest.interrupted, manifest.rows.map(row => row.label.value)]), [[true, ["a"]], [false, ["b"]]]);
+  assert.equal(result.partial, true);
+  assert.ok(result.diagnostics.some(item => item.code === "TARGET_MANIFEST_INTERRUPTED" && item.span?.start.line === 3));
+});
+
+test("does not report a benign zero-row initializer followed by unrelated code", () => {
+  for (const source of ['set t to {}\nset x to "other"', 'set t to {}\n(* comment begins\ncomment ends *)\nset x to "other"']) {
+    const result = transformSource(source);
+    assert.deepEqual(result.targetManifests, []);
+    assert.equal(result.diagnostics.some(item => item.code.startsWith("TARGET_MANIFEST")), false);
+    assert.equal(result.partial, false);
+  }
+});
+
+test("treats comment barriers and malformed appends conservatively", () => {
+  for (const barrier of [
+    'set t to t & {{"bad", "p", "extra"}}',
+    'set item 1 of t to "bad"',
+    'copy t to aliasT',
+    'my handler()',
+    'if flag then',
+    '(* open',
+    '(* hidden *) set t to other',
+  ]) {
+    const source = `set t to {}\nset t to t & {{"good", "p"}}\n${barrier}\nset t to t & {{"stale", "p"}}`;
+    const result = transformSource(source);
+    assert.deepEqual(result.targetManifests[0].rows.map(row => row.label.value), ["good"], barrier);
+    assert.equal(result.targetManifests[0].interrupted, true, barrier);
+    assert.ok(result.diagnostics.some(item => item.code === "TARGET_MANIFEST_INTERRUPTED"), barrier);
+  }
+  const quoted = transformSource('set note to "set t to {}"\n-- set t to {}\nset t to {}\n(* quiet *)\nset t to t & {{"ok", "p"}}');
+  assert.deepEqual(quoted.targetManifests.map(item => item.rows[0].label.value), ["ok"]);
+  assert.equal(quoted.partial, false);
+});
+
+test("caps rows and retains only the accepted prefix", () => {
+  const rows = Array.from({ length: 65 }, (_, index) => `set t to t & {{"${index}", "p"}}`);
+  const result = transformSource(['set t to {}', ...rows].join('\n'));
+  assert.equal(result.targetManifests[0].rows.length, 64);
+  assert.equal(result.targetManifests[0].interrupted, true);
+  assert.equal(result.partial, true);
+  assert.ok(result.diagnostics.some(item => item.code === "TARGET_MANIFEST_LIMIT" && item.span?.start.line === 66));
+});
+
+test("caps decoded field text without publishing a partial row", () => {
+  const source = `set t to {}\nset t to t & {{"good", "p"}}\nset t to t & {{"bad", "${"x".repeat(4097)}"}}`;
+  const result = transformSource(source);
+  assert.deepEqual(result.targetManifests[0].rows.map(row => row.label.value), ["good"]);
+  assert.equal(result.targetManifests[0].interrupted, true);
+  assert.ok(result.diagnostics.some(item => item.code === "TARGET_MANIFEST_LIMIT"));
+});
+
+test("caps a malformed oversized candidate even before a row was accepted", () => {
+  const source = `set t to {}\nset t to t & {{"x", "${"x".repeat(16_385)}"}}`;
+  const result = transformSource(source);
+  assert.deepEqual(result.targetManifests, []);
+  assert.equal(result.partial, true);
+  assert.ok(result.diagnostics.some(item => item.code === "TARGET_MANIFEST_LIMIT" && item.span?.start.line === 2));
+});
+
+test("caps fragments and delimiter depth without publishing unproved rows", () => {
+  const manyFragments = Array.from({ length: 129 }, () => 'base & "x"').join(' & ');
+  const deepField = `${"(".repeat(31)}"x"${")".repeat(31)}`;
+  for (const field of [manyFragments, deepField]) {
+    const result = transformSource(`set t to {}\nset t to t & {{"good", "p"}}\nset t to t & {{"bad", ${field}}}`);
+    assert.deepEqual(result.targetManifests[0].rows.map(row => row.label.value), ["good"]);
+    assert.equal(result.targetManifests[0].interrupted, true);
+    assert.equal(result.partial, true);
+    assert.ok(result.diagnostics.some(item => item.code === "TARGET_MANIFEST_LIMIT" || item.code === "TARGET_MANIFEST_INTERRUPTED"));
+  }
+});
+
+test("caps total rows across naturally closed manifests", () => {
+  const chain = (name: string, count: number) => ['set t to {}', ...Array.from({ length: count }, (_, index) => `set t to t & {{"${name}${index}", "p"}}`)];
+  const source = [...chain('a', 64), ...chain('b', 64), ...chain('c', 64), ...chain('d', 64), ...chain('e', 1)].join('\n');
+  const result = transformSource(source);
+  assert.deepEqual(result.targetManifests.map(item => item.rows.length), [64, 64, 64, 64]);
+  assert.equal(result.partial, true);
+  assert.ok(result.diagnostics.some(item => item.code === "TARGET_MANIFEST_LIMIT"));
+});
+
+test("caps manifest count at sixteen", () => {
+  const source = Array.from({ length: 17 }, (_, index) => `set t to {}\nset t to t & {{"${index}", "p"}}`).join('\n');
+  const result = transformSource(source);
+  assert.equal(result.targetManifests.length, 16);
+  assert.equal(result.targetManifests[15].rows[0].label.value, "15");
+  assert.equal(result.partial, true);
+  assert.ok(result.diagnostics.some(item => item.code === "TARGET_MANIFEST_LIMIT"));
+});
+
+test("caps aggregate proven fragments before the next row", () => {
+  const field = Array.from({ length: 32 }, () => 'base & "x"').join(' & ');
+  const chain = (count: number) => ['set t to {}', ...Array.from({ length: count }, () => `set t to t & {{"a", ${field}}}`)];
+  const result = transformSource([...chain(64), ...chain(64), ...chain(1)].join('\n'));
+  assert.deepEqual(result.targetManifests.map(item => item.rows.length), [64, 64]);
+  assert.equal(result.partial, true);
+  assert.ok(result.diagnostics.some(item => item.code === "TARGET_MANIFEST_LIMIT"));
+});
+
+test("caps combined emitted field text before the next row", () => {
+  const row = `set t to t & {{"a", "${"x".repeat(4000)}"}}`;
+  const result = transformSource(['set t to {}', ...Array(20).fill(row)].join('\n'));
+  assert.ok(result.targetManifests[0].rows.length > 0);
+  assert.ok(result.targetManifests[0].rows.length < 20);
+  assert.equal(result.targetManifests[0].interrupted, true);
+  assert.ok(result.diagnostics.some(item => item.code === "TARGET_MANIFEST_LIMIT"));
+});
+
 test("reveals non-overlapping literal groups inside a list", () => {
   const source = 'set commands to {((character id 99) & "url"), ((character id 105) & "d")}';
   const result = transformSource(source);
