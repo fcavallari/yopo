@@ -15,14 +15,16 @@ npm exec --workspace @yopo/cli -- yopo analyze fixtures/obfuscated-shell.applesc
 ```
 
 Use `--format markdown` para um relatório legível e `--output report.json`
-para salvar a saída. Conteúdo decodificado continua não confiável.
+para salvar a saída. O Markdown mostra quando a análise é parcial e lista
+os diagnósticos. Conteúdo decodificado continua não confiável.
 
 Scripts compilados `.scpt` e `.scptd` não são suportados nesta versão.
 O motor reconstrói expressões literais e grupos entre parênteses com
 `character id`, `ASCII character`, `string id` e concatenação. Em comandos
 mistos, ele mostra os trechos estáticos e preserva as partes dinâmicas;
-um diagnóstico indica quando o argumento de `do shell script` segue
-parcialmente desconhecido. Quando o argumento inteiro é literal, ele é
+valores comprovados por atribuições simples também aparecem no comando.
+Um diagnóstico indica quando o argumento de `do shell script` segue
+desconhecido, mesmo sem ofuscação detectada. Quando o argumento inteiro é literal, ele é
 reconstruído como um comando contínuo para a detecção de comportamento.
 Os spans das transformações apontam para o texto original.
 
@@ -35,7 +37,8 @@ npm exec --workspace @yopo/cli -- yopo web
 Abra o endereço mostrado pelo comando (por padrão, `http://127.0.0.1:8787`).
 Use `--port 9000` para outra porta. Cole um script ou abra um arquivo de texto
 AppleScript. A página usa o mesmo motor de análise do CLI, escuta apenas em
-`127.0.0.1` e não executa o código enviado.
+`127.0.0.1` e não executa o código enviado. O relatório mostra diagnósticos
+de análise parcial e a origem de cada achado ou indicador, com número de linha.
 
 ## MalwareBazaar
 

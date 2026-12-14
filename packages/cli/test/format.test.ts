@@ -25,3 +25,15 @@ test("handles many separate backtick runs without exhausting the call stack", ()
   const large = { ...result, reconstructedSource: "` ".repeat(200000) };
   assert.match(renderMarkdown(large), /## Findings/);
 });
+
+test("includes partial-analysis diagnostics in the Markdown report", () => {
+  const partial = {
+    ...result,
+    partial: true,
+    diagnostics: [{ code: "UNRESOLVED_DYNAMIC_SHELL_ARGUMENT", message: "Shell command includes an unresolved dynamic expression", span: { start: { offset: 20, line: 2, column: 1 }, end: { offset: 26, line: 2, column: 7 } } }],
+  };
+  const report = renderMarkdown(partial);
+  assert.match(report, /## Analysis limits/);
+  assert.match(report, /UNRESOLVED_DYNAMIC_SHELL_ARGUMENT/);
+  assert.match(report, /line 2/);
+});
