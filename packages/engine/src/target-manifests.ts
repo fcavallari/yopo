@@ -9,18 +9,18 @@ const MAX_COMBINED_TEXT = 100_000;
 const MAX_FRAGMENTS_PER_FIELD = 128;
 const MAX_TOTAL_FRAGMENTS = 4_096;
 
-interface Range { start: number; end: number }
+export interface Range { start: number; end: number }
 interface ProvenPart extends Range { value: string }
 interface FieldResult { field: TargetField; textCost: number; fragments: number }
 
-function trimRange(source: string, start: number, end: number): Range {
+export function trimRange(source: string, start: number, end: number): Range {
   while (start < end && /\s/.test(source[start])) start++;
   while (end > start && /\s/.test(source[end - 1])) end--;
   return { start, end };
 }
 
 /** Splits only unquoted, ungrouped concatenation. An invalid or deep expression stays unknown. */
-function concatParts(source: string, range: Range): Range[] | undefined {
+export function concatParts(source: string, range: Range): Range[] | undefined {
   const parts: Range[] = [];
   let quoted = false; let escaped = false; let round = 0; let brace = 0; let start = range.start;
   for (let index = range.start; index < range.end; index++) {
@@ -51,7 +51,7 @@ function concatParts(source: string, range: Range): Range[] | undefined {
   return parts;
 }
 
-function unwrap(source: string, range: Range): Range | undefined {
+export function unwrap(source: string, range: Range): Range | undefined {
   if (source[range.start] !== "(" || source[range.end - 1] !== ")") return undefined;
   let depth = 0; let quoted = false; let escaped = false;
   for (let index = range.start; index < range.end; index++) {

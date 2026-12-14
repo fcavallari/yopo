@@ -64,6 +64,12 @@ nada que o Yopo não consiga provar.
   zerado em linhas `if/else/repeat/try/tell/on/end` e em `set`/`copy` que não
   consegue analisar. `set x to do shell script …` deixa `x` desconhecido. Um
   valor só é guardado se tiver ao menos um trecho de texto provado.
+- Atribuição única: se `set x to …` é a **única** atribuição de `x` no handler
+  (ou no código de nível superior), e está fora de qualquer bloco, o valor vale
+  para todas as linhas seguintes do mesmo handler, mesmo depois de
+  `repeat`/`try`/`if`. Foi acrescentado durante a implementação, depois de
+  ver que o corpo JSON-RPC da amostra só aparecia como `⟨_GaGYmP8⟩`. É minha
+  decisão e continua dentro da opção A, porque é uma prova.
 - Uma property só é constante se:
   - é declarada uma vez com valor estático;
   - não aparece como alvo de `set`/`copy` no arquivo;

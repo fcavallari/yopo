@@ -15,5 +15,7 @@ export type TargetField = { expression: string; span: SourceSpan } & (
 );
 export interface TargetManifestRow { appendSpan: SourceSpan; label: TargetField; path: TargetField; }
 export interface TargetManifest { accumulator: string; status: "observed"; execution: "unknown"; initializerSpan: SourceSpan; interrupted: boolean; rows: TargetManifestRow[]; }
+export type ShellSinkPart = { kind: "text"; value: string } | { kind: "dynamic"; expression: string };
+export interface ShellSink { span: SourceSpan; status: "proven" | "symbolic" | "unknown"; execution: "unknown"; command: string; parts: ShellSinkPart[]; truncated: boolean; }
 export interface AnalyzeOptions { maxDepth?: number; }
-export interface AnalysisResult { schemaVersion: "1.2"; source: string; reconstructedSource: string; transformations: Transformation[]; commandCandidates: CommandCandidate[]; targetManifests: TargetManifest[]; diagnostics: Diagnostic[]; findings: Finding[]; indicators: Indicator[]; partial: boolean; }
+export interface AnalysisResult { schemaVersion: "1.3"; source: string; reconstructedSource: string; transformations: Transformation[]; commandCandidates: CommandCandidate[]; targetManifests: TargetManifest[]; shellSinks: ShellSink[]; diagnostics: Diagnostic[]; findings: Finding[]; indicators: Indicator[]; partial: boolean; }

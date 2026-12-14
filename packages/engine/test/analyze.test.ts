@@ -3,14 +3,15 @@ import test from "node:test";
 
 import { analyzeSource } from "../src/analyze.js";
 
-test("returns the empty v1.2 contract for an otherwise inert script", () => {
+test("returns the empty v1.3 contract for an otherwise inert script", () => {
   assert.deepEqual(analyzeSource("return"), {
-    schemaVersion: "1.2",
+    schemaVersion: "1.3",
     source: "return",
     reconstructedSource: "return",
     transformations: [],
     commandCandidates: [],
     targetManifests: [],
+    shellSinks: [],
     diagnostics: [],
     findings: [],
     indicators: [],
@@ -21,7 +22,7 @@ test("returns the empty v1.2 contract for an otherwise inert script", () => {
 test("keeps loop commands as possible-only evidence outside findings and indicators", () => {
   const source = 'set cmds to {"id", "whoami"}\nrepeat with c in cmds\n  do shell script c\nend repeat';
   const result = analyzeSource(source);
-  assert.equal(result.schemaVersion, "1.2");
+  assert.equal(result.schemaVersion, "1.3");
   assert.deepEqual(result.commandCandidates.map(item => [item.value, item.status, item.execution]), [
     ["id", "possible", "unknown"], ["whoami", "possible", "unknown"],
   ]);
@@ -33,7 +34,7 @@ test("keeps loop commands as possible-only evidence outside findings and indicat
 test("keeps manifest evidence separate from decoded findings and indicators", () => {
   const source = 'set t to {}\nset t to t & {{(string id {65}), root & ((character id 47) & "Library")}}';
   const result = analyzeSource(source);
-  assert.equal(result.schemaVersion, "1.2");
+  assert.equal(result.schemaVersion, "1.3");
   assert.equal(result.targetManifests[0].rows[0].label.value, "A");
   assert.equal(result.targetManifests[0].rows[0].path.status, "symbolic");
   assert.equal(result.targetManifests[0].rows[0].path.expression, 'root & ((character id 47) & "Library")');

@@ -45,7 +45,7 @@ function shellModifier(expression: string): { start: number; end: number } | und
   return undefined;
 }
 
-function stripShellTrivia(argument: string): string {
+export function stripShellTrivia(argument: string): string {
   let text = ""; let quoted = false; let escaped = false;
   for (let index = 0; index < argument.length; index++) {
     const char = argument[index];
@@ -307,7 +307,7 @@ function applyKnownReferences(expression: string, references: KnownReference[]):
   return pieces.join("");
 }
 
-function nonCodeLineStarts(source: string): Set<number> {
+export function nonCodeLineStarts(source: string): Set<number> {
   const blocked = new Set<number>();
   let line = 1; let depth = 0; let quoted = false; let escaped = false; let lineComment = false;
   for (let index = 0; index < source.length; index++) {
@@ -337,7 +337,7 @@ function nonCodeLineStarts(source: string): Set<number> {
   return blocked;
 }
 
-function shellPrefix(line: string): { start: number; end: number } | undefined {
+export function shellPrefix(line: string): { start: number; end: number } | undefined {
   let quoted = false; let escaped = false; let blockDepth = 0;
   const prefixEnd = (start: number): number | undefined => {
     let cursor = start;
@@ -373,7 +373,7 @@ function shellPrefix(line: string): { start: number; end: number } | undefined {
   return undefined;
 }
 
-function shellContinues(expression: string): boolean {
+export function shellContinues(expression: string): boolean {
   let quoted = false; let escaped = false; let depth = 0; let lineComment = false; let blockDepth = 0; let lastCode = "";
   for (let index = 0; index < expression.length; index++) {
     const char = expression[index]; const next = expression[index + 1];
