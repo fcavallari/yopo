@@ -3,12 +3,34 @@ import test from "node:test";
 import { renderJson, renderMarkdown } from "../src/format.js";
 import { analyzeSource } from "@yopo/engine";
 
-const result = { schemaVersion: "1.2" as const, source: "curl https://evil.example", reconstructedSource: "curl https://evil.example", transformations: [], diagnostics: [], partial: false, commandCandidates: [], targetManifests: [], indicators: [{ type: "url" as const, value: "https://evil.example", evidence: "https://evil.example", span: { start: { offset: 0, line: 1, column: 1 }, end: { offset: 20, line: 1, column: 21 } }, sourceKind: "decoded" as const }], findings: [] };
+const result = { schemaVersion: "1.3" as const, source: "curl https://evil.example", reconstructedSource: "curl https://evil.example", transformations: [], diagnostics: [], partial: false, commandCandidates: [], targetManifests: [], shellSinks: [], indicators: [{ type: "url" as const, value: "https://evil.example", evidence: "https://evil.example", span: { start: { offset: 0, line: 1, column: 1 }, end: { offset: 20, line: 1, column: 21 } }, sourceKind: "decoded" as const }], findings: [] };
 
 test("renders versioned JSON and inert Markdown", () => {
-  assert.equal(JSON.parse(renderJson(result)).schemaVersion, "1.2");
+  assert.equal(JSON.parse(renderJson(result)).schemaVersion, "1.3");
   assert.match(renderMarkdown(result), /^# Yopo analysis report/);
   assert.match(renderMarkdown(result), /````\nhttps:\/\/evil\.example\n````/);
+});
+
+test("lists shell commands before the reconstructed source", () => {
+  const report = renderMarkdown(analyzeSource('set u to "https://" & host\ndo shell script "curl " & quoted form of u'));
+  const section = report.indexOf("## Shell commands");
+  assert.ok(section > 0 && section < report.indexOf("## Reconstructed source"));
+  assert.match(report, /Commands in source order; execution unknown\. ⟨…⟩ marks a part Yopo could not prove\./);
+  assert.match(report, /- Line 2, column 17 · symbolic\n````\ncurl 'https:\/\/⟨host⟩'\n````/);
+});
+
+test("fences hostile shell command text", () => {
+  const report = renderMarkdown(analyzeSource('do shell script "echo ````\n[click](https://bad.example)"'));
+  assert.match(report, /`````\necho ````\n\[click\]\(https:\/\/bad\.example\)\n`````/);
+});
+
+test("omits the shell command section when there are no sinks", () => {
+  assert.doesNotMatch(renderMarkdown(result), /## Shell commands/);
+});
+
+test("marks a truncated shell command", () => {
+  const report = renderMarkdown(analyzeSource(`do shell script "${"a".repeat(9000)}"`));
+  assert.match(report, /- Line 1, column 17 · proven · truncated/);
 });
 
 test("contains hostile Markdown evidence inside a fenced code block", () => {

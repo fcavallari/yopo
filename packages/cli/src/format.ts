@@ -18,7 +18,14 @@ const fieldLines = (name: string, field: TargetField): string[] => {
   return lines;
 };
 export function renderMarkdown(result: AnalysisResult): string {
-  const lines = ["# Yopo analysis report", "", `Schema: \`${result.schemaVersion}\``, `Status: ${result.partial ? "partial" : "complete"}`, "", "## Reconstructed source", block(result.reconstructedSource)];
+  const lines = ["# Yopo analysis report", "", `Schema: \`${result.schemaVersion}\``, `Status: ${result.partial ? "partial" : "complete"}`];
+  if (result.shellSinks.length) {
+    lines.push("", "## Shell commands", "Commands in source order; execution unknown. ⟨…⟩ marks a part Yopo could not prove.");
+    for (const sink of result.shellSinks) {
+      lines.push(`- Line ${sink.span.start.line}, column ${sink.span.start.column} · ${sink.status}${sink.truncated ? " · truncated" : ""}`, block(sink.command));
+    }
+  }
+  lines.push("", "## Reconstructed source", block(result.reconstructedSource));
   if (result.diagnostics.length) {
     lines.push("", "## Analysis limits");
     for (const diagnostic of result.diagnostics) {
