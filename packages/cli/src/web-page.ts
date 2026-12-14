@@ -113,8 +113,9 @@ function addItem(container, title, detail, severity) {
   const heading = document.createElement("strong");
   if (severity) { const badge = document.createElement("span"); badge.className = "severity"; badge.textContent = severity; heading.append(badge); }
   heading.append(document.createTextNode(title));
-  const small = document.createElement("small"); small.textContent = detail;
-  item.append(heading, small); container.append(item);
+  item.append(heading);
+  for (const row of Array.isArray(detail) ? detail : [detail]) { const small = document.createElement("small"); small.textContent = row; item.append(small); }
+  container.append(item);
 }
 function showList(id, items, render) {
   const container = document.getElementById(id); container.replaceChildren();
@@ -200,7 +201,27 @@ function showManifests(items) {
     }
   }
 }
-function origin(item) { return (item.sourceKind === "decoded" ? L("Reconstruído", "Reconstructed") : item.sourceKind === "shell-sink" ? L("Comando shell", "Shell command") : L("Original", "Original")) + L(" · linha ", " · line ") + item.span.start.line; }
+const sourceRank = { original: 0, decoded: 1, "shell-sink": 2 };
+const severityRank = { critical: 0, high: 1, medium: 2, low: 3, info: 4 };
+function sourceLabel(kind) { return kind === "decoded" ? L("Reconstruído", "Reconstructed") : kind === "shell-sink" ? L("Comando shell", "Shell command") : L("Original", "Original"); }
+function lineList(lines) { return (lines.length > 1 ? L("linhas ", "lines ") : L("linha ", "line ")) + lines.join(", "); }
+function firstLine(items) { return items.reduce((least, item) => Math.min(least, item.span.start.line), Infinity); }
+function groupBy(items, key) {
+  const groups = new Map();
+  for (const item of items) { const name = key(item); if (groups.has(name)) groups.get(name).push(item); else groups.set(name, [item]); }
+  return [...groups.values()];
+}
+// One row per source and text, with its lines; exact repeats collapse.
+function placeRows(items, text) {
+  const rows = new Map();
+  for (const item of items) {
+    const name = JSON.stringify([item.sourceKind, text(item)]);
+    if (!rows.has(name)) rows.set(name, { kind: item.sourceKind, text: text(item), lines: new Set() });
+    rows.get(name).lines.add(item.span.start.line);
+  }
+  return [...rows.values()].map(row => ({ kind: row.kind, text: row.text, lines: [...row.lines].sort((a, b) => a - b) }))
+    .sort((a, b) => a.lines[0] - b.lines[0] || sourceRank[a.kind] - sourceRank[b.kind]);
+}
 const getDiagnosticCopy = () => locale === "pt" ? {
   UNRESOLVED_DYNAMIC_SHELL_ARGUMENT: ["Comando de shell parcialmente dinâmico", "Parte do comando depende de um valor que não pôde ser determinado."],
   MAX_TRANSFORM_SIZE: ["Limite de tamanho atingido", "A reconstrução foi interrompida para limitar o tamanho do resultado."],
@@ -227,8 +248,12 @@ function renderResult(result) {
   showCandidates(result.commandCandidates || []);
   showManifests(result.targetManifests || []);
   showList("transformations", result.transformations, (container, item) => addItem(container, t(techniqueKeys[item.technique] || item.technique), item.original + " → " + item.decoded));
-  showList("findings", result.findings, (container, item) => addItem(container, findingKeys[item.id] ? t(findingKeys[item.id]) : item.title, origin(item) + " · " + item.evidence, t(item.severity)));
-  showList("indicators", result.indicators, (container, item) => addItem(container, t(indicatorKeys[item.type] || item.type), origin(item) + " · " + item.value));
+  const findingGroups = groupBy(result.findings, item => item.id).sort((a, b) => severityRank[a[0].severity] - severityRank[b[0].severity] || firstLine(a) - firstLine(b));
+  showList("findings", findingGroups, (container, group) => addItem(container, findingKeys[group[0].id] ? t(findingKeys[group[0].id]) : group[0].title,
+    placeRows(group, item => item.evidence).map(row => sourceLabel(row.kind) + " · " + lineList(row.lines) + " · " + row.text), t(group[0].severity)));
+  const indicatorGroups = groupBy(result.indicators, item => JSON.stringify([item.type, item.value])).sort((a, b) => firstLine(a) - firstLine(b));
+  showList("indicators", indicatorGroups, (container, group) => addItem(container, t(indicatorKeys[group[0].type] || group[0].type),
+    [placeRows(group, () => "").map(row => sourceLabel(row.kind) + " · " + lineList(row.lines)).join("; ") + " · " + group[0].value]));
 }
 button.addEventListener("click", async () => {
   if (!source.value.trim()) { setStatus("emptyInput"); return; }

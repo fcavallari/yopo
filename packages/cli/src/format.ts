@@ -1,4 +1,4 @@
-import type { AnalysisResult, TargetField } from "@yopo/engine";
+import type { AnalysisResult, Finding, TargetField } from "@yopo/engine";
 export const renderJson = (result: AnalysisResult): string => JSON.stringify(result, null, 2) + "\n";
 const block = (value: string): string => {
   let longest = 3;
@@ -57,8 +57,49 @@ export function renderMarkdown(result: AnalysisResult): string {
     }
   }
   lines.push("", "## Findings");
-  for (const finding of result.findings) lines.push(`- **${finding.severity}** ${finding.title}:\n${block(finding.evidence)}`);
+  const findingGroups = groupBy(result.findings, finding => finding.id)
+    .sort((a, b) => SEVERITY_RANK[a[0].severity] - SEVERITY_RANK[b[0].severity] || firstLine(a) - firstLine(b));
+  for (const group of findingGroups) {
+    lines.push("", `### ${group[0].severity} · ${group[0].title}`);
+    for (const row of placeRows(group.map(finding => ({ kind: finding.sourceKind, line: finding.span.start.line, text: finding.evidence })))) {
+      lines.push(`- ${SOURCE_LABEL[row.kind]} · ${lineList(row.lines)}`, block(row.text));
+    }
+  }
   lines.push("", "## Indicators");
-  for (const indicator of result.indicators) lines.push(`- ${indicator.type}:\n${block(indicator.value)}`);
+  const indicatorGroups = groupBy(result.indicators, indicator => `${indicator.type}\u0000${indicator.value}`).sort((a, b) => firstLine(a) - firstLine(b));
+  for (const group of indicatorGroups) {
+    const places = placeRows(group.map(indicator => ({ kind: indicator.sourceKind, line: indicator.span.start.line, text: "" })));
+    lines.push(`- ${group[0].type} · ${places.map(row => `${SOURCE_LABEL[row.kind]} · ${lineList(row.lines)}`).join("; ")}`, block(group[0].value));
+  }
   return lines.join("\n") + "\n";
+}
+
+type SourceKind = Finding["sourceKind"];
+const SOURCE_LABEL: Record<SourceKind, string> = { original: "Original", decoded: "Reconstructed", "shell-sink": "Shell command" };
+const SOURCE_RANK: Record<SourceKind, number> = { original: 0, decoded: 1, "shell-sink": 2 };
+const SEVERITY_RANK: Record<Finding["severity"], number> = { critical: 0, high: 1, medium: 2, low: 3, info: 4 };
+const lineList = (lines: number[]): string => `${lines.length > 1 ? "lines" : "line"} ${lines.join(", ")}`;
+const firstLine = (items: Array<{ span: { start: { line: number } } }>): number => items.reduce((least, item) => Math.min(least, item.span.start.line), Infinity);
+
+function groupBy<T>(items: T[], key: (item: T) => string): T[][] {
+  const groups = new Map<string, T[]>();
+  for (const item of items) {
+    const group = groups.get(key(item));
+    if (group) group.push(item); else groups.set(key(item), [item]);
+  }
+  return [...groups.values()];
+}
+
+/** One row per source and text, with its lines; exact repeats collapse. Rows run by first line, then original → reconstructed → shell command. */
+function placeRows(occurrences: Array<{ kind: SourceKind; line: number; text: string }>): Array<{ kind: SourceKind; text: string; lines: number[] }> {
+  const rows = new Map<string, { kind: SourceKind; text: string; lines: Set<number> }>();
+  for (const occurrence of occurrences) {
+    const key = `${occurrence.kind}\u0000${occurrence.text}`;
+    const row = rows.get(key) ?? { kind: occurrence.kind, text: occurrence.text, lines: new Set<number>() };
+    row.lines.add(occurrence.line);
+    rows.set(key, row);
+  }
+  return [...rows.values()]
+    .map(row => ({ kind: row.kind, text: row.text, lines: [...row.lines].sort((a, b) => a - b) }))
+    .sort((a, b) => a.lines[0] - b.lines[0] || SOURCE_RANK[a.kind] - SOURCE_RANK[b.kind]);
 }

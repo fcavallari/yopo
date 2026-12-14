@@ -33,6 +33,34 @@ test("marks a truncated shell command", () => {
   assert.match(report, /- Line 1, column 17 · proven · truncated/);
 });
 
+const at = (line: number) => ({ start: { offset: 0, line, column: 1 }, end: { offset: 1, line, column: 2 } });
+const finding = (id: string, severity: "low" | "medium" | "critical", evidence: string, line: number, sourceKind: "original" | "decoded" | "shell-sink") =>
+  ({ id, severity, title: id.toUpperCase(), evidence, span: at(line), sourceKind });
+
+test("groups findings by rule, most severe first, with source and lines", () => {
+  const report = renderMarkdown({ ...result, indicators: [], findings: [
+    finding("shell-execution", "medium", "do shell script", 1, "original"),
+    finding("shell-execution", "medium", "do shell script", 3, "original"),
+    finding("shell-execution", "medium", "do shell script", 1, "decoded"),
+    finding("host", "low", "ioreg", 2, "decoded"),
+    finding("host", "low", "ioreg", 2, "decoded"),
+    finding("rce", "critical", "curl x | sh", 4, "shell-sink"),
+    finding("rce", "critical", 'curl x" & " | sh', 3, "decoded"),
+  ] });
+  const findings = report.slice(report.indexOf("## Findings"), report.indexOf("## Indicators"));
+  assert.deepEqual([...findings.matchAll(/^### (.+)$/gm)].map(match => match[1]), ["critical · RCE", "medium · SHELL-EXECUTION", "low · HOST"]);
+  assert.match(findings, /### critical · RCE\n- Reconstructed · line 3\n````\ncurl x" & " \| sh\n````\n- Shell command · line 4\n````\ncurl x \| sh\n````/);
+  assert.match(findings, /- Original · lines 1, 3\n````\ndo shell script\n````\n- Reconstructed · line 1\n/);
+  assert.equal(findings.match(/ioreg/g)?.length, 1);
+});
+
+test("groups indicators by type and value", () => {
+  const indicator = (value: string, line: number, sourceKind: "original" | "decoded") => ({ type: "command" as const, value, evidence: value, span: at(line), sourceKind });
+  const report = renderMarkdown({ ...result, indicators: [indicator("sh", 5, "decoded"), indicator("curl", 2, "decoded"), indicator("sh", 1, "original"), indicator("sh", 5, "decoded")] });
+  const indicators = report.slice(report.indexOf("## Indicators"));
+  assert.match(indicators, /- command · Original · line 1; Reconstructed · line 5\n````\nsh\n````\n- command · Reconstructed · line 2\n````\ncurl\n````/);
+});
+
 test("contains hostile Markdown evidence inside a fenced code block", () => {
   const hostile = { ...result, indicators: [{ ...result.indicators[0], value: "`\n[click](https://bad.example)" }] };
   const report = renderMarkdown(hostile);

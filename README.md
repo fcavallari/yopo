@@ -107,6 +107,12 @@ achados têm `sourceKind: "shell-sink"`, o `span` do argumento do
 `do shell script` e o trecho do comando como evidência. A regra
 `shell-execution` não roda nesse caso, porque repetiria cada comando.
 
+No JSON, `findings` e `indicators` trazem todas as ocorrências. O Markdown e a
+interface web agrupam: um item por regra, do mais grave para o menos grave, e
+um item por indicador (tipo e valor). Dentro de cada item aparece uma linha por
+origem e evidência, com os números de linha. Repetições exatas, com a mesma
+origem, linha e evidência, aparecem uma vez só.
+
 Achados e indicadores extraídos do texto reconstruído são **evidência lexical**:
 mostram texto presente na reconstrução, não comprovam que um comando será
 executado. Se parte do argumento de `do shell script` continuar dinâmica, o
