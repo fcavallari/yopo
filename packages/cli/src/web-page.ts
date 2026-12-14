@@ -10,42 +10,42 @@ export const page = `<!doctype html>
 <body>
   <header class="masthead">
     <div class="brand"><span class="brand-mark">Y</span><div><strong>YOPO</strong><small>AppleScript deobfuscator</small></div></div>
-    <div class="local-tag"><span class="pulse"></span> Análise local · sem execução</div>
+    <div class="header-controls"><div class="local-tag"><span class="pulse"></span> <span data-i18n="local">Análise local · sem execução</span></div><label class="language-control"><span data-i18n="language">Idioma</span> <select id="language" aria-label="Idioma"><option value="pt">Português</option><option value="en">English</option></select></label></div>
   </header>
   <main>
     <section class="intro">
-      <p class="eyebrow">ATRAVÉS DA OFUSCAÇÃO</p>
-      <h1>Veja o que o script <em>esconde.</em></h1>
-      <p>Reconstrua trechos ofuscados, identifique indicadores e examine pontos de atenção sem executar a amostra.</p>
+      <p class="eyebrow" data-i18n="eyebrow">ATRAVÉS DA OFUSCAÇÃO</p>
+      <h1><span data-i18n="headline">Veja o que o script</span> <em data-i18n="headlineEm">esconde.</em></h1>
+      <p data-i18n="intro">Reconstrua trechos ofuscados, identifique indicadores e examine pontos de atenção sem executar a amostra.</p>
     </section>
     <div class="workspace">
       <section class="panel source-panel" aria-labelledby="source-title">
-        <div class="panel-head"><div><span class="step">01</span><h2 id="source-title">Código de entrada</h2></div><span class="panel-note">.applescript · texto UTF-8</span></div>
-        <label class="file-control">Abrir arquivo <input id="file" type="file" accept=".applescript,.osascript,.txt,text/plain"></label>
+        <div class="panel-head"><div><span class="step">01</span><h2 id="source-title" data-i18n="sourceTitle">Código de entrada</h2></div><span class="panel-note" data-i18n="sourceNote">.applescript · texto UTF-8</span></div>
+        <label class="file-control"><span data-i18n="open">Abrir arquivo</span> <input id="file" type="file" accept=".applescript,.osascript,.txt,text/plain"></label>
         <textarea id="source" spellcheck="false" aria-label="Código AppleScript" placeholder="Cole aqui o AppleScript que deseja analisar…"></textarea>
-        <div class="panel-foot"><span id="count">0 caracteres</span><button id="analyze" type="button">Analisar script <span aria-hidden="true">↗</span></button></div>
+        <div class="panel-foot"><span id="count">0 caracteres</span><button id="analyze" type="button"> <span data-i18n="analyze">Analisar script</span> <span aria-hidden="true">↗</span></button></div>
       </section>
       <section class="panel result-panel" aria-labelledby="result-title">
-        <div class="panel-head"><div><span class="step">02</span><h2 id="result-title">Resultado</h2></div><span id="status" class="status">Aguardando análise</span></div>
-        <div id="empty" class="empty"><div class="eye" aria-hidden="true">◉</div><strong>O véu ainda está fechado.</strong><p>Cole ou abra um script e inicie a análise.</p></div>
+        <div class="panel-head"><div><span class="step">02</span><h2 id="result-title" data-i18n="resultTitle">Resultado</h2></div><span id="status" class="status">Aguardando análise</span></div>
+        <div id="empty" class="empty"><div class="eye" aria-hidden="true">◉</div><strong data-i18n="emptyTitle">O véu ainda está fechado.</strong><p data-i18n="emptyText">Cole ou abra um script e inicie a análise.</p></div>
         <div id="report" class="report" hidden>
-          <div class="stats"><div><strong id="transform-count">0</strong><span>transformações</span></div><div><strong id="finding-count">0</strong><span>pontos de atenção</span></div><div><strong id="indicator-count">0</strong><span>indicadores</span></div></div>
-          <div class="report-section"><h3>Código reconstruído</h3><pre id="reconstructed"></pre></div>
-          <div id="diagnostic-section" class="report-section" hidden><h3>Limites da análise</h3><div id="diagnostics"></div></div>
-          <div id="candidate-section" class="report-section" hidden><h3>Comandos possíveis</h3><p class="none">São valores possíveis; a execução é desconhecida. O Yopo nunca executa a amostra.</p><div id="candidates"></div></div>
-          <div id="manifest-section" class="report-section" hidden><h3>Alvos observados no código</h3><p class="none">Linhas em ordem de origem. A execução é desconhecida; caminhos dinâmicos não são indicadores completos.</p><div id="manifests"></div></div>
-          <div class="report-section"><h3>Transformações</h3><div id="transformations"></div></div>
-          <div class="report-section"><h3>Pontos de atenção</h3><div id="findings"></div></div>
-          <div class="report-section"><h3>Indicadores</h3><div id="indicators"></div></div>
+          <div class="stats"><div><strong id="transform-count">0</strong><span data-i18n="transformations">transformações</span></div><div><strong id="finding-count">0</strong><span data-i18n="findings">pontos de atenção</span></div><div><strong id="indicator-count">0</strong><span data-i18n="indicators">indicadores</span></div></div>
+          <div class="report-section"><h3 data-i18n="reconstructed">Código reconstruído</h3><pre id="reconstructed"></pre></div>
+          <div id="diagnostic-section" class="report-section" hidden><h3 data-i18n="limitsTitle">Limites da análise</h3><div id="diagnostics"></div></div>
+          <div id="candidate-section" class="report-section" hidden><h3 data-i18n="candidateTitle">Comandos possíveis</h3><p class="none" data-i18n="candidateText">São valores possíveis; a execução é desconhecida. O Yopo nunca executa a amostra.</p><div id="candidates"></div></div>
+          <div id="manifest-section" class="report-section" hidden><h3 data-i18n="manifestTitle">Alvos observados no código</h3><p class="none" data-i18n="manifestText">Linhas em ordem de origem. A execução é desconhecida; caminhos dinâmicos não são indicadores completos.</p><div id="manifests"></div></div>
+          <div class="report-section"><h3 data-i18n="transformationsTitle">Transformações</h3><div id="transformations"></div></div>
+          <div class="report-section"><h3 data-i18n="findingsTitle">Pontos de atenção</h3><div id="findings"></div></div>
+          <div class="report-section"><h3 data-i18n="indicatorsTitle">Indicadores</h3><div id="indicators"></div></div>
         </div>
       </section>
     </div>
-    <footer>Yopo analisa texto estaticamente. Conteúdo reconstruído continua não confiável. Nenhum script é executado.</footer>
+    <footer data-i18n="footer">Yopo analisa texto estaticamente. Conteúdo reconstruído continua não confiável. Nenhum script é executado.</footer>
   </main>
 </body>
 </html>`;
 
-export const styles = `[hidden]{display:none!important}:root{color-scheme:dark;--bg:#0d1312;--panel:#161e1b;--line:#34443b;--text:#e5e9dc;--muted:#9da99a;--acid:#b9f071;--warn:#ffc17b}*{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at 80% -20%,#293d2a 0,transparent 32%),var(--bg);color:var(--text);font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}.masthead{display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--line);padding:18px max(28px,calc((100vw - 1440px)/2));gap:16px}.brand{display:flex;align-items:center;gap:12px}.brand-mark{display:grid;place-items:center;width:40px;height:40px;background:var(--acid);color:#172015;font-weight:900;font-size:25px;clip-path:polygon(50% 0,100% 25%,100% 75%,50% 100%,0 75%,0 25%)}.brand strong{display:block;letter-spacing:.19em;font-size:18px}.brand small{display:block;color:var(--muted);font-size:11px;letter-spacing:.1em}.local-tag{border:1px solid var(--line);border-radius:30px;padding:8px 13px;color:var(--muted);font-size:12px}.pulse{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--acid);margin-right:6px;box-shadow:0 0 10px var(--acid)}main{max-width:1440px;margin:auto;padding:42px 28px}.intro{max-width:760px;margin-bottom:36px}.eyebrow,.step{font-family:ui-monospace,SFMono-Regular,monospace;color:var(--acid);font-size:11px;letter-spacing:.16em}.intro h1{font-size:clamp(36px,5vw,68px);line-height:1.02;letter-spacing:-.055em;margin:12px 0 18px;font-weight:700}.intro h1 em{font-family:Georgia,serif;color:var(--acid);font-weight:400}.intro>p:last-child{color:var(--muted);max-width:650px;line-height:1.55;margin:0}.workspace{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:16px;align-items:start}.panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;min-width:0;overflow:hidden}.panel-head{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:19px 22px;border-bottom:1px solid var(--line)}.panel-head>div{display:flex;align-items:center;gap:12px}.panel h2{font-size:15px;margin:0;font-weight:600}.panel-note,.status{font-size:11px;color:var(--muted)}.file-control{display:inline-block;margin:18px 22px 14px;color:var(--acid);font-size:12px;cursor:pointer;border:1px dashed var(--line);border-radius:8px;padding:9px 12px}.file-control:hover{border-color:var(--acid)}.file-control input{display:none}textarea{display:block;width:calc(100% - 44px);margin:0 22px;min-height:385px;resize:vertical;border:1px solid #3d4d42;border-radius:8px;background:#0d1411;color:#d7e5d0;font:13px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace;padding:17px;outline:none}textarea:focus{border-color:var(--acid)}textarea::placeholder{color:#778578}.panel-foot{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:17px 22px;color:var(--muted);font-size:11px}button{border:0;background:var(--acid);color:#14200f;border-radius:7px;padding:12px 17px;font-weight:700;cursor:pointer}button:hover{background:#d1ffa0}button:disabled{opacity:.55;cursor:wait}.empty{min-height:524px;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;color:var(--muted);padding:30px}.empty .eye{font-size:48px;color:var(--acid);margin-bottom:18px}.empty strong{color:var(--text);font-size:16px}.empty p{font-size:13px}.report{padding:22px;max-height:640px;overflow:auto}.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:24px}.stats div{background:#202b23;border:1px solid var(--line);padding:14px;border-radius:8px}.stats strong{display:block;color:var(--acid);font-size:26px}.stats span{color:var(--muted);font-size:11px}.report-section{margin-top:22px}.report-section h3{font-size:12px;text-transform:uppercase;letter-spacing:.12em;color:var(--muted);margin:0 0 10px}.report-section pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1411;border:1px solid var(--line);border-radius:8px;padding:14px;font:12px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace;max-height:280px;overflow:auto}.item{border:1px solid var(--line);border-radius:8px;padding:12px;margin:7px 0;overflow-wrap:anywhere}.item strong{display:block;font-size:13px}.item small{display:block;margin-top:5px;color:var(--muted);font:11px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}.severity{color:var(--warn);font-size:10px;letter-spacing:.1em;text-transform:uppercase;margin-right:6px}.none{font-size:12px;color:var(--muted)}footer{color:#849184;font-size:11px;margin-top:24px;text-align:center}@media(max-width:900px){.workspace{grid-template-columns:1fr}.empty{min-height:280px}.report{max-height:none}}.manifest-field{margin-top:12px;padding-top:10px;border-top:1px solid var(--line)}.manifest-field pre{margin:6px 0;max-height:160px}.manifest-field button{margin-top:8px;padding:8px 10px;font-size:11px}@media(max-width:560px){.masthead{padding:14px 18px}.local-tag{font-size:0;padding:9px}.local-tag .pulse{margin:0}main{padding:30px 16px}.panel-head{padding:16px}.panel-note{display:none}.file-control{margin-left:16px}textarea{width:calc(100% - 32px);margin:0 16px}.panel-foot{padding:16px}}`;
+export const styles = `[hidden]{display:none!important}:root{color-scheme:dark;--bg:#0d1312;--panel:#161e1b;--line:#34443b;--text:#e5e9dc;--muted:#9da99a;--acid:#b9f071;--warn:#ffc17b}*{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at 80% -20%,#293d2a 0,transparent 32%),var(--bg);color:var(--text);font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}.masthead{display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--line);padding:18px max(28px,calc((100vw - 1440px)/2));gap:16px}.brand{display:flex;align-items:center;gap:12px}.brand-mark{display:grid;place-items:center;width:40px;height:40px;background:var(--acid);color:#172015;font-weight:900;font-size:25px;clip-path:polygon(50% 0,100% 25%,100% 75%,50% 100%,0 75%,0 25%)}.brand strong{display:block;letter-spacing:.19em;font-size:18px}.brand small{display:block;color:var(--muted);font-size:11px;letter-spacing:.1em}.local-tag{border:1px solid var(--line);border-radius:30px;padding:8px 13px;color:var(--muted);font-size:12px}.pulse{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--acid);margin-right:6px;box-shadow:0 0 10px var(--acid)}.header-controls{display:flex;align-items:center;gap:14px}.language-control{font-size:12px;color:var(--muted);white-space:nowrap}.language-control select{margin-left:5px;background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:7px}main{max-width:1440px;margin:auto;padding:42px 28px}.intro{max-width:760px;margin-bottom:36px}.eyebrow,.step{font-family:ui-monospace,SFMono-Regular,monospace;color:var(--acid);font-size:11px;letter-spacing:.16em}.intro h1{font-size:clamp(36px,5vw,68px);line-height:1.02;letter-spacing:-.055em;margin:12px 0 18px;font-weight:700}.intro h1 em{font-family:Georgia,serif;color:var(--acid);font-weight:400}.intro>p:last-child{color:var(--muted);max-width:650px;line-height:1.55;margin:0}.workspace{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:16px;align-items:start}.panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;min-width:0;overflow:hidden}.panel-head{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:19px 22px;border-bottom:1px solid var(--line)}.panel-head>div{display:flex;align-items:center;gap:12px}.panel h2{font-size:15px;margin:0;font-weight:600}.panel-note,.status{font-size:11px;color:var(--muted)}.file-control{display:inline-block;margin:18px 22px 14px;color:var(--acid);font-size:12px;cursor:pointer;border:1px dashed var(--line);border-radius:8px;padding:9px 12px}.file-control:hover{border-color:var(--acid)}.file-control input{display:none}textarea{display:block;width:calc(100% - 44px);margin:0 22px;min-height:385px;resize:vertical;border:1px solid #3d4d42;border-radius:8px;background:#0d1411;color:#d7e5d0;font:13px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace;padding:17px;outline:none}textarea:focus{border-color:var(--acid)}textarea::placeholder{color:#778578}.panel-foot{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:17px 22px;color:var(--muted);font-size:11px}button{border:0;background:var(--acid);color:#14200f;border-radius:7px;padding:12px 17px;font-weight:700;cursor:pointer}button:hover{background:#d1ffa0}button:disabled{opacity:.55;cursor:wait}.empty{min-height:524px;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;color:var(--muted);padding:30px}.empty .eye{font-size:48px;color:var(--acid);margin-bottom:18px}.empty strong{color:var(--text);font-size:16px}.empty p{font-size:13px}.report{padding:22px;max-height:640px;overflow:auto}.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:24px}.stats div{background:#202b23;border:1px solid var(--line);padding:14px;border-radius:8px}.stats strong{display:block;color:var(--acid);font-size:26px}.stats span{color:var(--muted);font-size:11px}.report-section{margin-top:22px}.report-section h3{font-size:12px;text-transform:uppercase;letter-spacing:.12em;color:var(--muted);margin:0 0 10px}.report-section pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1411;border:1px solid var(--line);border-radius:8px;padding:14px;font:12px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace;max-height:280px;overflow:auto}.item{border:1px solid var(--line);border-radius:8px;padding:12px;margin:7px 0;overflow-wrap:anywhere}.item strong{display:block;font-size:13px}.item small{display:block;margin-top:5px;color:var(--muted);font:11px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}.severity{color:var(--warn);font-size:10px;letter-spacing:.1em;text-transform:uppercase;margin-right:6px}.none{font-size:12px;color:var(--muted)}footer{color:#849184;font-size:11px;margin-top:24px;text-align:center}@media(max-width:900px){.workspace{grid-template-columns:1fr}.empty{min-height:280px}.report{max-height:none}}.manifest-field{margin-top:12px;padding-top:10px;border-top:1px solid var(--line)}.manifest-field pre{margin:6px 0;max-height:160px}.manifest-field button{margin-top:8px;padding:8px 10px;font-size:11px}@media(max-width:560px){.masthead{padding:14px 18px}.local-tag{font-size:0;padding:9px}.local-tag .pulse{margin:0}main{padding:30px 16px}.panel-head{padding:16px}.panel-note{display:none}.file-control{margin-left:16px}textarea{width:calc(100% - 32px);margin:0 16px}.panel-foot{padding:16px}}`;
 
 export const script = `const source = document.getElementById("source");
 const file = document.getElementById("file");
@@ -54,15 +54,38 @@ const count = document.getElementById("count");
 const status = document.getElementById("status");
 const empty = document.getElementById("empty");
 const report = document.getElementById("report");
+const language = document.getElementById("language");
+const L = (pt, en) => locale === "pt" ? pt : en;
+const translations = {
+  pt: { limitsTitle:"Limites da análise", candidateTitle:"Comandos possíveis", candidateText:"São valores possíveis; a execução é desconhecida. O Yopo nunca executa a amostra.", manifestTitle:"Alvos observados no código", manifestText:"Linhas em ordem de origem. A execução é desconhecida; caminhos dinâmicos não são indicadores completos.", local:"Análise local · sem execução", language:"Idioma", eyebrow:"ATRAVÉS DA OFUSCAÇÃO", headline:"Veja o que o script", headlineEm:"esconde.", intro:"Reconstrua trechos ofuscados, identifique indicadores e examine pontos de atenção sem executar a amostra.", sourceTitle:"Código de entrada", sourceNote:".applescript · texto UTF-8", open:"Abrir arquivo", analyze:"Analisar script", resultTitle:"Resultado", emptyTitle:"O véu ainda está fechado.", emptyText:"Cole ou abra um script e inicie a análise.", transformations:"transformações", findings:"pontos de atenção", indicators:"indicadores", reconstructed:"Código reconstruído", transformationsTitle:"Transformações", findingsTitle:"Pontos de atenção", indicatorsTitle:"Indicadores", footer:"Yopo analisa texto estaticamente. Conteúdo reconstruído continua não confiável. Nenhum script é executado.", placeholder:"Cole aqui o AppleScript que deseja analisar…", sourceLabel:"Código AppleScript", title:"Yopo — análise de AppleScript", waiting:"Aguardando análise", changed:"Entrada alterada", loading:"Carregando arquivo…", loaded:"carregado", tooLarge:"Arquivo maior que 250 KB", limit:"Texto excede o limite de análise de 256 KB", emptyInput:"Cole ou abra um script primeiro", analyzing:"Analisando…", failed:"Falha na análise", fileFailed:"Falha ao ler arquivo de texto UTF-8", concatenation:"concatenação", none:"Nenhum identificado.", partial:"Análise parcial", complete:"Análise concluída", chars:"caracteres", shellExecution:"Execução de comando shell", credentialPrompt:"Solicitação de credenciais", browserCollection:"Coleta de dados de navegador ou carteira", persistence:"Possível local de persistência", profiling:"Coleta de identidade do sistema", exfiltration:"Possível exfiltração de dados", info:"informativo", low:"baixo", medium:"médio", high:"alto", critical:"crítico", url:"URL", domain:"domínio", path:"caminho", command:"comando", blob:"conteúdo codificado", literal:"literal", variable:"propagação de variável", fragment:"fragmento estático" },
+  en: { limitsTitle:"Analysis limitations", candidateTitle:"Possible commands", candidateText:"These are possible values; execution is unknown. Yopo never executes the sample.", manifestTitle:"Targets observed in code", manifestText:"Rows appear in source order. Execution is unknown; dynamic paths are not complete indicators.", local:"Local analysis · no execution", language:"Language", eyebrow:"THROUGH THE OBFUSCATION", headline:"See what the script", headlineEm:"hides.", intro:"Reconstruct obfuscated fragments, identify indicators, and examine findings without executing the sample.", sourceTitle:"Input code", sourceNote:".applescript · UTF-8 text", open:"Open file", analyze:"Analyze script", resultTitle:"Result", emptyTitle:"The veil is still closed.", emptyText:"Paste or open a script and start the analysis.", transformations:"transformations", findings:"findings", indicators:"indicators", reconstructed:"Reconstructed code", transformationsTitle:"Transformations", findingsTitle:"Findings", indicatorsTitle:"Indicators", footer:"Yopo analyzes text statically. Reconstructed content remains untrusted. No scripts are executed.", placeholder:"Paste the AppleScript you want to analyze…", sourceLabel:"AppleScript code", title:"Yopo — AppleScript analysis", waiting:"Waiting for analysis", changed:"Input changed", loading:"Loading file…", loaded:"loaded", tooLarge:"File exceeds 250 KB", limit:"Text exceeds the 256 KB analysis limit", emptyInput:"Paste or open a script first", analyzing:"Analyzing…", failed:"Analysis failed", fileFailed:"Unable to read UTF-8 text file", concatenation:"concatenation", none:"None identified.", partial:"Partial analysis", complete:"Analysis complete", chars:"characters", shellExecution:"Shell command execution", credentialPrompt:"Credential prompt", browserCollection:"Browser or wallet data collection", persistence:"Potential persistence location", profiling:"Host identity collection", exfiltration:"Potential network exfiltration", info:"info", low:"low", medium:"medium", high:"high", critical:"critical", url:"URL", domain:"domain", path:"path", command:"command", blob:"encoded content", literal:"literal", variable:"variable propagation", fragment:"static fragment" }
+};
+let locale = "pt";
+let statusKey = "waiting";
+let statusDetail = "";
+let currentResult = null;
+const t = key => translations[locale][key] || key;
+function setStatus(key, detail = "") { statusKey = key; statusDetail = detail; status.textContent = detail ? detail + " " + t(key) : t(key); }
+function updateLanguage() {
+  if (document.documentElement) document.documentElement.lang = locale === "pt" ? "pt-BR" : "en";
+  if (document.querySelectorAll) document.querySelectorAll("[data-i18n]").forEach(element => { element.textContent = t(element.getAttribute("data-i18n")); });
+  if (source.setAttribute) { source.setAttribute("placeholder", t("placeholder")); source.setAttribute("aria-label", t("sourceLabel")); language.setAttribute("aria-label", t("language")); }
+  document.title = t("title");
+  count.textContent = source.value.length + " " + t("chars");
+  setStatus(statusKey, statusDetail);
+  if (currentResult && !report.hidden) renderResult(currentResult);
+}
+language.value = locale;
+language.addEventListener("change", () => { locale = language.value === "en" ? "en" : "pt"; updateLanguage(); });
 let revision = 0;
 let fileLoad = 0;
 source.addEventListener("input", () => {
   revision++;
-  count.textContent = source.value.length + " caracteres";
+  count.textContent = source.value.length + " " + t("chars");
   report.hidden = true; empty.hidden = false;
   document.getElementById("manifests").replaceChildren();
   document.getElementById("manifest-section").hidden = true;
-  status.textContent = "Entrada alterada";
+  setStatus("changed");
 });
 file.addEventListener("change", async () => {
   const selected = file.files[0];
@@ -70,16 +93,16 @@ file.addEventListener("change", async () => {
   const load = ++fileLoad;
   const version = ++revision;
   report.hidden = true; empty.hidden = false;
-  status.textContent = "Carregando arquivo…";
+  setStatus("loading");
   try {
-    if (selected.size > 250000) throw new Error("Arquivo maior que 250 KB");
+    if (selected.size > 250000) throw new Error(t("tooLarge"));
     const content = new TextDecoder("utf-8", { fatal: true }).decode(await selected.arrayBuffer());
     if (load !== fileLoad || version !== revision) return;
-    if (new TextEncoder().encode(JSON.stringify({ source: content })).length > 262144) throw new Error("Texto excede o limite de análise de 256 KB");
+    if (new TextEncoder().encode(JSON.stringify({ source: content })).length > 262144) throw new Error(t("limit"));
     source.value = content;
     source.dispatchEvent(new Event("input"));
-    status.textContent = selected.name + " carregado";
-  } catch (error) { if (load === fileLoad && version === revision) status.textContent = error.message; }
+    setStatus("loaded", selected.name);
+  } catch (error) { if (load === fileLoad && version === revision) setStatus(error.message === t("tooLarge") ? "tooLarge" : error.message === t("limit") ? "limit" : "fileFailed"); }
 });
 function addItem(container, title, detail, severity) {
   const item = document.createElement("div");
@@ -92,7 +115,7 @@ function addItem(container, title, detail, severity) {
 }
 function showList(id, items, render) {
   const container = document.getElementById(id); container.replaceChildren();
-  if (!items.length) { const none = document.createElement("p"); none.className = "none"; none.textContent = "Nenhum identificado."; container.append(none); return; }
+  if (!items.length) { const none = document.createElement("p"); none.className = "none"; none.textContent = t("none"); container.append(none); return; }
   for (const item of items) render(container, item);
 }
 function showCandidates(items) {
@@ -102,12 +125,12 @@ function showCandidates(items) {
   section.hidden = !items.length;
   for (const item of items) {
     const card = document.createElement("div"); card.className = "item";
-    const heading = document.createElement("strong"); heading.textContent = "Comando possível · execução desconhecida";
+    const heading = document.createElement("strong"); heading.textContent = L("Comando possível · execução desconhecida", "Possible command · execution unknown");
     const value = document.createElement("pre"); value.textContent = item.value;
     const detail = document.createElement("small");
-    detail.textContent = "Definição: linha " + item.definitionSpan.start.line + ", coluna " + item.definitionSpan.start.column + " · loop: linha " + item.loopSpan.start.line + ", coluna " + item.loopSpan.start.column + " · argumento: linha " + item.sinkSpan.start.line + ", coluna " + item.sinkSpan.start.column;
+    detail.textContent = L("Definição: linha ", "Definition: line ") + item.definitionSpan.start.line + L(", coluna ", ", column ") + item.definitionSpan.start.column + L(" · loop: linha ", " · loop: line ") + item.loopSpan.start.line + L(", coluna ", ", column ") + item.loopSpan.start.column + L(" · argumento: linha ", " · argument: line ") + item.sinkSpan.start.line + L(", coluna ", ", column ") + item.sinkSpan.start.column;
     const select = document.createElement("button"); select.type = "button";
-    select.textContent = "Ver definição na linha " + item.definitionSpan.start.line + ", coluna " + item.definitionSpan.start.column;
+    select.textContent = L("Ver definição na linha ", "View definition at line ") + item.definitionSpan.start.line + L(", coluna ", ", column ") + item.definitionSpan.start.column;
     select.addEventListener("click", () => { source.focus(); source.setSelectionRange(item.definitionSpan.start.offset, item.definitionSpan.end.offset); });
     card.append(heading, value, detail, select); container.append(card);
   }
@@ -120,33 +143,33 @@ function showManifests(items) {
   for (const [manifestIndex, manifest] of items.entries()) {
     const heading = document.createElement("div"); heading.className = "item";
     const title = document.createElement("strong");
-    title.textContent = "Manifesto " + (manifestIndex + 1) + " · observado no código · execução desconhecida" + (manifest.interrupted ? " · prefixo interrompido" : "");
+    title.textContent = L("Manifesto ", "Manifest ") + (manifestIndex + 1) + L(" · observado no código · execução desconhecida", " · observed in code · execution unknown") + (manifest.interrupted ? L(" · prefixo interrompido", " · interrupted prefix") : "");
     const origin = document.createElement("small");
-    origin.textContent = "Acumulador: " + manifest.accumulator + " · início: linha " + manifest.initializerSpan.start.line + ", coluna " + manifest.initializerSpan.start.column;
+    origin.textContent = L("Acumulador: ", "Accumulator: ") + manifest.accumulator + L(" · início: linha ", " · start: line ") + manifest.initializerSpan.start.line + L(", coluna ", ", column ") + manifest.initializerSpan.start.column;
     heading.append(title, origin); container.append(heading);
     for (const [rowIndex, row] of manifest.rows.entries()) {
       const card = document.createElement("div"); card.className = "item";
       const rowTitle = document.createElement("strong");
-      rowTitle.textContent = "Linha " + (rowIndex + 1) + " · acréscimo na linha " + row.appendSpan.start.line + ", coluna " + row.appendSpan.start.column;
+      rowTitle.textContent = L("Linha ", "Row ") + (rowIndex + 1) + L(" · acréscimo na linha ", " · append at line ") + row.appendSpan.start.line + L(", coluna ", ", column ") + row.appendSpan.start.column;
       card.append(rowTitle);
-      for (const [name, field] of [["Rótulo", row.label], ["Caminho", row.path]]) {
+      for (const [name, field] of [[L("Rótulo", "Label"), row.label], [L("Caminho", "Path"), row.path]]) {
         const fieldBox = document.createElement("div"); fieldBox.className = "manifest-field";
-        const proof = field.status === "proven" ? "comprovado" : field.status === "symbolic" ? "simbólico" : "desconhecido";
+        const proof = field.status === "proven" ? L("comprovado", "proven") : field.status === "symbolic" ? L("simbólico", "symbolic") : L("desconhecido", "unknown");
         const detail = document.createElement("small");
-        detail.textContent = name + " · " + proof + " · linha " + field.span.start.line + ", coluna " + field.span.start.column;
+        detail.textContent = name + " · " + proof + L(" · linha ", " · line ") + field.span.start.line + L(", coluna ", ", column ") + field.span.start.column;
         const value = document.createElement("pre");
         value.textContent = field.status === "proven" ? field.value : field.expression;
         fieldBox.append(detail, value);
-        if (field.status !== "proven" && name === "Caminho") {
-          const warning = document.createElement("small"); warning.textContent = "caminho dinâmico não resolvido"; fieldBox.append(warning);
+        if (field.status !== "proven" && name === L("Caminho", "Path")) {
+          const warning = document.createElement("small"); warning.textContent = L("caminho dinâmico não resolvido", "unresolved dynamic path"); fieldBox.append(warning);
         }
         if (field.status === "symbolic") for (const fragment of field.fragments) {
           const fragmentText = document.createElement("small");
-          fragmentText.textContent = "Trecho comprovado: " + fragment.value + " · linha " + fragment.span.start.line + ", coluna " + fragment.span.start.column;
+          fragmentText.textContent = L("Trecho comprovado: ", "Proven fragment: ") + fragment.value + L(" · linha ", " · line ") + fragment.span.start.line + L(", coluna ", ", column ") + fragment.span.start.column;
           fieldBox.append(fragmentText);
         }
         const select = document.createElement("button"); select.type = "button";
-        select.textContent = "Ver " + name.toLowerCase() + " na linha " + field.span.start.line + ", coluna " + field.span.start.column;
+        select.textContent = L("Ver ", "View ") + name.toLowerCase() + L(" na linha ", " at line ") + field.span.start.line + L(", coluna ", ", column ") + field.span.start.column;
         select.addEventListener("click", () => { source.focus(); source.setSelectionRange(field.span.start.offset, field.span.end.offset); });
         fieldBox.append(select); card.append(fieldBox);
       }
@@ -154,40 +177,51 @@ function showManifests(items) {
     }
   }
 }
-function origin(item) { return (item.sourceKind === "decoded" ? "Reconstruído" : "Original") + " · linha " + item.span.start.line; }
-const diagnosticCopy = {
+function origin(item) { return (item.sourceKind === "decoded" ? L("Reconstruído", "Reconstructed") : L("Original", "Original")) + L(" · linha ", " · line ") + item.span.start.line; }
+const getDiagnosticCopy = () => locale === "pt" ? {
   UNRESOLVED_DYNAMIC_SHELL_ARGUMENT: ["Comando de shell parcialmente dinâmico", "Parte do comando depende de um valor que não pôde ser determinado."],
   MAX_TRANSFORM_SIZE: ["Limite de tamanho atingido", "A reconstrução foi interrompida para limitar o tamanho do resultado."],
   MAX_TRANSFORM_DEPTH: ["Limite de camadas atingido", "A reconstrução foi interrompida após o limite de camadas."],
+} : {
+  UNRESOLVED_DYNAMIC_SHELL_ARGUMENT: ["Partially dynamic shell command", "Part of the command depends on a value that could not be determined."],
+  MAX_TRANSFORM_SIZE: ["Size limit reached", "Reconstruction stopped to limit the result size."],
+  MAX_TRANSFORM_DEPTH: ["Layer limit reached", "Reconstruction stopped after reaching the layer limit."],
 };
+const findingKeys = { "shell-execution":"shellExecution", "credential-prompt":"credentialPrompt", "browser-collection":"browserCollection", "persistence":"persistence", "host-profiling":"profiling", "network-exfiltration":"exfiltration" };
+const indicatorKeys = { "encoded-blob":"blob" };
+const techniqueKeys = { "variable-propagation":"variable", "static-fragment":"fragment" };
+function renderResult(result) {
+  document.getElementById("transform-count").textContent = String(result.transformations.length);
+  document.getElementById("finding-count").textContent = String(result.findings.length);
+  document.getElementById("indicator-count").textContent = String(result.indicators.length);
+  document.getElementById("reconstructed").textContent = result.reconstructedSource;
+  document.getElementById("diagnostic-section").hidden = !(result.diagnostics || []).length;
+  showList("diagnostics", result.diagnostics || [], (container, item) => {
+    const copy = getDiagnosticCopy()[item.code];
+    addItem(container, copy ? copy[0] : item.code, item.code + " · " + (copy ? copy[1] : item.message) + (item.span ? " · " + L("linha ", "line ") + item.span.start.line : ""));
+  });
+  showCandidates(result.commandCandidates || []);
+  showManifests(result.targetManifests || []);
+  showList("transformations", result.transformations, (container, item) => addItem(container, t(techniqueKeys[item.technique] || item.technique), item.original + " → " + item.decoded));
+  showList("findings", result.findings, (container, item) => addItem(container, findingKeys[item.id] ? t(findingKeys[item.id]) : item.title, origin(item) + " · " + item.evidence, t(item.severity)));
+  showList("indicators", result.indicators, (container, item) => addItem(container, t(indicatorKeys[item.type] || item.type), origin(item) + " · " + item.value));
+}
 button.addEventListener("click", async () => {
-  if (!source.value.trim()) { status.textContent = "Cole ou abra um script primeiro"; return; }
+  if (!source.value.trim()) { setStatus("emptyInput"); return; }
   const version = revision;
   const body = JSON.stringify({ source: source.value });
-  if (new TextEncoder().encode(body).length > 262144) { status.textContent = "Texto excede o limite de análise de 256 KB"; return; }
+  if (new TextEncoder().encode(body).length > 262144) { setStatus("limit"); return; }
   report.hidden = true; empty.hidden = false;
-  button.disabled = true; status.textContent = "Analisando…";
+  button.disabled = true; setStatus("analyzing");
   try {
     const response = await fetch("/api/analyze", { method: "POST", headers: { "Content-Type": "application/json" }, body });
-    if (!response.ok) { const error = await response.json(); throw new Error(error.error || "Falha na análise"); }
+    if (!response.ok) { const error = await response.json(); throw new Error(t("failed")); }
     const result = await response.json();
     if (version !== revision) return;
-    document.getElementById("transform-count").textContent = String(result.transformations.length);
-    document.getElementById("finding-count").textContent = String(result.findings.length);
-    document.getElementById("indicator-count").textContent = String(result.indicators.length);
-    document.getElementById("reconstructed").textContent = result.reconstructedSource;
-    document.getElementById("diagnostic-section").hidden = !result.diagnostics.length;
-    showList("diagnostics", result.diagnostics, (container, item) => {
-      const copy = diagnosticCopy[item.code];
-      addItem(container, copy ? copy[0] : item.code, item.code + " · " + (copy ? copy[1] : item.message) + (item.span ? " · linha " + item.span.start.line : ""));
-    });
-    showCandidates(result.commandCandidates);
-    showManifests(result.targetManifests);
-    showList("transformations", result.transformations, (container, item) => addItem(container, item.technique, item.original + " → " + item.decoded));
-    showList("findings", result.findings, (container, item) => addItem(container, item.title, origin(item) + " · " + item.evidence, item.severity));
-    showList("indicators", result.indicators, (container, item) => addItem(container, item.type, origin(item) + " · " + item.value));
+    currentResult = result;
+    renderResult(result);
     empty.hidden = true; report.hidden = false;
-    status.textContent = result.partial ? "Análise parcial" : "Análise concluída";
-  } catch (error) { if (version === revision) status.textContent = error.message; }
+    setStatus(result.partial ? "partial" : "complete");
+  } catch (error) { if (version === revision) setStatus("failed"); }
   finally { button.disabled = false; }
 });`;

@@ -168,8 +168,29 @@ test("labels a selected shell prefix as partial and its command indicator as rec
   await get("analyze").dispatchEvent(new Event("click"));
   assert.equal(get("status").textContent, "Análise parcial");
   assert.match(get("reconstructed").textContent, /do shell script \("curl "\) & target$/);
-  assert.match(visibleText(get("indicators")), /commandReconstruído · linha 2 · curl/);
+  assert.match(visibleText(get("indicators")), /comandoReconstruído · linha 2 · curl/);
   assert.match(visibleText(get("diagnostics")), /UNRESOLVED_DYNAMIC_SHELL_ARGUMENT/);
+});
+
+test("switches status language without discarding the source", () => {
+  const get = page(async () => resultFor(""));
+  get("source").value = "set x to 1";
+  get("source").dispatchEvent(new Event("input"));
+  get("language").value = "en";
+  get("language").dispatchEvent(new Event("change"));
+  assert.equal(get("status").textContent, "Input changed");
+  assert.equal(get("source").value, "set x to 1");
+});
+
+test("translates existing analysis details when switching languages", async () => {
+  const get = enginePage();
+  get("source").value = 'set cmds to {"id"}\nrepeat with c in cmds\n  do shell script c\nend repeat';
+  await get("analyze").dispatchEvent(new Event("click"));
+  get("language").value = "en";
+  get("language").dispatchEvent(new Event("change"));
+  assert.equal(get("status").textContent, "Partial analysis");
+  assert.match(visibleText(get("candidates")), /Possible command · execution unknown/);
+  assert.match(visibleText(get("diagnostics")), /Partially dynamic shell command/);
 });
 
 test("hides an old report as soon as the source changes", async () => {
