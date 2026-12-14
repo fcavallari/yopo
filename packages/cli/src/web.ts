@@ -2,6 +2,9 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { analyzeSource } from "@yopo/engine";
 import { page, script, styles } from "./web-page.js";
 
+import { InstallerService, type InstallerOptions } from "./installer-service.js";
+import { installerPage, installerScript, installerStyles } from "./installer-page.js";
+
 const maxRequestBytes = 262_144;
 
 class HttpError extends Error {
@@ -46,19 +49,39 @@ function readBody(request: IncomingMessage): Promise<Uint8Array> {
   });
 }
 
-async function handle(request: IncomingMessage, response: ServerResponse, url: string): Promise<void> {
+async function handle(request: IncomingMessage, response: ServerResponse, url: string, installers: InstallerService): Promise<void> {
   if (request.headers.host !== new URL(url).host) { json(response, 403, { error: "Host inválido" }); return; }
   if (request.headers.origin && request.headers.origin !== url) { json(response, 403, { error: "Origem não permitida" }); return; }
   if (request.method === "GET" && request.url === "/") { send(response, 200, page, "text/html; charset=utf-8"); return; }
   if (request.method === "GET" && request.url === "/app.css") { send(response, 200, styles, "text/css; charset=utf-8"); return; }
   if (request.method === "GET" && request.url === "/app.js") { send(response, 200, script, "text/javascript; charset=utf-8"); return; }
-  if (request.method !== "POST" || request.url !== "/api/analyze") { json(response, 404, { error: "Rota não encontrada" }); return; }
+  if (request.method === "GET") {
+    if (request.url === "/installer") return send(response, 200, installerPage, "text/html; charset=utf-8");
+    if (request.url === "/installer.js") return send(response, 200, installerScript, "text/javascript; charset=utf-8");
+    if (request.url === "/installer.css") return send(response, 200, installerStyles, "text/css; charset=utf-8");
+    const id = request.url?.match(/^\/api\/installer\/save\/([a-zA-Z0-9-]+)$/)?.[1];
+    if (id) {
+      try {
+        const file = installers.store.get(id);
+        response.writeHead(200, {"Content-Type":"application/octet-stream","Content-Disposition":'attachment; filename="yopo-' + file.sha256.slice(0,16) + '.bin"', "Content-Length":file.bytes.length,"X-Content-Type-Options":"nosniff","Cache-Control":"no-store"});
+        response.end(file.bytes);
+      } catch { json(response, 404, {error:"Cópia expirada ou desconhecida."}); }
+      return;
+    }
+  }
+  const action = request.url?.match(/^\/api\/installer\/(parse|root|child|version|manifest|reputation)$/)?.[1];
+  if (request.method !== "POST" || (request.url !== "/api/analyze" && !action)) { json(response, 404, { error: "Rota não encontrada" }); return; }
   if (request.headers["content-type"]?.split(";")[0].trim().toLowerCase() !== "application/json") {
     json(response, 415, { error: "Envie JSON" }); return;
   }
   try {
     const text = new TextDecoder("utf-8", { fatal: true }).decode(await readBody(request));
     const input: unknown = JSON.parse(text);
+    if (action) {
+      try { json(response, 200, await installers.run(action, input)); }
+      catch (error) { json(response, 400, {error: error instanceof Error ? error.message : "Falha na inspeção"}); }
+      return;
+    }
     if (!input || typeof input !== "object" || !("source" in input) || typeof input.source !== "string" || !input.source.trim() || /[\x00-\x08\x0e-\x1f]/.test(input.source)) {
       throw new HttpError(400, "AppleScript de texto é obrigatório");
     }
@@ -70,16 +93,18 @@ async function handle(request: IncomingMessage, response: ServerResponse, url: s
 
 export interface WebApp { server: Server; url: string; close(): Promise<void>; }
 
-export async function startWebServer(port = 0): Promise<WebApp> {
+export async function startWebServer(port = 0, options: InstallerOptions = {}): Promise<WebApp> {
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error("Porta inválida");
+  const installers = new InstallerService(options);
   const server = createServer((request, response) => {
     const address = server.address();
     if (!address || typeof address === "string") { response.end(); return; }
     const url = `http://127.0.0.1:${address.port}`;
-    void handle(request, response, url).catch(() => {
+    void handle(request, response, url, installers).catch(() => {
       if (!response.headersSent) json(response, 500, { error: "Falha na análise" });
     });
   });
+  server.once("close", () => installers.store.close());
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
     server.listen(port, "127.0.0.1", () => { server.off("error", reject); resolve(); });

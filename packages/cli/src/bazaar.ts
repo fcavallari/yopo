@@ -67,8 +67,11 @@ function apiJson(bytes: Uint8Array): Record<string, unknown> {
   throw new Error("Invalid MalwareBazaar response");
 }
 
+class SampleNotFound extends Error {}
+
 function statusError(status: unknown): Error {
-  return new Error(status === "hash_not_found" || status === "file_not_found" ? "MalwareBazaar sample not found" : "MalwareBazaar query failed");
+  if (status === "hash_not_found" || status === "file_not_found") return new SampleNotFound("MalwareBazaar sample not found");
+  return new Error("MalwareBazaar query failed");
 }
 
 const stringOrNull = (value: unknown) => typeof value === "string" ? value : null;
@@ -89,6 +92,21 @@ export async function querySample(hash: string, key: string, fetcher: typeof fet
     firstSeen: stringOrNull(row.first_seen),
     tags: Array.isArray(row.tags) ? row.tags.filter((tag): tag is string => typeof tag === "string") : [],
   };
+}
+
+export type ReputationResult =
+  | { state: "found"; url: string }
+  | { state: "unknown" | "unavailable" | "unconfigured" };
+
+export async function lookupReputation(hash: string, key?: string, fetcher: typeof fetch = fetch): Promise<ReputationResult> {
+  const sha256 = checkedHash(hash);
+  if (!key?.trim()) return { state: "unconfigured" };
+  try {
+    await querySample(sha256, key, fetcher);
+    return { state: "found", url: `https://bazaar.abuse.ch/sample/${sha256}/` };
+  } catch (error) {
+    return { state: error instanceof SampleNotFound ? "unknown" : "unavailable" };
+  }
 }
 
 export async function downloadSample(hash: string, key: string, directory: string, fetcher: typeof fetch = fetch): Promise<{ path: string; archiveSha256: string }> {

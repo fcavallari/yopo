@@ -1,10 +1,16 @@
 # Yopo
 
 Yopo é um analisador defensivo e local para AppleScript/`osascript` ofuscado.
-A análise não executa amostras, subprocessos ou automações macOS. A rede é
-usada somente pelos comandos opcionais do MalwareBazaar.
+A análise não executa amostras, subprocessos ou automações macOS. O analisador de AppleScript funciona offline. A inspeção opcional de instaladores
+e as consultas ao MalwareBazaar podem acessar a rede.
 
-O nome evoca a ideia de enxergar através da cortina da ofuscação.
+O nome evoca a ideia de enxergar através da cortina da ofuscação, e também é
+um acrônimo: You Outfox Pesky Obfuscators. Yopo é um nome de origem ameríndia,
+usado sobretudo na Colômbia e na Venezuela (bacia do Orinoco), para a árvore
+*Anadenanthera peregrina* e o preparado tradicional feito de suas sementes. No
+Brasil, a mesma espécie é conhecida como angico, angico-vermelho ou paricá. As
+sementes contêm principalmente bufotenina (5-HO-DMT), com quantidades menores de
+DMT e 5-MeO-DMT, triptaminas que agem nos receptores de serotonina.
 
 ## Uso
 
@@ -109,9 +115,12 @@ achados têm `sourceKind: "shell-sink"`, o `span` do argumento do
 
 No JSON, `findings` e `indicators` trazem todas as ocorrências. O Markdown e a
 interface web agrupam: um item por regra, do mais grave para o menos grave, e
-um item por indicador (tipo e valor). Dentro de cada item aparece uma linha por
-origem e evidência, com os números de linha. Repetições exatas, com a mesma
-origem, linha e evidência, aparecem uma vez só.
+um item por indicador (tipo e valor), com as linhas onde ele aparece.
+
+- **Markdown:** dentro de cada regra, uma linha por evidência, com as origens
+  e os números de linha. Repetições exatas aparecem uma vez só.
+- **Web:** cada lugar aparece uma vez, com as origens que o encontraram (por
+  exemplo, "Original e comando shell · linha 3").
 
 Achados e indicadores extraídos do texto reconstruído são **evidência lexical**:
 mostram texto presente na reconstrução, não comprovam que um comando será
@@ -129,6 +138,53 @@ Use `--port 9000` para outra porta. Cole um script ou abra um arquivo de texto
 AppleScript. A página usa o mesmo motor de análise do CLI, escuta apenas em
 `127.0.0.1` e não executa o código enviado. O relatório mostra diagnósticos
 de análise parcial e a origem de cada achado ou indicador, com número de linha.
+
+## Inspecionar um instalador
+
+Execute `npm run build` e `npm exec --workspace @yopo/cli -- yopo web`. Abra
+**Inspecionar instalador** na página inicial. Cole uma linha simples como
+`curl -fsSL https://exemplo.invalid/install.sh | sh` para ver sua explicação. O formato
+`/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"`
+também é reconhecido. A inspeção lê o conteúdo sem invocar o Bash.
+O domínio de exemplo serve apenas para demonstrar a leitura local. Para
+inspecionar conteúdo, use a URL pública do projeto desejado.
+
+1. Clique em **Inspecionar script** para baixar uma cópia. Confira os efeitos
+   e as linhas de origem. O suporte cobre um subconjunto de shell e sinaliza
+   trechos indeterminados.
+2. Quando houver opções, selecione a plataforma de destino. Confira a URL
+   antes de clicar em **Inspecionar este arquivo também**. Quando necessário,
+   consulte a versão textual primeiro.
+3. Para ELF e Mach-O, confira arquitetura, SHA-256, referência de integridade
+   disponível e contexto de execução. Abra o trecho do instalador para
+   conferir os privilégios. **Salvar cópia inspecionada** entrega os mesmos
+   bytes que produziram o hash.
+4. A consulta opcional ao MalwareBazaar usa a chave do servidor. Sem chave,
+   copie o hash para a busca manual. O VirusTotal pode ser consultado pelo
+   navegador. O envio de uma amostra é manual e pode compartilhá-la com
+   terceiros. Um hash desconhecido deixa a reputação em aberto.
+
+Os downloads se limitam a HTTP(S) público, até 32 MiB por arquivo. A leitura
+de scripts e manifestos cobre até 256 KiB de texto UTF-8. As cópias ficam em
+memória por até 15 minutos ou até o encerramento do servidor. O Yopo faz
+análise estática. A presença de uma assinatura, por si só, mantém a autoria
+sem confirmação.
+
+O campo também reconhece pipes de curl para bash. Um comando escrito como
+argumento literal de echo aparece como texto. Quando Base64 literal alimenta
+um shell, a página exibe a decodificação para revisão local.
+
+Para PowerShell (inclusive pwsh), cmd.exe e mshta.exe, a inspeção identifica
+o programa inicial e preserva os argumentos visíveis. A interface indica o
+modo reconhecido ou marca os argumentos como indeterminados. Essa leitura
+parcial funciona offline.
+
+Para o instalador do rustup, selecione **macOS · Apple Silicon**. O relatório
+mostra o download previsto em ambiente padrão e as linhas que contribuíram
+para a URL. O motor interpreta funções e variáveis sem chamar o shell.
+Funções auxiliares do rustup que dependem do sistema têm comportamento
+modelado para o conjunto de definições revisado. Uma mudança nessas funções
+pode deixar o destino indeterminado até nova revisão.
 
 ## MalwareBazaar
 
@@ -154,3 +210,23 @@ o SHA-256 do **arquivo ZIP**; ele é diferente
 do hash da amostra contida nele. Downloads podem conter malware real: mantenha
 os arquivos em ambiente controlado. A API do MalwareBazaar exige `Auth-Key` e
 aplica limites de uso e download.
+
+## GitHub Pages
+
+A versão estática executa a análise inteiramente no navegador, sem enviar o
+script a uma API. Ela oferece a mesma interface de análise; o CLI e a integração
+com MalwareBazaar continuam disponíveis apenas na instalação local.
+
+Para gerar os arquivos estáticos:
+
+```sh
+npm install
+npm run build:site
+```
+
+O resultado fica em `site-dist/`. Para publicar, em **Settings → Pages** do
+repositório, escolha **GitHub Actions** como fonte. O workflow publica após
+cada push para `main` e também pode ser executado manualmente na aba Actions.
+Se a branch principal tiver outro nome, ajuste o gatilho em
+`.github/workflows/static.yml`. A página usa caminhos relativos e funciona
+no endereço de projeto `https://<usuario>.github.io/<repositorio>/`.

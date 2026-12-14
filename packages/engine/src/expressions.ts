@@ -30,9 +30,10 @@ const unresolved = (span: SourceSpan): EvaluationResult => ({ resolved: false, s
 
 function decodeBase64(input: string): string | undefined {
   if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(input)) return undefined;
-  const bytes = Buffer.from(input, "base64");
-  const text = new TextDecoder("utf-8", { fatal: true });
-  try { return text.decode(bytes); } catch { return undefined; }
+  try {
+    const bytes = Uint8Array.from(atob(input), character => character.charCodeAt(0));
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch { return undefined; }
 }
 
 function decodeAppleScriptString(content: string): string | undefined {
@@ -65,7 +66,7 @@ function scalar(source: string): string | number | undefined {
     return pieces.join("");
   }
   const hex = text.match(/^"([0-9a-fA-F]+)"\s+as\s+hex$/i);
-  if (hex && hex[1].length % 2 === 0) { try { return new TextDecoder("utf-8", { fatal: true }).decode(Buffer.from(hex[1], "hex")); } catch { return undefined; } }
+  if (hex && hex[1].length % 2 === 0) { try { return new TextDecoder("utf-8", { fatal: true }).decode(Uint8Array.from(hex[1].match(/../g)!, byte => parseInt(byte, 16))); } catch { return undefined; } }
   const b64 = text.match(/^base64\s+"([^"]*)"$/i);
   if (b64) return decodeBase64(b64[1]);
   const quoted = text.match(/^quoted\s+form\s+of\s+"((?:[^"\\]|\\.)*)"$/i);
