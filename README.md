@@ -4,7 +4,13 @@ Yopo é um analisador defensivo e local para AppleScript/`osascript` ofuscado.
 A análise não executa amostras, subprocessos ou automações macOS. O analisador de AppleScript funciona offline. A inspeção opcional de instaladores
 e as consultas ao MalwareBazaar podem acessar a rede.
 
-O nome evoca a ideia de enxergar através da cortina da ofuscação.
+O nome evoca a ideia de enxergar através da cortina da ofuscação, e também é
+um acrônimo: You Outfox Pesky Obfuscators. Yopo é um nome de origem ameríndia,
+usado sobretudo na Colômbia e na Venezuela (bacia do Orinoco), para a árvore
+*Anadenanthera peregrina* e o preparado tradicional feito de suas sementes. No
+Brasil, a mesma espécie é conhecida como angico, angico-vermelho ou paricá. As
+sementes contêm principalmente bufotenina (5-HO-DMT), com quantidades menores de
+DMT e 5-MeO-DMT, triptaminas que agem nos receptores de serotonina.
 
 ## Uso
 
