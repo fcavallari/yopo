@@ -92,6 +92,16 @@ test("translates shell sink labels to English", async () => {
   assert.match(visibleText(get("sinks")), /symbolic · execution unknown/);
 });
 
+test("labels findings matched in a rendered shell command", async () => {
+  const get = enginePage();
+  get("source").value = 'set c to "curl " & quoted form of u & (" |" & " sh")\ndo shell script c';
+  await get("analyze").dispatchEvent(new Event("click"));
+  assert.match(visibleText(get("findings")), /Comando shell · linha 2 · curl '⟨u⟩' \| sh/);
+  get("language").value = "en";
+  get("language").dispatchEvent(new Event("change"));
+  assert.match(visibleText(get("findings")), /Shell command · line 2 · curl '⟨u⟩' \| sh/);
+});
+
 test("translates the new finding titles and the crypto-address indicator", async () => {
   const get = enginePage();
   get("source").value = [

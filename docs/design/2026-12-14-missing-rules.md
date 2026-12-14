@@ -38,10 +38,18 @@ segundo plano e consultar um contrato.
   Isso exige seguir o valor da variável.
 - Deduplicar achados entre o código original e o reconstruído.
 
-## Limite conhecido
+## Regras sobre os comandos shell
 
 As regras rodam sobre o texto original e o reconstruído. Quando a
-reconstrução deixa literais simples separados, como `(" |" & " sh")`, uma
-regra lexical não vê o pipe. Na amostra, o ramo `replacer` fica de fora de
-`remote-code-execution` por esse motivo, mas aparece correto em
-`shellSinks`.
+reconstrução deixa literais simples separados, como `(" |" & " sh")`, a regra
+lexical não vê o pipe. Na amostra, isso deixava o ramo `replacer` de fora.
+
+Por isso, as regras também rodam sobre cada comando de `shellSinks`
+renderizado, com `⟨…⟩` no lugar das partes não provadas. Esses achados têm
+`sourceKind: "shell-sink"`. O `span` deles é o do argumento do
+`do shell script`, e a evidência é o trecho do comando que bateu.
+`shell-execution` é pulada, porque repetiria cada comando. Nessa variante, os
+indicadores continuam só no original e no reconstruído. Na amostra, os
+quatro ramos agora saem como `remote-code-execution`.
+
+Os achados repetidos entre as três origens ficam para a deduplicação.

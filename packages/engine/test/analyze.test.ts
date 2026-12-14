@@ -19,6 +19,17 @@ test("returns the empty v1.3 contract for an otherwise inert script", () => {
   });
 });
 
+test("runs behavior rules on rendered shell commands", () => {
+  const source = 'set c to "curl " & quoted form of u & (" |" & " sh")\ndo shell script "nohup sh -c " & quoted form of c & " > /dev/null 2>&1 &"';
+  const result = analyzeSource(source);
+  const fromSinks = result.findings.filter(item => item.sourceKind === "shell-sink");
+  assert.deepEqual(fromSinks.map(item => item.id).sort(), ["detached-execution", "remote-code-execution"]);
+  const execution = fromSinks.find(item => item.id === "remote-code-execution")!;
+  assert.deepEqual(execution.span, result.shellSinks[0].span);
+  assert.match(execution.evidence, /^curl '⟨u⟩' \| sh/);
+  assert.equal(result.findings.some(item => item.id === "remote-code-execution" && item.sourceKind !== "shell-sink"), false);
+});
+
 test("keeps loop commands as possible-only evidence outside findings and indicators", () => {
   const source = 'set cmds to {"id", "whoami"}\nrepeat with c in cmds\n  do shell script c\nend repeat';
   const result = analyzeSource(source);

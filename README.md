@@ -102,6 +102,11 @@ aspas simples sem reescapar: é uma forma de leitura, não um comando pronto
 para executar. O Markdown mostra a lista antes do código reconstruído; na
 interface web, o número da linha seleciona o argumento na origem.
 
+As regras de comportamento também rodam sobre cada comando renderizado. Esses
+achados têm `sourceKind: "shell-sink"`, o `span` do argumento do
+`do shell script` e o trecho do comando como evidência. A regra
+`shell-execution` não roda nesse caso, porque repetiria cada comando.
+
 Achados e indicadores extraídos do texto reconstruído são **evidência lexical**:
 mostram texto presente na reconstrução, não comprovam que um comando será
 executado. Se parte do argumento de `do shell script` continuar dinâmica, o

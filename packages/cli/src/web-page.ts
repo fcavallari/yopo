@@ -200,7 +200,7 @@ function showManifests(items) {
     }
   }
 }
-function origin(item) { return (item.sourceKind === "decoded" ? L("Reconstruído", "Reconstructed") : L("Original", "Original")) + L(" · linha ", " · line ") + item.span.start.line; }
+function origin(item) { return (item.sourceKind === "decoded" ? L("Reconstruído", "Reconstructed") : item.sourceKind === "shell-sink" ? L("Comando shell", "Shell command") : L("Original", "Original")) + L(" · linha ", " · line ") + item.span.start.line; }
 const getDiagnosticCopy = () => locale === "pt" ? {
   UNRESOLVED_DYNAMIC_SHELL_ARGUMENT: ["Comando de shell parcialmente dinâmico", "Parte do comando depende de um valor que não pôde ser determinado."],
   MAX_TRANSFORM_SIZE: ["Limite de tamanho atingido", "A reconstrução foi interrompida para limitar o tamanho do resultado."],
