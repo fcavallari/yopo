@@ -96,7 +96,7 @@ test("does not treat decoder words inside a grouped string as code", () => {
   const result = transformSource(source);
   assert.equal(result.text, source);
   assert.equal(result.transformations.length, 0);
-  assert.equal(result.partial, false);
+  assert.equal(result.partial, true);
 });
 
 test("marks a multiline dynamic shell argument as partial", () => {
@@ -162,4 +162,196 @@ test("does not recheck a dense non-shell line for every fragment", () => {
   const result = transformSource(source);
   assert.ok(performance.now() - started < 1_000, "dense non-shell lines should be scanned once");
   assert.equal(result.transformations.length, 20_000);
+});
+
+test("marks an entirely dynamic shell argument as partial", () => {
+  const result = transformSource('do shell script target');
+  assert.equal(result.text, 'do shell script target');
+  assert.equal(result.partial, true);
+  assert.equal(result.diagnostics.filter(item => item.code === "UNRESOLVED_DYNAMIC_SHELL_ARGUMENT").length, 1);
+  assert.equal(result.diagnostics[0]?.span?.start.column, 17);
+});
+
+test("reveals a proven shell prefix without inventing a dynamic suffix", () => {
+  const result = transformSource('set prefix to "curl "\ndo shell script prefix & target');
+  assert.match(result.text, /do shell script "curl " & target/);
+  assert.equal(result.partial, true);
+  assert.ok(result.transformations.some(item => item.technique === "variable-propagation" && item.original === "prefix"));
+});
+
+test("resolves a shell concatenation when every operand is proven", () => {
+  const result = transformSource('set prefix to "cu"\ndo shell script prefix & "rl"');
+  assert.match(result.text, /do shell script "curl"/);
+  assert.equal(result.partial, false);
+});
+
+test("does not reuse an invalidated shell variable or rewrite quoted text", () => {
+  const result = transformSource('set prefix to "curl "\nset prefix to unknown\ndo shell script "prefix " & prefix -- prefix');
+  assert.match(result.text, /do shell script "prefix " & prefix -- prefix/);
+  assert.equal(result.partial, true);
+});
+
+test("does not substitute a variable name inside a shell modifier", () => {
+  const result = transformSource('set administrator to "bad"\ndo shell script "echo ok" with administrator privileges');
+  assert.match(result.text, /do shell script "echo ok" with administrator privileges/);
+  assert.equal(result.partial, false);
+});
+
+test("keeps a shell modifier intact before a trailing comment", () => {
+  const result = transformSource('set administrator to "bad"\ndo shell script "echo ok" with administrator privileges -- note');
+  assert.match(result.text, /do shell script "echo ok" with administrator privileges -- note/);
+  assert.equal(result.partial, false);
+});
+
+test("does not carry a proven value across conditional control flow", () => {
+  const result = transformSource('set command to "curl "\nif flag then\n  set command to unknown\nend if\ndo shell script command & target');
+  assert.match(result.text, /do shell script command & target/);
+  assert.equal(result.partial, true);
+});
+
+test("propagates a proven variable named like a decoder when used as an operand", () => {
+  const result = transformSource('set base64 to "curl "\ndo shell script base64 & target');
+  assert.match(result.text, /do shell script "curl " & target/);
+  assert.equal(result.partial, true);
+});
+
+test("does not rewrite a decoder operator as a variable", () => {
+  const result = transformSource('set base64 to "bad"\ndo shell script base64 "Y3VybA==" & target');
+  assert.match(result.text, /do shell script base64 "Y3VybA==" & target/);
+  assert.equal(result.partial, true);
+});
+
+test("marks a dynamic shell argument on a continuation line as partial", () => {
+  const result = transformSource('do shell script ¬\n target');
+  assert.equal(result.partial, true);
+  assert.equal(result.diagnostics.filter(item => item.code === "UNRESOLVED_DYNAMIC_SHELL_ARGUMENT").length, 1);
+});
+
+test("does not mark a literal continuation shell argument as partial", () => {
+  const result = transformSource('do shell script ¬\n "echo ok"');
+  assert.equal(result.partial, false);
+});
+
+test("ignores shell-looking text inside a multiline block comment", () => {
+  const result = transformSource('(*\ndo shell script target\n*)');
+  assert.equal(result.partial, false);
+  assert.equal(result.diagnostics.length, 0);
+});
+
+test("does not replace an AppleScript coercion type with a variable", () => {
+  const result = transformSource('set text to "curl"\ndo shell script target as text');
+  assert.match(result.text, /do shell script target as text/);
+  assert.equal(result.partial, true);
+});
+
+test("does not treat a line inside a multiline string as a shell statement", () => {
+  const result = transformSource('set note to "first line\ndo shell script target\nlast line"');
+  assert.equal(result.partial, false);
+  assert.equal(result.diagnostics.length, 0);
+});
+
+test("bounds analysis time for a shell line padded with spaces", () => {
+  const started = performance.now();
+  const result = transformSource('do shell script target' + ' '.repeat(120_000));
+  assert.ok(performance.now() - started < 2_000, "whitespace padding must not cause quadratic work");
+  assert.equal(result.partial, true);
+});
+
+test("keeps administrator modifier when another shell parameter follows", () => {
+  const result = transformSource('set administrator to "curl"\ndo shell script "echo ok" with administrator privileges without altering line endings');
+  assert.match(result.text, /with administrator privileges without altering line endings/);
+});
+
+test("does not replace an object property as if it were a standalone variable", () => {
+  const result = transformSource('set prefix to "curl"\ndo shell script prefix of config');
+  assert.match(result.text, /do shell script prefix of config/);
+  assert.equal(result.partial, true);
+});
+
+test("does not replace the object named after a property access", () => {
+  const result = transformSource('set config to "curl"\ndo shell script prefix of config');
+  assert.match(result.text, /do shell script prefix of config/);
+  assert.equal(result.partial, true);
+});
+
+test("can still resolve quoted form of a proven variable", () => {
+  const result = transformSource('set target to "hello"\ndo shell script quoted form of target');
+  assert.match(result.text, /do shell script "'hello'"/);
+  assert.equal(result.partial, false);
+});
+
+test("marks CRLF shell commands with unknown arguments as partial", () => {
+  const result = transformSource('do shell script target\r\n');
+  assert.equal(result.partial, true);
+  assert.equal(result.diagnostics[0]?.code, "UNRESOLVED_DYNAMIC_SHELL_ARGUMENT");
+});
+
+test("marks shell commands nested in assignment and tell statements", () => {
+  for (const source of ['set output to do shell script target', 'tell application "X" to do shell script target']) {
+    const result = transformSource(source);
+    assert.equal(result.partial, true, source);
+    assert.equal(result.diagnostics[0]?.code, "UNRESOLVED_DYNAMIC_SHELL_ARGUMENT");
+  }
+});
+
+test("invalidates a proven value when copy writes to that variable", () => {
+  const result = transformSource('set cmd to "echo hello"\ncopy "curl" to cmd\ndo shell script cmd & " -l"');
+  assert.match(result.text, /do shell script cmd & " -l"/);
+  assert.equal(result.partial, true);
+});
+
+test("keeps words in without administrator privileges outside the argument", () => {
+  const result = transformSource('set administrator to "bad"\ndo shell script "echo ok" without administrator privileges');
+  assert.match(result.text, /do shell script "echo ok" without administrator privileges/);
+  assert.equal(result.partial, false);
+});
+
+test("treats without altering line endings as a shell parameter", () => {
+  const result = transformSource('do shell script "echo ok" without altering line endings');
+  assert.equal(result.partial, false);
+});
+
+test("collects a parenthesized shell argument on the next line", () => {
+  const result = transformSource('do shell script ("echo " &\n "ok")');
+  assert.equal(result.partial, false);
+});
+
+test("preserves source offsets for CRLF shell continuations", () => {
+  const result = transformSource('set x to "curl"\r\ndo shell script ¬\r\n x');
+  assert.match(result.text, /do shell script ¬\r\n\s*"curl"/);
+  assert.equal(result.partial, false);
+});
+
+test("ignores continuation marks inside shell comments", () => {
+  const result = transformSource('do shell script "echo ok" -- note &\nset x to "curl"');
+  assert.equal(result.partial, false);
+  assert.match(result.text, /set x to "curl"/);
+});
+
+test("invalidates copy targets even when the line has a comment", () => {
+  for (const comment of ["-- note", "# note", "(* note *)", "(* nested (* note *) *)"]) {
+    const result = transformSource(`set x to "safe"\ncopy "evil" to x ${comment}\ndo shell script x`);
+    assert.match(result.text, /do shell script x/, comment);
+    assert.equal(result.partial, true, comment);
+  }
+});
+
+test("keeps credential and line ending parameters outside the shell argument", () => {
+  for (const [name, parameter] of [["name", 'user name "joe"'], ["password", 'password "abc"'], ["line", "with altering line endings"]]) {
+    const result = transformSource(`set ${name} to "bad"\ndo shell script "echo ok" ${parameter}`);
+    assert.match(result.text, new RegExp(`do shell script "echo ok" ${parameter.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+    assert.equal(result.partial, false);
+  }
+});
+
+test("uses a variable named password as the operand of quoted form", () => {
+  const result = transformSource('set password to "hello"\ndo shell script quoted form of password');
+  assert.match(result.text, /do shell script "'hello'"/);
+  assert.equal(result.partial, false);
+});
+
+test("invalidates stale values after an unrecognized copy statement", () => {
+  const result = transformSource('set x to "safe"\ncopy "evil" ¬\n to x\ndo shell script x');
+  assert.match(result.text, /do shell script x/);
+  assert.equal(result.partial, true);
 });

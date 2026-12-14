@@ -31,6 +31,7 @@ export const page = `<!doctype html>
         <div id="report" class="report" hidden>
           <div class="stats"><div><strong id="transform-count">0</strong><span>transformações</span></div><div><strong id="finding-count">0</strong><span>pontos de atenção</span></div><div><strong id="indicator-count">0</strong><span>indicadores</span></div></div>
           <div class="report-section"><h3>Código reconstruído</h3><pre id="reconstructed"></pre></div>
+          <div id="diagnostic-section" class="report-section" hidden><h3>Limites da análise</h3><div id="diagnostics"></div></div>
           <div class="report-section"><h3>Transformações</h3><div id="transformations"></div></div>
           <div class="report-section"><h3>Pontos de atenção</h3><div id="findings"></div></div>
           <div class="report-section"><h3>Indicadores</h3><div id="indicators"></div></div>
@@ -90,6 +91,12 @@ function showList(id, items, render) {
   if (!items.length) { const none = document.createElement("p"); none.className = "none"; none.textContent = "Nenhum identificado."; container.append(none); return; }
   for (const item of items) render(container, item);
 }
+function origin(item) { return (item.sourceKind === "decoded" ? "Reconstruído" : "Original") + " · linha " + item.span.start.line; }
+const diagnosticCopy = {
+  UNRESOLVED_DYNAMIC_SHELL_ARGUMENT: ["Comando de shell parcialmente dinâmico", "Parte do comando depende de um valor que não pôde ser determinado."],
+  MAX_TRANSFORM_SIZE: ["Limite de tamanho atingido", "A reconstrução foi interrompida para limitar o tamanho do resultado."],
+  MAX_TRANSFORM_DEPTH: ["Limite de camadas atingido", "A reconstrução foi interrompida após o limite de camadas."],
+};
 button.addEventListener("click", async () => {
   if (!source.value.trim()) { status.textContent = "Cole ou abra um script primeiro"; return; }
   const version = revision;
@@ -106,9 +113,14 @@ button.addEventListener("click", async () => {
     document.getElementById("finding-count").textContent = String(result.findings.length);
     document.getElementById("indicator-count").textContent = String(result.indicators.length);
     document.getElementById("reconstructed").textContent = result.reconstructedSource;
+    document.getElementById("diagnostic-section").hidden = !result.diagnostics.length;
+    showList("diagnostics", result.diagnostics, (container, item) => {
+      const copy = diagnosticCopy[item.code];
+      addItem(container, copy ? copy[0] : item.code, item.code + " · " + (copy ? copy[1] : item.message) + (item.span ? " · linha " + item.span.start.line : ""));
+    });
     showList("transformations", result.transformations, (container, item) => addItem(container, item.technique, item.original + " → " + item.decoded));
-    showList("findings", result.findings, (container, item) => addItem(container, item.title, item.evidence, item.severity));
-    showList("indicators", result.indicators, (container, item) => addItem(container, item.type, item.value));
+    showList("findings", result.findings, (container, item) => addItem(container, item.title, origin(item) + " · " + item.evidence, item.severity));
+    showList("indicators", result.indicators, (container, item) => addItem(container, item.type, origin(item) + " · " + item.value));
     empty.hidden = true; report.hidden = false;
     status.textContent = result.partial ? "Análise parcial" : "Análise concluída";
   } catch (error) { if (version === revision) status.textContent = error.message; }
