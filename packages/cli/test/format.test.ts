@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { renderJson, renderMarkdown } from "../src/format.js";
+import { analyzeSource } from "@yopo/engine";
 
-const result = { schemaVersion: "1.1" as const, source: "curl https://evil.example", reconstructedSource: "curl https://evil.example", transformations: [], diagnostics: [], partial: false, commandCandidates: [], indicators: [{ type: "url" as const, value: "https://evil.example", evidence: "https://evil.example", span: { start: { offset: 0, line: 1, column: 1 }, end: { offset: 20, line: 1, column: 21 } }, sourceKind: "decoded" as const }], findings: [] };
+const result = { schemaVersion: "1.2" as const, source: "curl https://evil.example", reconstructedSource: "curl https://evil.example", transformations: [], diagnostics: [], partial: false, commandCandidates: [], targetManifests: [], indicators: [{ type: "url" as const, value: "https://evil.example", evidence: "https://evil.example", span: { start: { offset: 0, line: 1, column: 1 }, end: { offset: 20, line: 1, column: 21 } }, sourceKind: "decoded" as const }], findings: [] };
 
 test("renders versioned JSON and inert Markdown", () => {
-  assert.equal(JSON.parse(renderJson(result)).schemaVersion, "1.1");
+  assert.equal(JSON.parse(renderJson(result)).schemaVersion, "1.2");
   assert.match(renderMarkdown(result), /^# Yopo analysis report/);
   assert.match(renderMarkdown(result), /````\nhttps:\/\/evil\.example\n````/);
 });
@@ -71,4 +72,28 @@ test("fences hostile candidate text and bounds its original-member excerpt", () 
 
 test("omits the candidate section when no candidate is proven", () => {
   assert.doesNotMatch(renderMarkdown(result), /## Possible shell command candidates/);
+});
+
+test("renders ordered observed target rows with separate field proof and source columns", () => {
+  const source = 'set t to {}\nset t to t & {{"A", "/tmp/A"}}\nset t to t & {{mystery, root & ((character id 47) & "Library")}}';
+  const report = renderMarkdown(analyzeSource(source));
+  assert.match(report, /## Source-observed target manifests/);
+  assert.match(report, /execution unknown/i);
+  assert.match(report, /Row 1/);
+  assert.match(report, /Row 2/);
+  assert.ok(report.indexOf("Row 1") < report.indexOf("Row 2"));
+  assert.match(report, /Label — proven · line 2, column 16/);
+  assert.match(report, /Path — proven · line 2, column 21/);
+  assert.match(report, /Label — unknown · line 3, column 16/);
+  assert.match(report, /Path — symbolic · line 3, column 25/);
+  assert.match(report, /unresolved dynamic path/i);
+  assert.match(report, /`{4}\nroot & \(\(character id 47\) & "Library"\)\n`{4}/);
+});
+
+test("fences hostile manifest fields and marks an interrupted prefix", () => {
+  const source = 'set t to {}\nset t to t & {{"```\\n[click](https://bad.example)", mystery}}\nset t to other';
+  const report = renderMarkdown(analyzeSource(source));
+  assert.match(report, /interrupted prefix/i);
+  assert.match(report, /````\n```\\n\[click\]\(https:\/\/bad\.example\)\n````/);
+  assert.match(report, /Unknown expression:/);
 });

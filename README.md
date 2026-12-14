@@ -58,7 +58,7 @@ repeat with c in cmds
 end repeat
 ```
 
-O relatório JSON (`schemaVersion: "1.1"`) inclui `commandCandidates` separado
+O relatório JSON (`schemaVersion: "1.2"`) inclui `commandCandidates` separado
 de transformações, achados e indicadores. Cada entrada tem `status: "possible"`,
 `execution: "unknown"`, o valor e os spans da definição, do loop e do argumento
 de shell. Isso não comprova que algum comando tenha sido executado. O argumento
@@ -67,6 +67,18 @@ parcial permanece. O Markdown mostra a linha, a coluna e um trecho limitado do
 elemento original; a interface web permite selecionar exatamente esse elemento
 no código de entrada. Se a lista ou o corpo do loop não puderem ser comprovados,
 `commandCandidates` fica vazio.
+
+O JSON também inclui `targetManifests`: linhas de pares rótulo/caminho
+observadas no código original, na ordem em que foram acrescentadas a um
+acumulador. Cada manifesto tem `status: "observed"` e `execution: "unknown"`;
+isso não comprova que as linhas foram usadas em tempo de execução. Cada campo
+tem expressão e span originais, além de um estado independente: `proven` traz
+um valor estático; `symbolic` preserva a expressão dinâmica e trechos estáticos
+comprovados; `unknown` preserva apenas a expressão. Um caminho simbólico ou
+desconhecido não é um indicador completo. `interrupted: true` significa que o
+relatório contém somente o prefixo observado antes de uma barreira, com um
+diagnóstico de análise parcial. O Markdown mostra estados, linha e coluna;
+a interface web oferece botões para selecionar cada campo exato na origem.
 
 Achados e indicadores extraídos do texto reconstruído são **evidência lexical**:
 mostram texto presente na reconstrução, não comprovam que um comando será

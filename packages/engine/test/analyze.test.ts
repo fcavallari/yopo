@@ -3,13 +3,14 @@ import test from "node:test";
 
 import { analyzeSource } from "../src/analyze.js";
 
-test("returns the stable empty v1.1 contract for an otherwise inert script", () => {
+test("returns the empty v1.2 contract for an otherwise inert script", () => {
   assert.deepEqual(analyzeSource("return"), {
-    schemaVersion: "1.1",
+    schemaVersion: "1.2",
     source: "return",
     reconstructedSource: "return",
     transformations: [],
     commandCandidates: [],
+    targetManifests: [],
     diagnostics: [],
     findings: [],
     indicators: [],
@@ -20,13 +21,35 @@ test("returns the stable empty v1.1 contract for an otherwise inert script", () 
 test("keeps loop commands as possible-only evidence outside findings and indicators", () => {
   const source = 'set cmds to {"id", "whoami"}\nrepeat with c in cmds\n  do shell script c\nend repeat';
   const result = analyzeSource(source);
-  assert.equal(result.schemaVersion, "1.1");
+  assert.equal(result.schemaVersion, "1.2");
   assert.deepEqual(result.commandCandidates.map(item => [item.value, item.status, item.execution]), [
     ["id", "possible", "unknown"], ["whoami", "possible", "unknown"],
   ]);
   assert.match(result.reconstructedSource, /do shell script c/);
   assert.equal(result.partial, true);
   assert.equal(result.indicators.filter(item => item.type === "command").length, 0);
+});
+
+test("keeps manifest evidence separate from decoded findings and indicators", () => {
+  const source = 'set t to {}\nset t to t & {{(string id {65}), root & ((character id 47) & "Library")}}';
+  const result = analyzeSource(source);
+  assert.equal(result.schemaVersion, "1.2");
+  assert.equal(result.targetManifests[0].rows[0].label.value, "A");
+  assert.equal(result.targetManifests[0].rows[0].path.status, "symbolic");
+  assert.equal(result.targetManifests[0].rows[0].path.expression, 'root & ((character id 47) & "Library")');
+  assert.equal(result.indicators.some(item => item.value === "/Library"), false);
+  assert.match(result.reconstructedSource, /root &/);
+  assert.deepEqual(result.commandCandidates, []);
+});
+
+test("does not mark malformed or wrongly escaped target labels as proven", () => {
+  const malformed = analyzeSource('set t to {}\nset t to t & {{string id {65,}, "p"}}');
+  assert.equal(malformed.targetManifests[0].rows[0].label.status, "unknown");
+  const escaped = analyzeSource('set t to {}\nset t to t & {{"a\\nb", "p"}}');
+  assert.equal(escaped.targetManifests[0].rows[0].label.status, "proven");
+  assert.equal(escaped.targetManifests[0].rows[0].label.value, "a\nb");
+  const unsupported = analyzeSource('set t to {}\nset t to t & {{"a\\qb", "p"}}');
+  assert.equal(unsupported.targetManifests[0].rows[0].label.status, "unknown");
 });
 
 test("exposes readable source and retains original and decoded evidence locations", () => {

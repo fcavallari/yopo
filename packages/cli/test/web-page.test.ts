@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { runInNewContext } from "node:vm";
 import test from "node:test";
 import { analyzeSource } from "@yopo/engine";
-import { script } from "../src/web-page.js";
+import { page as htmlPage, script } from "../src/web-page.js";
 
 class Element {
   constructor(readonly tagName = "div") {}
@@ -17,6 +17,7 @@ class Element {
   files: Array<{ size: number; name: string; arrayBuffer(): Promise<ArrayBuffer> }> = [];
   className = "";
   children: Element[] = [];
+  set innerHTML(_value: string) { throw new Error("Unsafe HTML insertion"); }
   private listeners = new Map<string, () => unknown>();
   addEventListener(name: string, listener: () => unknown): void { this.listeners.set(name, listener); }
   dispatchEvent(event: Event): unknown { return this.listeners.get(event.type)?.(); }
@@ -37,7 +38,7 @@ function page(fetcher: typeof fetch) {
   return document.getElementById.bind(document);
 }
 
-const resultFor = (source: string) => Response.json({ schemaVersion: "1.1", source, transformations: [], diagnostics: [], commandCandidates: [], findings: [], indicators: [], reconstructedSource: source, partial: false });
+const resultFor = (source: string) => Response.json({ schemaVersion: "1.2", source, transformations: [], diagnostics: [], commandCandidates: [], targetManifests: [], findings: [], indicators: [], reconstructedSource: source, partial: false });
 const visibleText = (element: Element): string => element.textContent + element.children.map(visibleText).join("");
 const descendants = (element: Element): Element[] => element.children.flatMap(child => [child, ...descendants(child)]);
 const enginePage = () => page(async (url, init) => {
@@ -89,10 +90,66 @@ test("renders real loop candidates as possible and selects each exact definition
   assert.equal(get("source").selectionEnd, 23);
 });
 
+test("renders ordered manifest fields and selects each exact source expression", async () => {
+  assert.match(htmlPage, /id="manifest-section"/);
+  const get = enginePage();
+  const source = 'set t to {}\nset t to t & {{"A", "/tmp/A"}}\nset t to t & {{mystery, root & ((character id 47) & "Library")}}';
+  const manifest = analyzeSource(source).targetManifests[0];
+  get("source").value = source;
+  await get("analyze").dispatchEvent(new Event("click"));
+  assert.equal(get("manifest-section").hidden, false);
+  const content = visibleText(get("manifests"));
+  assert.match(content, /execução desconhecida/i);
+  assert.match(content, /comprovado.*A.*comprovado.*\/tmp\/A/s);
+  assert.match(content, /desconhecido.*mystery.*simbólico.*root &/s);
+  assert.match(content, /caminho dinâmico não resolvido/i);
+  assert.match(content, /linha 3, coluna 25/);
+  const buttons = descendants(get("manifests")).filter(element => element.tagName === "button");
+  assert.equal(buttons.length, 4);
+  assert.ok(buttons.every(button => button.type === "button"));
+  buttons[2].dispatchEvent(new Event("click"));
+  assert.equal(get("source").selectionStart, manifest.rows[1].label.span.start.offset);
+  assert.equal(get("source").selectionEnd, manifest.rows[1].label.span.end.offset);
+  buttons[3].dispatchEvent(new Event("click"));
+  assert.equal(get("source").focused, true);
+  assert.equal(get("source").selectionStart, manifest.rows[1].path.span.start.offset);
+  assert.equal(get("source").selectionEnd, manifest.rows[1].path.span.end.offset);
+});
+
+test("hides empty manifests and clears visible manifest rows on input", async () => {
+  const get = enginePage();
+  get("source").value = 'set t to {}\nset t to t & {{"A", "/tmp/A"}}';
+  await get("analyze").dispatchEvent(new Event("click"));
+  assert.equal(get("manifest-section").hidden, false);
+  get("source").value = "return";
+  get("source").dispatchEvent(new Event("input"));
+  assert.equal(get("report").hidden, true);
+  await get("analyze").dispatchEvent(new Event("click"));
+  assert.equal(get("manifest-section").hidden, true);
+  assert.equal(get("manifests").children.length, 0);
+});
+
+test("renders hostile manifest values as inert DOM text", async () => {
+  const get = enginePage();
+  get("source").value = 'set t to {}\nset t to t & {{"<img src=x onerror=alert(1)>", root & "Library"}}';
+  await get("analyze").dispatchEvent(new Event("click"));
+  assert.match(visibleText(get("manifests")), /<img src=x onerror=alert\(1\)>/);
+  assert.equal(descendants(get("manifests")).some(element => element.tagName === "img"), false);
+});
+
+test("marks an interrupted manifest as an observed prefix", async () => {
+  const get = enginePage();
+  get("source").value = 'set t to {}\nset t to t & {{"A", "/tmp/A"}}\nset t to other';
+  await get("analyze").dispatchEvent(new Event("click"));
+  assert.match(visibleText(get("manifests")), /prefixo interrompido/);
+  assert.match(visibleText(get("manifests")), /execução desconhecida/);
+  assert.equal(get("diagnostic-section").hidden, false);
+});
+
 test("renders hostile candidate text inertly", async () => {
   const source = 'set cmds to {"<img src=x onerror=alert(1)>"}';
   const get = page(async () => Response.json({
-    schemaVersion: "1.1", source, reconstructedSource: source, transformations: [], diagnostics: [], findings: [], indicators: [], partial: true,
+    schemaVersion: "1.2", source, reconstructedSource: source, transformations: [], diagnostics: [], targetManifests: [], findings: [], indicators: [], partial: true,
     commandCandidates: [{ value: "<img src=x onerror=alert(1)>", status: "possible", execution: "unknown",
       definitionSpan: { start: { offset: 13, line: 1, column: 14 }, end: { offset: 43, line: 1, column: 44 } },
       loopSpan: { start: { offset: 44, line: 2, column: 1 }, end: { offset: 65, line: 2, column: 22 } },
@@ -165,7 +222,7 @@ test("explains partial diagnostics and labels alert provenance", async () => {
   const position = { offset: 16, line: 2, column: 1 };
   const span = { start: position, end: { offset: 22, line: 2, column: 7 } };
   const get = page(async () => Response.json({
-    schemaVersion: "1.1", source: "do shell script target", reconstructedSource: "do shell script target", transformations: [], commandCandidates: [], partial: true,
+    schemaVersion: "1.2", source: "do shell script target", reconstructedSource: "do shell script target", transformations: [], commandCandidates: [], targetManifests: [], partial: true,
     diagnostics: [{ code: "UNRESOLVED_DYNAMIC_SHELL_ARGUMENT", message: "Shell command includes an unresolved dynamic expression", span }],
     findings: [{ id: "shell-execution", severity: "medium", title: "Shell command execution", evidence: "do shell script target", span, sourceKind: "decoded" }],
     indicators: [{ type: "url", value: "https://example.invalid", evidence: "https://example.invalid", span, sourceKind: "original" }],

@@ -2,9 +2,10 @@ import { evaluateExpression, evaluateStaticList, staticListItemValue } from "./e
 import type { StaticListValue } from "./expressions.js";
 import { findStaticFragments } from "./fragments.js";
 import { createSpanLocator } from "./positions.js";
-import type { CommandCandidate, Diagnostic, Transformation } from "./types.js";
+import type { CommandCandidate, Diagnostic, TargetManifest, Transformation } from "./types.js";
+import { extractTargetManifests } from "./target-manifests.js";
 
-export interface TransformResult { text: string; transformations: Transformation[]; commandCandidates: CommandCandidate[]; diagnostics: Diagnostic[]; partial: boolean; }
+export interface TransformResult { text: string; transformations: Transformation[]; commandCandidates: CommandCandidate[]; targetManifests: TargetManifest[]; diagnostics: Diagnostic[]; partial: boolean; }
 const maxExpandedChars = 500_000;
 const maxTotalExpandedChars = 2_000_000;
 const maxKnownLists = 256;
@@ -670,5 +671,7 @@ export function transformSource(source: string, maxDepth = 3): TransformResult {
   }
   pieces.push(source.slice(cursor));
   const text = pieces.join("");
-  return { text, transformations, commandCandidates: loopCommandCandidates(source, maxDepth, lines, lineStarts, blockedLines, span), diagnostics, partial: diagnostics.length > 0 };
+  const manifests = extractTargetManifests(source, lines, lineStarts, span);
+  diagnostics.push(...manifests.diagnostics);
+  return { text, transformations, commandCandidates: loopCommandCandidates(source, maxDepth, lines, lineStarts, blockedLines, span), targetManifests: manifests.targetManifests, diagnostics, partial: diagnostics.length > 0 };
 }
