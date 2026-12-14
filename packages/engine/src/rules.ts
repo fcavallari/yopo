@@ -14,12 +14,18 @@ const rules: Array<{ id: string; severity: Finding["severity"]; title: string; p
   { id: "network-exfiltration", severity: "high", title: "Potential network exfiltration", pattern: /\b(?:curl|wget)\b(?=[\s\S]{0,120}(?:-X\s*POST|--data(?:-binary|-raw)?|--form)\b)[\s\S]{0,200}https?:\/\//i },
 ];
 
-/** Runs the behavior rules on each rendered shell command; every match points at that command's source span. */
+/**
+ * Runs the behavior rules on each rendered shell command; every match points at that command's source span.
+ * Unproven parts are masked with same-length filler, so a rule can span a ⟨…⟩ but never match the text inside one.
+ */
 export function detectSinkFindings(sinks: ShellSink[]): Finding[] {
-  return sinks.flatMap(sink => rules
-    .filter(rule => rule.id !== "shell-execution")
-    .flatMap(rule => [...sink.command.matchAll(new RegExp(rule.pattern.source, `${rule.pattern.flags}g`))]
-      .map(match => ({ id: rule.id, severity: rule.severity, title: rule.title, evidence: match[0], span: sink.span, sourceKind: "shell-sink" as const }))));
+  return sinks.flatMap(sink => {
+    const masked = sink.parts.map(part => part.kind === "text" ? part.value : `⟨${"·".repeat(part.expression.length)}⟩`).join("");
+    return rules
+      .filter(rule => rule.id !== "shell-execution")
+      .flatMap(rule => [...masked.matchAll(new RegExp(rule.pattern.source, `${rule.pattern.flags}g`))]
+        .map(match => ({ id: rule.id, severity: rule.severity, title: rule.title, evidence: sink.command.slice(match.index, match.index + match[0].length), span: sink.span, sourceKind: "shell-sink" as const })));
+  });
 }
 
 export function detectFindings(text: string, sourceKind: "original" | "decoded"): Finding[] {

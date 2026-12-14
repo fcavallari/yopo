@@ -30,6 +30,12 @@ test("runs behavior rules on rendered shell commands", () => {
   assert.equal(result.findings.some(item => item.id === "remote-code-execution" && item.sourceKind !== "shell-sink"), false);
 });
 
+test("does not match rules inside unproven parts of a shell command", () => {
+  const result = analyzeSource('do shell script "echo " & my f("curl a | sh")');
+  assert.match(result.shellSinks[0].command, /⟨my f\("curl a \| sh"\)⟩/);
+  assert.deepEqual(result.findings.filter(item => item.sourceKind === "shell-sink"), []);
+});
+
 test("keeps loop commands as possible-only evidence outside findings and indicators", () => {
   const source = 'set cmds to {"id", "whoami"}\nrepeat with c in cmds\n  do shell script c\nend repeat';
   const result = analyzeSource(source);
