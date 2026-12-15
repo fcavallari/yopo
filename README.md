@@ -19,7 +19,10 @@ O aplicativo tem assinatura local e ainda não passou pela notarização da Appl
 
 O [Yopo experimental em Rust para macOS](rust/yopo/README.md) abre uma janela
 para análise local ou lê o clipboard uma única vez com `--clipboard`.
-O binário é independente do CLI TypeScript e não monitora o clipboard.
+O binário é independente do CLI TypeScript. A versão publicada 0.3.0 oferece apenas leitura sob demanda.
+
+No app 0.4.0 compilado a partir do código, o [Clipboard Monitor](rust/yopo/README.md#clipboard-monitor) é opcional e começa desligado. No macOS 15.4 ou posterior, use **Yopo → Clipboard Monitor → Start monitoring…** para iniciar uma sessão. Fechar a janela mantém a sessão na barra de menus. Para encerrá-la, escolha **Stop monitoring** ou **Quit Yopo**. O monitor não bloqueia colagens. Ele pode ler texto sensível e o aviso pode chegar depois da colagem.
+
 A análise inicial é offline. A prévia decodificada é opcional e a inspeção
 HTTPS de um script exige App Sandbox e confirmação explícita do destino.
 

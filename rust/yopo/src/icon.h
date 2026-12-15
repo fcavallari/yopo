@@ -74,7 +74,7 @@ static void drawCodecatcher(NSRect bounds) {
     [NSGraphicsContext restoreGraphicsState];
 }
 
-static void drawYopoIcon(CGFloat side) {
+static inline void drawYopoIcon(CGFloat side) {
     NSRect canvas=NSMakeRect(0,0,side,side);
     NSRect tile=NSInsetRect(canvas,side*.10,side*.10);
     NSBezierPath *shape=[NSBezierPath bezierPathWithRoundedRect:tile xRadius:side*.18 yRadius:side*.18];

@@ -26,6 +26,7 @@ static NSFont *font(CGFloat size, NSFontWeight weight) {
 
 @interface Action : NSButton
 @property BOOL accent;
+@property BOOL warning;
 @property BOOL primary;
 @end
 @implementation Action
@@ -38,7 +39,7 @@ static NSFont *font(CGFloat size, NSFontWeight weight) {
         [[NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:18 yRadius:18] fill];
     }
     NSDictionary *style=@{NSFontAttributeName:font(13,self.primary?NSFontWeightSemibold:NSFontWeightMedium),
-        NSForegroundColorAttributeName:rgb(self.primary?Surface:(active?Ink:(self.accent?Lime:Muted)))};
+        NSForegroundColorAttributeName:rgb(self.primary?Surface:(active?Ink:(self.warning?Amber:(self.accent?Lime:Muted))))};
     NSSize size=[self.title sizeWithAttributes:style];
     [self.title drawAtPoint:NSMakePoint(round((NSWidth(self.bounds)-size.width)/2),
         round((NSHeight(self.bounds)-size.height)/2)) withAttributes:style];
@@ -91,7 +92,7 @@ static NSScrollView *scrollText(NSView *parent, NSTextView *text) {
     return scroll;
 }
 
-@interface Workspace : NSObject <NSWindowDelegate,NSTextViewDelegate,NSMenuDelegate> {
+@interface Workspace : NSObject <NSApplicationDelegate,NSWindowDelegate,NSTextViewDelegate,NSMenuDelegate> {
     NSPanel *aboutPanel;
     Canvas *root,*source,*result,*empty;
     NSTextField *title,*intro,*safety,*status,*count,*placeholder,*emptyTitle,*emptyHint;
@@ -99,7 +100,8 @@ static NSScrollView *scrollText(NSView *parent, NSTextView *text) {
     CodecatcherMark *emblem;
     NSScrollView *input,*output;
     NSTextView *editor,*reader;
-    Action *aboutButton,*example,*clear,*analyze,*exportButton,*inspect,*share;
+    ClipboardMonitor *monitor;
+    Action *monitorButton,*aboutButton,*example,*clear,*analyze,*exportButton,*inspect,*share;
     NSDictionary *analysis;
     NSMutableArray<NSDictionary *> *entries;
     NSSegmentedControl *tabs,*language;
@@ -108,6 +110,13 @@ static NSScrollView *scrollText(NSView *parent, NSTextView *text) {
     NSAttributedString *summary;
 }
 @property(strong) NSWindow *window;
+@property int pendingAction;
+@property int reportCode;
+@property uint64_t revision;
+@property BOOL inspecting;
+- (void)runAbout;
+- (void)saveReport:(BOOL)json;
+- (void)setInspectionBusy:(BOOL)busy;
 - (void)present:(NSString *)message details:(NSString *)extra inspect:(BOOL)canInspect code:(int)code;
 @end
 
@@ -120,8 +129,19 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
 }
 
 @implementation Workspace
-// AppKit validates menu actions while the editor owns the modal session.
-- (BOOL)worksWhenModal { return NSApp.modalWindow==_window; }
+- (void)requestAction:(int)action {
+    self.pendingAction=action;
+    [NSApp stop:nil];
+    // A timer or menu callback can stop the loop while it waits for an event.
+    [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined
+        location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:0 context:nil
+        subtype:0 data1:0 data2:0] atStart:YES];
+}
+- (void)setInspectionBusy:(BOOL)busy {
+    self.inspecting=busy;
+    inspect.enabled=share.enabled=!busy;
+    inspect.title=busy?@"Inspecting…":@"Inspect source…";
+}
 - (Action *)button:(NSString *)text parent:(NSView *)parent action:(SEL)action {
     Action *b=[[Action alloc] initWithFrame:NSZeroRect];
     b.bordered=NO;
@@ -269,6 +289,12 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
         item.tag=i;
         item.target=self;
     }
+    if (monitorNotifications) {
+        YopoSession *session=[[YopoSession alloc] initWithSource:^NSPasteboard *{
+            return NSPasteboard.generalPasteboard;
+        } classifier:yopo_monitor_classify];
+        [self installMonitor:session notifications:monitorNotifications appMenu:app.submenu];
+    }
     NSApp.mainMenu = bar;
 
     _window.delegate=self;
@@ -285,11 +311,60 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
             action!=@selector(paste:) && action!=@selector(selectAll:)) [menu removeItem:item];
     }
 }
+- (void)endMonitoring { [monitor shutdown]; }
+- (void)showMonitor:(id)sender { [monitor showMenu:monitorButton]; }
+- (void)openEditor {
+    if (_window.miniaturized) [_window deminiaturize:nil];
+    [_window makeKeyAndOrderFront:nil];
+    if (@available(macOS 14.0,*)) [NSApp activate];
+    else [NSApp activateIgnoringOtherApps:YES];
+}
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)app hasVisibleWindows:(BOOL)visible {
+    if (!visible) [self openEditor];
+    return YES;
+}
+- (void)applicationWillTerminate:(NSNotification *)notification { [monitor shutdown]; }
+- (void)installMonitor:(YopoSession *)session notifications:(YopoNotifications *)notifications appMenu:(NSMenu *)appMenu {
+    monitor=[[ClipboardMonitor alloc] initWithSession:session notifications:notifications];
+    monitorButton=[self button:@"Clipboard Monitor · Off" parent:root action:@selector(showMonitor:)];
+    NSMenuItem *entry=[appMenu insertItemWithTitle:@"Clipboard Monitor" action:nil keyEquivalent:@"" atIndex:2];
+    entry.submenu=monitor.menu;
+    __weak Workspace *weak=self;
+    monitor.updateHeader=^(NSString *state,BOOL alert){
+        Workspace *owner=weak;
+        if (!owner) return;
+        Action *button=owner->monitorButton;
+        button.title=alert?[state stringByAppendingString:@" · Review ▾"]:[NSString stringWithFormat:@"Clipboard · %@ ▾",state];
+        if (owner->monitor.session.state==YopoOff) button.title=@"Clipboard Monitor · Off";
+        button.accent=owner->monitor.session.state==YopoMonitoring;
+        button.warning=alert || owner->monitor.session.state==YopoNeedsAccess;
+        button.accessibilityLabel=[@"Clipboard Monitor · " stringByAppendingString:state];
+        button.toolTip=alert?@"Review in Yopo":@"Clipboard Monitor controls";
+        button.needsDisplay=YES;
+        NSAccessibilityPostNotification(button,NSAccessibilityValueChangedNotification);
+    };
+    monitor.openEditor=^{ [weak openEditor]; };
+    monitor.quitApp=^{ [weak cancel:nil]; };
+    monitor.hasDraft=^BOOL{ return weak.sample.length>0; };
+    monitor.revision=^NSUInteger{ return weak.revision; };
+    monitor.loadEditor=^(NSString *text, BOOL script){
+        Workspace *owner=weak;
+        if (!owner) return;
+        owner->language.selectedSegment=script?1:0;
+        [owner changeLanguage:nil];
+        owner->editor.string=text;
+        [owner changed];
+        [owner openEditor];
+        [owner.window makeFirstResponder:owner->editor];
+    };
+    [monitor refresh];
+    [self layout];
+}
 - (void)closeAbout:(id)sender {
     if (aboutPanel && NSApp.modalWindow==aboutPanel) [NSApp stopModal];
 }
 - (void)showAbout:(id)sender {
-    if (NSApp.modalWindow==_window) [NSApp stopModalWithCode:8];
+    [self runAbout];
 }
 - (void)runAbout {
     if (!aboutPanel) {
@@ -319,7 +394,6 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
         done.frame=NSMakeRect(164,366,108,34);
         done.keyEquivalent=@"\r";
     }
-    // Give About its own session instead of competing with the modal editor.
     [aboutPanel setFrameOrigin:NSMakePoint(round(NSMidX(_window.frame)-NSWidth(aboutPanel.frame)/2),
         round(NSMidY(_window.frame)-NSHeight(aboutPanel.frame)/2))];
     [_window addChildWindow:aboutPanel ordered:NSWindowAbove];
@@ -336,6 +410,7 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
     dot.frame=NSMakeRect(w-40-ceil(safety.intrinsicContentSize.width),20,7,7);
     topLine.frame=NSMakeRect(0,46,w,1);
     title.frame=NSMakeRect(23,66,w-290,35);
+    monitorButton.frame=NSMakeRect(w-371,77,250,32);
     aboutButton.frame=NSMakeRect(w-124,77,110,32);
     language.frame=NSMakeRect(14,47,left-28,36);
     intro.frame=NSMakeRect(24,102,w-48,23);
@@ -373,6 +448,7 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
 }
 - (void)windowDidResize:(NSNotification *)note { [self layout]; }
 - (void)changed {
+    self.revision++;
     analysis=nil;
     entries=nil;
     [picker removeAllItems];
@@ -428,10 +504,10 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
     [_window makeFirstResponder:editor];
 }
 - (NSString *)sample { return editor.string; }
-- (void)analyze:(id)sender { [NSApp stopModalWithCode:(language.selectedSegment==1?7:1)]; }
-- (void)cancel:(id)sender { [NSApp stopModalWithCode:0]; }
+- (void)analyze:(id)sender { [self requestAction:language.selectedSegment==1?7:1]; }
+- (void)cancel:(id)sender { [self requestAction:0]; }
 - (void)slackSettings:(id)sender {
-    if (NSApp.modalWindow == _window) [NSApp stopModalWithCode:4];
+    slackAction(nil);
 }
 - (NSString *)slackReport {
     // Only the static findings report can be shared, never the editor or decoded preview.
@@ -446,13 +522,14 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
     status.stringValue=@"Sent to Slack";
 }
 - (void)reportToSecOps:(id)sender {
-    if (!share.hidden && summary) [NSApp stopModalWithCode:3];
+    if (!self.inspecting && self.slackReport && slackAction(self.slackReport)) [self didSendReport];
 }
 - (void)inspect:(id)sender {
-    if (!inspect.hidden && summary) [NSApp stopModalWithCode:2];
+    if (!self.inspecting && !inspect.hidden && summary) [self requestAction:2];
 }
 - (BOOL)windowShouldClose:(NSWindow *)sender {
     if (sender==aboutPanel) [self closeAbout:sender];
+    else if (monitor.session.state!=YopoOff) [sender orderOut:nil];
     else [self cancel:sender];
     return NO;
 }
@@ -601,7 +678,7 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
     }
     [formats popUpMenuPositioningItem:nil atLocation:NSMakePoint(0,NSHeight(exportButton.bounds)) inView:exportButton];
 }
-- (void)chooseFormat:(NSMenuItem *)sender { [NSApp stopModalWithCode:sender.tag]; }
+- (void)chooseFormat:(NSMenuItem *)sender { [self saveReport:sender.tag==5]; }
 - (void)saveReport:(BOOL)json {
     NSString *data=analysis[json?@"json":@"markdown"];
     if (!data) return;
@@ -613,6 +690,8 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
     if (![data writeToURL:save.URL atomically:YES encoding:NSUTF8StringEncoding error:&error]) [NSApp presentError:error];
 }
 - (void)present:(NSString *)message details:(NSString *)extra inspect:(BOOL)canInspect code:(int)code {
+    self.revision++;
+    self.reportCode=code;
     analysis=extra?[NSJSONSerialization JSONObjectWithData:[extra dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil]:nil;
     tabs.segmentCount=analysis[@"decoded"]?5:4;
     if (analysis[@"decoded"]) [tabs setLabel:@"Decoded" forSegment:4];
@@ -662,30 +741,50 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
 
 // Only the main thread enters this bridge. Slack sharing uses the displayed summary.
 static Workspace *workspace;
+static int exitCode;
+int workspace_exit_code(void) { return exitCode; }
+uint64_t workspace_begin_inspection(void) {
+    [workspace setInspectionBusy:YES];
+    return workspace.revision;
+}
+// Copy Rust's short-lived payload before crossing back to the main queue.
+void workspace_finish_inspection(uint64_t revision,const char *text,const char *details,int code) {
+    @autoreleasepool {
+        NSString *message=text?[NSString stringWithUTF8String:text]:nil;
+        NSString *payload=details?[NSString stringWithUTF8String:details]:nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [workspace setInspectionBusy:NO];
+            if (message && workspace.revision==revision)
+                [workspace present:message details:payload inspect:NO code:code];
+        });
+    }
+}
+
 int workspace_next(Receive receive, void *out) {
     @autoreleasepool {
         if (!workspace) {
+            [NSApplication sharedApplication];
+            if ([NSBundle.mainBundle.bundlePath.pathExtension isEqualToString:@"app"])
+                monitorNotifications=[YopoNotifications new];
             startYopo();
             workspace=[Workspace new];
+            NSApp.delegate=workspace;
+            workspace.reportCode=130;
             [workspace.window makeKeyAndOrderFront:nil];
             if (@available(macOS 14.0, *)) [NSApp activate];
             else [NSApp activateIgnoringOtherApps:YES];
         }
-        NSModalResponse response;
-        for (;;) {
-            response=[NSApp runModalForWindow:workspace.window];
-            if (response==8) { [workspace runAbout]; continue; }
-            if (response==5 || response==6) { [workspace saveReport:response==5]; continue; }
-            if (response==4) { slackAction(nil); continue; }
-            if (response!=3) break;
-            NSString *text=workspace.slackReport;
-            if (text && slackAction(text)) [workspace didSendReport];
-        }
+        workspace.pendingAction=0;
+        [NSApp run];
+        int response=workspace.pendingAction;
         if (response==1 || response==7) {
             sendText(workspace.sample,receive,out);
             return (int)response;
         }
         if (response==2) return 2;
+        [workspace endMonitoring];
+        NSApp.delegate=nil;
+        exitCode=workspace.reportCode;
         [workspace clear:nil];
         [workspace.window orderOut:nil];
         NSApp.mainMenu=nil;

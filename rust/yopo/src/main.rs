@@ -6,6 +6,14 @@ type Receive = unsafe extern "C" fn(*const u8, usize, *mut std::ffi::c_void);
 unsafe extern "C" {
     fn read_clipboard(receive: Receive, out: *mut std::ffi::c_void, fixture: bool) -> bool;
     fn workspace_next(receive: Receive, out: *mut std::ffi::c_void) -> i32;
+    fn workspace_exit_code() -> i32;
+    fn workspace_begin_inspection() -> u64;
+    fn workspace_finish_inspection(
+        revision: u64,
+        text: *const c_char,
+        details: *const c_char,
+        code: i32,
+    );
     fn workspace_report(text: *const c_char, details: *const c_char, inspect: bool, code: i32);
 }
 
@@ -154,20 +162,23 @@ fn workspace_payload(
     (text, view, code)
 }
 
-fn present(report: &yopo_rs::Report, inspected: Option<&inspection::Inspection>) {
+fn present(report: &yopo_rs::Report, inspection: Option<(u64, &inspection::Inspection)>) {
+    let inspected = inspection.map(|(_, result)| result);
     let (text, view, code) = workspace_payload(report, inspected);
     let text = CString::new(text).expect("static report text");
     let payload = CString::new(view.to_string()).expect("escaped JSON");
-    let available =
-        inspected.is_none() && report.target().is_some() && unsafe { inspection::sandbox_active() };
     unsafe {
-        workspace_report(text.as_ptr(), payload.as_ptr(), available, code);
+        if let Some((revision, _)) = inspection {
+            workspace_finish_inspection(revision, text.as_ptr(), payload.as_ptr(), code);
+        } else {
+            let available = report.target().is_some() && inspection::sandbox_active();
+            workspace_report(text.as_ptr(), payload.as_ptr(), available, code);
+        }
     }
 }
 
 fn workspace() -> i32 {
     let mut current: Option<yopo_rs::Report> = None;
-    let mut code = 130;
     loop {
         let mut bytes = Vec::<u8>::new();
         // AppKit copies the input during this call and never retains the pointer.
@@ -179,19 +190,22 @@ fn workspace() -> i32 {
                 } else {
                     check(input)
                 };
-                code = report.code();
                 present(&report, None);
                 current = Some(report);
             }
             2 => {
                 if let Some(report) = current.as_ref()
-                    && let Some(remote) = inspection::inspect(report)
+                    && let Some(request) = inspection::approve(report)
                 {
-                    code = remote.code;
-                    present(report, Some(&remote));
+                    let revision = unsafe { workspace_begin_inspection() };
+                    let report = current.take().unwrap();
+                    std::thread::spawn(move || {
+                        let result = request.run();
+                        present(&report, Some((revision, &result)));
+                    });
                 }
             }
-            _ => return code,
+            _ => return unsafe { workspace_exit_code() },
         }
     }
 }
