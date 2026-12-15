@@ -1,6 +1,6 @@
 # Yopo for macOS in Rust
 
-**Codecatcher** is Yopo’s workspace for reviewing commands and AppleScript before you run them. Choose **Command** or **AppleScript** to switch modes without losing the sample.
+**Codecatcher** is Yopo’s workspace for reviewing commands and AppleScript before you run them. Under **Input type**, select **Shell command** (⌘1) for Terminal commands or **AppleScript** (⌘2) for script source. Switching modes keeps the text and clears the previous report.
 
 Yopo checks shell commands and reconstructs AppleScript without running either. This standalone experimental binary uses Rust and the Tree-sitter Bash grammar for analysis, with an Objective-C bridge to AppKit for the window and clipboard. It uses system libraries at runtime and has been tested on Apple Silicon. The app and command-line interface use English only.
 
@@ -12,7 +12,7 @@ The icon draws on a separate image, a dreamcatcher woven from circuit traces. Th
 
 *See through the illusion. Catch the code.*
 
-Open **Yopo → About Yopo** in the app built from source to see the story and the app version.
+Click **About Yopo** in the header or choose **Yopo → About Yopo** in the app built from source to see the story and the app version.
 
 ## Download for Apple Silicon
 
@@ -31,7 +31,7 @@ open target/release/Yopo.app
 
 You can also double-click `target/release/Yopo.app` in Finder to launch Yopo with its own Dock icon, without opening Terminal. The standalone CLI remains at `target/release/yopo-rs`.
 
-Paste text into **Sample** or click **Load example**. Click **Analyze** or press **⌘ Enter**. Enter alone inserts a newline. Never paste the sample into a Terminal prompt.
+Paste text below the input selector or click **Load example**. Click **Analyze** or press **⌘ Enter**. Enter alone inserts a newline. Never paste the sample into a Terminal prompt.
 
 ### AppleScript mode (local source build)
 
