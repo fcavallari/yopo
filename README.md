@@ -14,7 +14,7 @@ O ícone do app para macOS veio de outra inspiração, o filtro dos sonhos. No n
 
 ## Conferir um comando antes de colar no Terminal
 
-[Baixar o Yopo 0.2.0 para macOS com Apple Silicon](https://github.com/fcavallari/yopo/releases/tag/v0.2.0).
+[Baixar o Yopo 0.3.0 para macOS com Apple Silicon](https://github.com/fcavallari/yopo/releases/tag/v0.3.0).
 O aplicativo tem assinatura local e ainda não passou pela notarização da Apple.
 
 O [Yopo experimental em Rust para macOS](rust/yopo/README.md) abre uma janela

@@ -12,11 +12,11 @@ The icon draws on a separate image, a dreamcatcher woven from circuit traces. Th
 
 *See through the illusion. Catch the code.*
 
-Click **About Yopo** in the header or choose **Yopo → About Yopo** in the app built from source to see the story and the app version.
+Click **About Yopo** in the header or choose **Yopo → About Yopo** to see the story and the app version.
 
 ## Download for Apple Silicon
 
-[Download Yopo 0.2.0 for macOS (ZIP)](https://github.com/fcavallari/yopo/releases/download/v0.2.0/Yopo-0.2.0-macos-arm64.zip) or [view the release notes and SHA-256 checksum](https://github.com/fcavallari/yopo/releases/tag/v0.2.0). Extract the ZIP and move **Yopo.app** to Applications.
+[Download Yopo 0.3.0 for macOS (ZIP)](https://github.com/fcavallari/yopo/releases/download/v0.3.0/Yopo-0.3.0-macos-arm64.zip) or [view the release notes and SHA-256 checksum](https://github.com/fcavallari/yopo/releases/tag/v0.3.0). Extract the ZIP and move **Yopo.app** to Applications.
 
 This experimental build has an ad hoc signature and has not been notarized by Apple. macOS may block it. See [Apple’s guidance on opening apps safely](https://support.apple.com/en-us/102445) or build from source below.
 
@@ -31,11 +31,26 @@ open target/release/Yopo.app
 
 You can also double-click `target/release/Yopo.app` in Finder to launch Yopo with its own Dock icon, without opening Terminal. The standalone CLI remains at `target/release/yopo-rs`.
 
+### Prepare the 0.3.0 distribution ZIP
+
+This build uses a local ad hoc signature and needs no paid Apple Developer account. Install `cargo-audit`, then package the app.
+
+~~~sh
+cargo install cargo-audit --locked
+sh build-release.sh
+~~~
+
+The script checks formatting, Clippy, tests, RustSec advisories and version consistency. It builds and signs the Apple Silicon app, verifies that App Sandbox is active at startup and prints the SHA-256 of `target/release/Yopo-0.3.0-macos-arm64.zip`. Publish the checksum with the ZIP so people can verify the file they downloaded.
+
+The ZIP is **not notarized**. macOS may block its first launch because it cannot verify the developer. After checking the published checksum and source, users who choose to run it can use **System Settings → Privacy & Security → Open Anyway** for this app, as described in [Apple's guidance](https://support.apple.com/en-us/102445). Do not disable Gatekeeper globally or remove quarantine attributes to open it.
+
+### Analyze a sample
+
 Paste text below the input selector or click **Load example**. Click **Analyze** or press **⌘ Enter**. Enter alone inserts a newline. Never paste the sample into a Terminal prompt.
 
-### AppleScript mode (local source build)
+### AppleScript mode
 
-Select **AppleScript**, paste plain source text or choose **Load example**, then press **⌘ Enter**. Open **Decoded** to compare the reconstruction with the original. The preview omits comments and may contain secrets. **Layers** shows fully resolved shell arguments. The app never runs the script or offers downloads from embedded commands. This mode is available in the GUI built from source after v0.2.0.
+Select **AppleScript**, paste plain source text or choose **Load example**, then press **⌘ Enter**. Open **Decoded** to compare the reconstruction with the original. The preview omits comments and may contain secrets. **Layers** shows fully resolved shell arguments. The app never runs the script or offers downloads from embedded commands.
 
 The static evaluator supports simple assignments, parentheses, concatenation, character IDs, ASCII characters, string ID lists, literal Base64 and hex text, shell quoting and positive or negative item indices in single-line lists. It flags masked prompts and some browser profile paths. It keeps unsupported statements visible and marks coverage partial. Loops, dynamic expressions and compiled scripts (.scpt or .scptd) are outside its scope. Reconstructed text stays out of JSON, Markdown and Slack reports.
 
@@ -116,6 +131,7 @@ The engine accepts up to 256 KiB of UTF-8 text after macOS supplies the input, t
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
+cargo audit --file Cargo.lock
 ~~~
 
 The following optional tests require a graphical session. The first uses a private pasteboard with synthetic data. The second opens test windows and inserts text directly into the editor.
