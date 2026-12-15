@@ -8,7 +8,12 @@ fn main() {
     println!("cargo:rustc-link-lib=framework=QuartzCore");
     println!("cargo:rerun-if-changed=src/icon.h");
     println!("cargo:rerun-if-changed=src/slack.h");
-    for header in ["monitor.h", "monitor_session.h", "monitor_notifications.h"] {
+    for header in [
+        "monitor.h",
+        "monitor_popup.h",
+        "monitor_session.h",
+        "monitor_notifications.h",
+    ] {
         println!("cargo:rerun-if-changed=src/{header}");
     }
     println!("cargo:rustc-link-lib=framework=UserNotifications");
