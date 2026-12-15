@@ -16,7 +16,7 @@ Click **About Yopo** in the header or choose **Yopo → About Yopo** to see the 
 
 ## Download for Apple Silicon
 
-[Download Yopo 0.3.0 for macOS (ZIP)](https://github.com/fcavallari/yopo/releases/download/v0.3.0/Yopo-0.3.0-macos-arm64.zip) or [view the release notes and SHA-256 checksum](https://github.com/fcavallari/yopo/releases/tag/v0.3.0). Extract the ZIP and move **Yopo.app** to Applications.
+[Download Yopo 0.4.0 for macOS (ZIP)](https://github.com/fcavallari/yopo/releases/download/v0.4.0/Yopo-0.4.0-macos-arm64.zip) or [view the release notes and SHA-256 checksum](https://github.com/fcavallari/yopo/releases/tag/v0.4.0). Extract the ZIP and move **Yopo.app** to Applications.
 
 This experimental build has an ad hoc signature and has not been notarized by Apple. macOS may block it. See [Apple’s guidance on opening apps safely](https://support.apple.com/en-us/102445) or build from source below.
 
@@ -76,7 +76,7 @@ Clipboard contents can include personal information. macOS may ask for permissio
 
 ## Clipboard Monitor
 
-Available in **Yopo.app** built from the 0.4.0 source on macOS 15.4 or later. The 0.3.0 download and the standalone CLI do not include the menu bar controls. Every launch starts with monitoring off, even if macOS remembers a permission.
+The 0.4.0 download includes the Clipboard Monitor in **Yopo.app** on macOS 15.4 or later. The menu bar controls are available only in the app. Every launch starts with monitoring off, even if macOS remembers a permission.
 
 1. Click **Clipboard Monitor · Off** or choose **Yopo → Clipboard Monitor → Start monitoring…**. Read the privacy notice. Cancel leaves monitoring off.
 2. If you see **Access needed**, check the clipboard permission for Yopo in System Settings. Continuous checks require **Always Allow**. If Yopo is missing, choose **Test access** and copy a harmless phrase within 30 seconds. This requests access for one new copy and discards the text. Use **Retry** after changing the setting. You can keep automatic access disabled and paste manually.

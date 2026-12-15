@@ -2,7 +2,7 @@
 
 Yopo is a native macOS app and command-line tool built in Rust. It helps you review shell commands and deobfuscate AppleScript before you run them. The initial analysis works offline and never executes the code you provide.
 
-**[Download Yopo 0.3.0 for Apple Silicon](https://github.com/fcavallari/yopo/releases/download/v0.3.0/Yopo-0.3.0-macos-arm64.zip)** · [Release notes and SHA-256 checksum](https://github.com/fcavallari/yopo/releases/tag/v0.3.0)
+**[Download Yopo 0.4.0 for Apple Silicon](https://github.com/fcavallari/yopo/releases/download/v0.4.0/Yopo-0.4.0-macos-arm64.zip)** · [Release notes and SHA-256 checksum](https://github.com/fcavallari/yopo/releases/tag/v0.4.0)
 
 Extract the ZIP and move `Yopo.app` to Applications. The app has an ad hoc signature and has not been notarized by Apple. macOS may block it from opening.
 
@@ -10,11 +10,11 @@ Extract the ZIP and move `Yopo.app` to Applications. The app has an ad hoc signa
 
 Choose **Shell command** or **AppleScript**, paste the text into Yopo, and review the findings. If you choose to inspect a remote script over HTTPS, Yopo requires App Sandbox and asks you to confirm the destination before downloading it.
 
-In **0.3.0**, Yopo reads the clipboard only on request. The CLI accepts `--clipboard` for a single read.
+By default, Yopo reads the clipboard only on request. The CLI accepts `--clipboard` for a single read.
 
 ### Optional Clipboard Monitor in 0.4.0
 
-[Build from source](#build-on-macos) to try the [Clipboard Monitor](rust/yopo/README.md#clipboard-monitor) on macOS 15.4 or later. Monitoring starts off every time you launch Yopo.
+The [Clipboard Monitor](rust/yopo/README.md#clipboard-monitor) is included in Yopo.app and requires macOS 15.4 or later. Monitoring starts off every time you launch Yopo.
 
 Choose **Yopo → Clipboard Monitor → Start monitoring…** to begin a session. Closing the window keeps the monitor active in the menu bar. Choose **Stop monitoring** or **Quit Yopo** to end the session.
 
