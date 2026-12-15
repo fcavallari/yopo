@@ -157,14 +157,16 @@ int main(void) {
                 NSPanel *panel=[workspace valueForKey:@"aboutPanel"];
                 assert(NSApp.modalWindow==panel && panel.visible && [panel.title isEqualToString:@"About Yopo"]);
                 assert([workspace.window.childWindows containsObject:panel]);
-                BOOL signature=NO;
+                BOOL signature=NO, license=NO;
                 NSButton *done=nil;
                 for (NSView *view in panel.contentView.subviews) {
                     if ([view isKindOfClass:NSTextField.class] &&
                         [[(NSTextField *)view stringValue] isEqual:@"See through the illusion. Catch the code."]) signature=YES;
+                    if ([view isKindOfClass:NSTextField.class] &&
+                        [[(NSTextField *)view stringValue] containsString:@"© 2026 Fioravante Souza  ·  Apache License 2.0"]) license=YES;
                     if ([view isKindOfClass:NSButton.class]) done=(NSButton *)view;
                 }
-                assert(signature && done);
+                assert(signature && license && done);
                 snapshot(@"about");
                 schedule(^{
                     assert(!NSApp.modalWindow && workspace.window.visible && !panel.visible);

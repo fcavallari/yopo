@@ -1,6 +1,8 @@
 # Yopo · Codecatcher
 
-Yopo is a native macOS app and command-line tool built in Rust. It helps you review shell commands and deobfuscate AppleScript before you run them. The initial analysis works offline and never executes the code you provide.
+[![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+
+Yopo is an open-source macOS app and command-line tool built in Rust. It helps you review shell commands and deobfuscate AppleScript before you run them. The initial analysis works offline and never executes the code you provide.
 
 **[Download Yopo 0.4.0 for Apple Silicon](https://github.com/fcavallari/yopo/releases/download/v0.4.0/Yopo-0.4.0-macos-arm64.zip)** · [Release notes and SHA-256 checksum](https://github.com/fcavallari/yopo/releases/tag/v0.4.0)
 
@@ -41,3 +43,7 @@ Yopo takes its name from a preparation made from the seeds of *Anadenanthera per
 The app icon draws on a separate image, a dreamcatcher woven from circuit traces. That gave us **Codecatcher**. A line of AppleScript might look like a handful of letters and numbers until you see the command they spell out.
 
 *See through the illusion. Catch the code.*
+
+## License
+
+Yopo is licensed under the [Apache License, Version 2.0](LICENSE). See [NOTICE](NOTICE) for attribution and [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES) for dependency licenses. Section 6 of the license covers the use of the Yopo and Codecatcher names and marks.

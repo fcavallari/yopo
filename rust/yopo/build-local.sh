@@ -12,6 +12,7 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" target/Yopo.iconset
 clang -fobjc-arc -framework AppKit make-icon.m -o target/make-icon
 target/make-icon target/Yopo.iconset
 iconutil -c icns target/Yopo.iconset -o "$app/Contents/Resources/Yopo.icns"
+cp ../../LICENSE ../../NOTICE ../../THIRD_PARTY_NOTICES "$app/Contents/Resources/"
 cp Info.plist "$app/Contents/Info.plist"
 cp target/release/yopo-rs "$app/Contents/MacOS/yopo-rs"
 codesign --force --sign - --entitlements sandbox.entitlements "$app"
