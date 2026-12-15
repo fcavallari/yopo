@@ -91,7 +91,7 @@ static NSScrollView *scrollText(NSView *parent, NSTextView *text) {
     return scroll;
 }
 
-@interface Workspace : NSObject <NSWindowDelegate,NSTextViewDelegate> {
+@interface Workspace : NSObject <NSWindowDelegate,NSTextViewDelegate,NSMenuDelegate> {
     NSPanel *aboutPanel;
     Canvas *root,*source,*result,*empty;
     NSTextField *title,*intro,*safety,*status,*count,*placeholder,*emptyTitle,*emptyHint;
@@ -99,10 +99,11 @@ static NSScrollView *scrollText(NSView *parent, NSTextView *text) {
     CodecatcherMark *emblem;
     NSScrollView *input,*output;
     NSTextView *editor,*reader;
-    Action *example,*clear,*analyze,*exportButton,*inspect,*share;
+    Action *aboutButton,*example,*clear,*analyze,*exportButton,*inspect,*share;
     NSDictionary *analysis;
     NSMutableArray<NSDictionary *> *entries;
     NSSegmentedControl *tabs,*language;
+    NSInteger activeInput;
     NSPopUpButton *picker;
     NSAttributedString *summary;
 }
@@ -161,14 +162,23 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
     topLine=line(root);
     title=label(root,@"Codecatcher",25,NSFontWeightBold,Ink);
     intro=label(root,@"Catch malicious code before it runs.",14,NSFontWeightRegular,Muted);
-    language=[NSSegmentedControl segmentedControlWithLabels:@[@"Command",@"AppleScript"]
-        trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(changeLanguage:)];
-    language.selectedSegment=0;
-    language.accessibilityLabel=@"Input language";
-    [root addSubview:language];
+    aboutButton=[self button:@"About Yopo" parent:root action:@selector(showAbout:)];
+    aboutButton.accent=YES;
     source=panel(root);
     result=panel(root);
-    label(source,@"Sample",14,NSFontWeightSemibold,Ink).frame=NSMakeRect(18,16,100,22);
+    label(source,@"Input type",14,NSFontWeightSemibold,Ink).frame=NSMakeRect(18,16,110,22);
+    language=[NSSegmentedControl segmentedControlWithLabels:@[@"Shell command",@"AppleScript"]
+        trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(changeLanguage:)];
+    activeInput=-1;
+    language.selectedSegment=0;
+    language.accessibilityLabel=@"Input type";
+    language.segmentStyle=NSSegmentStyleSeparated;
+    language.segmentDistribution=NSSegmentDistributionFillEqually;
+    if (@available(macOS 11.0, *)) language.controlSize=NSControlSizeLarge;
+    language.selectedSegmentBezelColor=rgb(0x38632a);
+    [language setToolTip:@"Check a command you would paste into Terminal (⌘1)" forSegment:0];
+    [language setToolTip:@"Reconstruct AppleScript source text (⌘2)" forSegment:1];
+    [source addSubview:language];
     label(result,@"Result",14,NSFontWeightSemibold,Ink).frame=NSMakeRect(18,16,108,22);
     example=[self button:@"Load example" parent:source action:@selector(example:)];
     clear=[self button:@"Clear" parent:source action:@selector(clear:)];
@@ -229,6 +239,7 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
     emptyTitle.alignment=emptyHint.alignment=NSTextAlignmentCenter;
     reader=[[NSTextView alloc] initWithFrame:NSMakeRect(0,0,300,300)];
     reader.editable=NO;
+    if (@available(macOS 15.0, *)) reader.writingToolsBehavior=NSWritingToolsBehaviorNone;
     reader.selectable=NO;
     [reader setAccessibilityLabel:@"Analysis report"];
     output=scrollText(result,reader);
@@ -245,20 +256,44 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
     quit.target = self;
     NSMenuItem *edit = [bar addItemWithTitle:@"Edit" action:nil keyEquivalent:@""];
     edit.submenu = [[NSMenu alloc] initWithTitle:@"Edit"];
+    if (@available(macOS 15.2, *)) edit.submenu.automaticallyInsertsWritingToolsItems=NO;
+    edit.submenu.delegate=self;
+    [edit.submenu addItemWithTitle:@"Cut" action:@selector(cut:) keyEquivalent:@"x"];
+    [edit.submenu addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@"c"];
     [edit.submenu addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@"v"];
     [edit.submenu addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
+    NSMenuItem *mode=[bar addItemWithTitle:@"Input" action:nil keyEquivalent:@""];
+    mode.submenu=[[NSMenu alloc] initWithTitle:@"Input"];
+    for (NSInteger i=0;i<2;i++) {
+        NSMenuItem *item=[mode.submenu addItemWithTitle:[language labelForSegment:i] action:@selector(chooseInput:) keyEquivalent:i?@"2":@"1"];
+        item.tag=i;
+        item.target=self;
+    }
     NSApp.mainMenu = bar;
 
     _window.delegate=self;
-    [self changed];
+    [self changeLanguage:nil];
     [_window center];
     [_window makeFirstResponder:editor];
     return self;
 }
-- (void)closeAbout { [aboutPanel close]; }
+// AppKit can add a Writing Tools submenu even for plain, non-writing text views.
+- (void)menuNeedsUpdate:(NSMenu *)menu {
+    for (NSMenuItem *item in menu.itemArray) {
+        SEL action=item.action;
+        if (action!=@selector(cut:) && action!=@selector(copy:) &&
+            action!=@selector(paste:) && action!=@selector(selectAll:)) [menu removeItem:item];
+    }
+}
+- (void)closeAbout:(id)sender {
+    if (aboutPanel && NSApp.modalWindow==aboutPanel) [NSApp stopModal];
+}
 - (void)showAbout:(id)sender {
+    if (NSApp.modalWindow==_window) [NSApp stopModalWithCode:8];
+}
+- (void)runAbout {
     if (!aboutPanel) {
-        NSRect frame=NSMakeRect(0,0,436,374);
+        NSRect frame=NSMakeRect(0,0,436,416);
         aboutPanel=[[NSPanel alloc] initWithContentRect:frame
             styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable
             backing:NSBackingStoreBuffered defer:NO];
@@ -267,8 +302,7 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
         aboutPanel.appearance=_window.appearance;
         aboutPanel.releasedWhenClosed=NO;
         aboutPanel.restorable=NO;
-        // The editor runs in an AppKit modal session. Keep it intact underneath.
-        aboutPanel.worksWhenModal=YES;
+        aboutPanel.delegate=self;
         Canvas *page=[[Canvas alloc] initWithFrame:frame];
         aboutPanel.contentView=page;
         page.wantsLayer=YES;
@@ -280,9 +314,20 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
         aboutLabel(page,@"See through the illusion. Catch the code.",188,17,NSFontWeightSemibold,Lime);
         aboutLabel(page,@"Yopo takes its name from a preparation used in visionary rituals in the Orinoco basin. A dreamcatcher woven from circuit traces inspired Codecatcher, a place to see what a command hides before you run it.",229,14,NSFontWeightRegular,Ink);
         aboutLabel(page,version?[NSString stringWithFormat:@"Version %@",version]:@"Yopo for macOS",337,12,NSFontWeightRegular,Muted);
-        [aboutPanel center];
+        Action *done=[self button:@"Done" parent:page action:@selector(closeAbout:)];
+        done.primary=YES;
+        done.frame=NSMakeRect(164,366,108,34);
+        done.keyEquivalent=@"\r";
     }
-    [aboutPanel makeKeyAndOrderFront:nil];
+    // Give About its own session instead of competing with the modal editor.
+    [aboutPanel setFrameOrigin:NSMakePoint(round(NSMidX(_window.frame)-NSWidth(aboutPanel.frame)/2),
+        round(NSMidY(_window.frame)-NSHeight(aboutPanel.frame)/2))];
+    [_window addChildWindow:aboutPanel ordered:NSWindowAbove];
+    [NSApp runModalForWindow:aboutPanel];
+    [_window removeChildWindow:aboutPanel];
+    [aboutPanel orderOut:nil];
+    [_window makeKeyAndOrderFront:nil];
+    [_window makeFirstResponder:editor];
 }
 - (void)layout {
     CGFloat w=NSWidth(root.bounds), h=NSHeight(root.bounds);
@@ -291,20 +336,21 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
     dot.frame=NSMakeRect(w-40-ceil(safety.intrinsicContentSize.width),20,7,7);
     topLine.frame=NSMakeRect(0,46,w,1);
     title.frame=NSMakeRect(23,66,w-290,35);
-    language.frame=NSMakeRect(w-257,71,233,30);
+    aboutButton.frame=NSMakeRect(w-124,77,110,32);
+    language.frame=NSMakeRect(14,47,left-28,36);
     intro.frame=NSMakeRect(24,102,w-48,23);
     source.frame=NSMakeRect(24,140,left,height);
     result.frame=NSMakeRect(44+left,140,right,height);
     example.frame=NSMakeRect(left-150,10,140,32);
     clear.frame=NSMakeRect(left-82,10,70,32);
-    sourceLine.frame=NSMakeRect(1,51,left-2,1);
+    sourceLine.frame=NSMakeRect(1,94,left-2,1);
     resultLine.frame=NSMakeRect(1,51,right-2,1);
     footLine.frame=NSMakeRect(1,height-60,left-2,1);
     resultFoot.frame=NSMakeRect(1,height-60,right-2,1);
     count.frame=NSMakeRect(18,height-39,left-162,20);
     analyze.frame=NSMakeRect(left-134,height-47,120,34);
-    placeholder.frame=NSMakeRect(20,69,left-36,22);
-    input.frame=NSMakeRect(2,52,left-4,height-112);
+    placeholder.frame=NSMakeRect(20,112,left-36,22);
+    input.frame=NSMakeRect(2,95,left-4,height-155);
     share.frame=NSMakeRect(right-173,10,164,32);
     status.frame=NSMakeRect(128,17,right-147,20);
     empty.frame=NSMakeRect(1,52,right-2,height-54);
@@ -354,9 +400,19 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
     [self changed];
     [_window makeFirstResponder:editor];
 }
+- (void)chooseInput:(NSMenuItem *)sender {
+    language.selectedSegment=sender.tag;
+    [self changeLanguage:sender];
+}
 - (void)changeLanguage:(id)sender {
+    if (language.selectedSegment==activeInput) return;
+    activeInput=language.selectedSegment;
+    for (NSMenuItem *item in [NSApp.mainMenu itemWithTitle:@"Input"].submenu.itemArray)
+        item.state=item.tag==language.selectedSegment?NSControlStateValueOn:NSControlStateValueOff;
+    for (NSInteger i=0;i<2;i++)
+        [language setImage:i==language.selectedSegment?[NSImage imageNamed:NSImageNameMenuOnStateTemplate]:nil forSegment:i];
     BOOL apple=language.selectedSegment==1;
-    placeholder.stringValue=apple?@"Paste AppleScript here…":@"Paste a command here…";
+    placeholder.stringValue=apple?@"Paste AppleScript source here…":@"Paste a Terminal command here…";
     emptyHint.stringValue=apple?@"Paste AppleScript or load the example.":@"Paste a command or load the example.";
     editor.accessibilityLabel=apple?@"AppleScript to analyze":@"Command to analyze";
     analyze.accessibilityLabel=apple?@"Analyze AppleScript":@"Analyze command";
@@ -395,7 +451,11 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
 - (void)inspect:(id)sender {
     if (!inspect.hidden && summary) [NSApp stopModalWithCode:2];
 }
-- (BOOL)windowShouldClose:(NSWindow *)sender { [self cancel:sender]; return NO; }
+- (BOOL)windowShouldClose:(NSWindow *)sender {
+    if (sender==aboutPanel) [self closeAbout:sender];
+    else [self cancel:sender];
+    return NO;
+}
 - (void)display:(NSAttributedString *)body {
     [reader.textStorage setAttributedString:body];
     [self layout];
@@ -614,6 +674,7 @@ int workspace_next(Receive receive, void *out) {
         NSModalResponse response;
         for (;;) {
             response=[NSApp runModalForWindow:workspace.window];
+            if (response==8) { [workspace runAbout]; continue; }
             if (response==5 || response==6) { [workspace saveReport:response==5]; continue; }
             if (response==4) { slackAction(nil); continue; }
             if (response!=3) break;
@@ -626,7 +687,6 @@ int workspace_next(Receive receive, void *out) {
         }
         if (response==2) return 2;
         [workspace clear:nil];
-        [workspace closeAbout];
         [workspace.window orderOut:nil];
         NSApp.mainMenu=nil;
         workspace=nil;
