@@ -1,6 +1,8 @@
 // Run in a logged-in macOS session. Only interacts with this process's windows.
 #import "../src/macos.m"
 #include <assert.h>
+int yopo_monitor_classify(const unsigned char *bytes,size_t len) { abort(); }
+
 #include <unistd.h>
 static NSString *const sample = @"echo “test”\n\nsecond line\n";
 static int received;
@@ -42,8 +44,9 @@ static BOOL fakeSlack(NSString *url, NSData *payload) {
 
 int main(void) {
     @autoreleasepool {
-        alarm(25);
+        alarm(40);
         startYopo();
+        NSPasteboard *privateBoard=[NSPasteboard pasteboardWithUniqueName];
         NSString *fixture=[@"https://hooks.slack.com/" stringByAppendingString:@"services/TTEST/BTEST/fake"];
         assert(validWebhook(fixture));
         assert(!validWebhook([fixture stringByAppendingString:@"?x=1"]));
@@ -74,6 +77,9 @@ int main(void) {
             [edit addItemWithTitle:@"Writing Tools" action:nil keyEquivalent:@""];
             [edit.delegate menuNeedsUpdate:edit];
             assert(edit.numberOfItems==4 && [edit indexOfItemWithTitle:@"Writing Tools"]<0);
+            YopoSession *session=[[YopoSession alloc] initWithSource:^NSPasteboard *{return privateBoard;} classifier:yopo_monitor_classify];
+            session.access=^YopoAccess(NSPasteboard *board){return YopoAllowed;};
+            [workspace installMonitor:session notifications:[YopoNotifications new] appMenu:NSApp.mainMenu.itemArray.firstObject.submenu];
             snapshot(@"inicio");
             [editor insertText:sample replacementRange:NSMakeRange(0,0)];
             assert(!NSApp.modalWindow && window.visible);
@@ -193,6 +199,22 @@ int main(void) {
             [workspace clear:nil];
             assert(!workspace.slackReport);
             assert(!workspace.sample.length && [[workspace valueForKey:@"inspect"] isHidden]);
+            ClipboardMonitor *controller=[workspace valueForKey:@"monitor"];
+            assert(controller.session.state==YopoOff);
+            schedule(^{ [NSApp stopModalWithCode:NSAlertSecondButtonReturn]; });
+            [controller confirmStart:nil];
+            assert(!controller.item && controller.session.state==YopoOff);
+            [controller activateSession];
+            assert(controller.item.visible && controller.session.state==YopoMonitoring);
+            snapshot(@"monitor-active");
+            [workspace.window performClose:nil];
+            assert(!workspace.window.visible && controller.item.visible);
+            [controller pause:nil];
+            assert(controller.session.state==YopoPaused);
+            [controller resume:nil];
+            assert(controller.session.state==YopoMonitoring);
+            [controller stop:nil];
+            assert(workspace.window.visible && !controller.item && workspace.inspecting);
             snapshot(@"compacto");
             NSSegmentedControl *language=[workspace valueForKey:@"language"];
             NSMenu *modes=[NSApp.mainMenu itemWithTitle:@"Input"].submenu;
@@ -229,5 +251,6 @@ int main(void) {
             [workspace.window performClose:nil];
         });
         assert(workspace_next(capture,NULL)==0 && received==1 && workspace_exit_code()==10);
+        [privateBoard releaseGlobally];
     }
 }

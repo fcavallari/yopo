@@ -26,6 +26,7 @@ static NSFont *font(CGFloat size, NSFontWeight weight) {
 
 @interface Action : NSButton
 @property BOOL accent;
+@property BOOL warning;
 @property BOOL primary;
 @end
 @implementation Action
@@ -38,7 +39,7 @@ static NSFont *font(CGFloat size, NSFontWeight weight) {
         [[NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:18 yRadius:18] fill];
     }
     NSDictionary *style=@{NSFontAttributeName:font(13,self.primary?NSFontWeightSemibold:NSFontWeightMedium),
-        NSForegroundColorAttributeName:rgb(self.primary?Surface:(active?Ink:(self.accent?Lime:Muted)))};
+        NSForegroundColorAttributeName:rgb(self.primary?Surface:(active?Ink:(self.warning?Amber:(self.accent?Lime:Muted))))};
     NSSize size=[self.title sizeWithAttributes:style];
     [self.title drawAtPoint:NSMakePoint(round((NSWidth(self.bounds)-size.width)/2),
         round((NSHeight(self.bounds)-size.height)/2)) withAttributes:style];
@@ -91,7 +92,7 @@ static NSScrollView *scrollText(NSView *parent, NSTextView *text) {
     return scroll;
 }
 
-@interface Workspace : NSObject <NSWindowDelegate,NSTextViewDelegate,NSMenuDelegate> {
+@interface Workspace : NSObject <NSApplicationDelegate,NSWindowDelegate,NSTextViewDelegate,NSMenuDelegate> {
     NSPanel *aboutPanel;
     Canvas *root,*source,*result,*empty;
     NSTextField *title,*intro,*safety,*status,*count,*placeholder,*emptyTitle,*emptyHint;
@@ -99,7 +100,8 @@ static NSScrollView *scrollText(NSView *parent, NSTextView *text) {
     CodecatcherMark *emblem;
     NSScrollView *input,*output;
     NSTextView *editor,*reader;
-    Action *aboutButton,*example,*clear,*analyze,*exportButton,*inspect,*share;
+    ClipboardMonitor *monitor;
+    Action *monitorButton,*aboutButton,*example,*clear,*analyze,*exportButton,*inspect,*share;
     NSDictionary *analysis;
     NSMutableArray<NSDictionary *> *entries;
     NSSegmentedControl *tabs,*language;
@@ -287,6 +289,12 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
         item.tag=i;
         item.target=self;
     }
+    if (monitorNotifications) {
+        YopoSession *session=[[YopoSession alloc] initWithSource:^NSPasteboard *{
+            return NSPasteboard.generalPasteboard;
+        } classifier:yopo_monitor_classify];
+        [self installMonitor:session notifications:monitorNotifications appMenu:app.submenu];
+    }
     NSApp.mainMenu = bar;
 
     _window.delegate=self;
@@ -302,6 +310,55 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
         if (action!=@selector(cut:) && action!=@selector(copy:) &&
             action!=@selector(paste:) && action!=@selector(selectAll:)) [menu removeItem:item];
     }
+}
+- (void)endMonitoring { [monitor shutdown]; }
+- (void)showMonitor:(id)sender { [monitor showMenu:monitorButton]; }
+- (void)openEditor {
+    if (_window.miniaturized) [_window deminiaturize:nil];
+    [_window makeKeyAndOrderFront:nil];
+    if (@available(macOS 14.0,*)) [NSApp activate];
+    else [NSApp activateIgnoringOtherApps:YES];
+}
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)app hasVisibleWindows:(BOOL)visible {
+    if (!visible) [self openEditor];
+    return YES;
+}
+- (void)applicationWillTerminate:(NSNotification *)notification { [monitor shutdown]; }
+- (void)installMonitor:(YopoSession *)session notifications:(YopoNotifications *)notifications appMenu:(NSMenu *)appMenu {
+    monitor=[[ClipboardMonitor alloc] initWithSession:session notifications:notifications];
+    monitorButton=[self button:@"Clipboard Monitor · Off" parent:root action:@selector(showMonitor:)];
+    NSMenuItem *entry=[appMenu insertItemWithTitle:@"Clipboard Monitor" action:nil keyEquivalent:@"" atIndex:2];
+    entry.submenu=monitor.menu;
+    __weak Workspace *weak=self;
+    monitor.updateHeader=^(NSString *state,BOOL alert){
+        Workspace *owner=weak;
+        if (!owner) return;
+        Action *button=owner->monitorButton;
+        button.title=alert?[state stringByAppendingString:@" · Review ▾"]:[NSString stringWithFormat:@"Clipboard · %@ ▾",state];
+        if (owner->monitor.session.state==YopoOff) button.title=@"Clipboard Monitor · Off";
+        button.accent=owner->monitor.session.state==YopoMonitoring;
+        button.warning=alert || owner->monitor.session.state==YopoNeedsAccess;
+        button.accessibilityLabel=[@"Clipboard Monitor · " stringByAppendingString:state];
+        button.toolTip=alert?@"Review in Yopo":@"Clipboard Monitor controls";
+        button.needsDisplay=YES;
+        NSAccessibilityPostNotification(button,NSAccessibilityValueChangedNotification);
+    };
+    monitor.openEditor=^{ [weak openEditor]; };
+    monitor.quitApp=^{ [weak cancel:nil]; };
+    monitor.hasDraft=^BOOL{ return weak.sample.length>0; };
+    monitor.revision=^NSUInteger{ return weak.revision; };
+    monitor.loadEditor=^(NSString *text, BOOL script){
+        Workspace *owner=weak;
+        if (!owner) return;
+        owner->language.selectedSegment=script?1:0;
+        [owner changeLanguage:nil];
+        owner->editor.string=text;
+        [owner changed];
+        [owner openEditor];
+        [owner.window makeFirstResponder:owner->editor];
+    };
+    [monitor refresh];
+    [self layout];
 }
 - (void)closeAbout:(id)sender {
     if (aboutPanel && NSApp.modalWindow==aboutPanel) [NSApp stopModal];
@@ -353,6 +410,7 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
     dot.frame=NSMakeRect(w-40-ceil(safety.intrinsicContentSize.width),20,7,7);
     topLine.frame=NSMakeRect(0,46,w,1);
     title.frame=NSMakeRect(23,66,w-290,35);
+    monitorButton.frame=NSMakeRect(w-371,77,250,32);
     aboutButton.frame=NSMakeRect(w-124,77,110,32);
     language.frame=NSMakeRect(14,47,left-28,36);
     intro.frame=NSMakeRect(24,102,w-48,23);
@@ -471,6 +529,7 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
 }
 - (BOOL)windowShouldClose:(NSWindow *)sender {
     if (sender==aboutPanel) [self closeAbout:sender];
+    else if (monitor.session.state!=YopoOff) [sender orderOut:nil];
     else [self cancel:sender];
     return NO;
 }
@@ -704,8 +763,12 @@ void workspace_finish_inspection(uint64_t revision,const char *text,const char *
 int workspace_next(Receive receive, void *out) {
     @autoreleasepool {
         if (!workspace) {
+            [NSApplication sharedApplication];
+            if ([NSBundle.mainBundle.bundlePath.pathExtension isEqualToString:@"app"])
+                monitorNotifications=[YopoNotifications new];
             startYopo();
             workspace=[Workspace new];
+            NSApp.delegate=workspace;
             workspace.reportCode=130;
             [workspace.window makeKeyAndOrderFront:nil];
             if (@available(macOS 14.0, *)) [NSApp activate];
@@ -719,6 +782,8 @@ int workspace_next(Receive receive, void *out) {
             return (int)response;
         }
         if (response==2) return 2;
+        [workspace endMonitoring];
+        NSApp.delegate=nil;
         exitCode=workspace.reportCode;
         [workspace clear:nil];
         [workspace.window orderOut:nil];

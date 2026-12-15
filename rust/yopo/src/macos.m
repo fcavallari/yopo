@@ -19,6 +19,8 @@ bool read_clipboard(Receive receive, void *out, bool fixture) {
 }
 
 #import "icon.h"
+#import "monitor.h"
+static YopoNotifications *monitorNotifications;
 
 static void startYopo(void) {
     [NSApplication sharedApplication];

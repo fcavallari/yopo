@@ -17,15 +17,6 @@ unsafe extern "C" {
     fn workspace_report(text: *const c_char, details: *const c_char, inspect: bool, code: i32);
 }
 
-// The native worker owns the immutable bytes throughout this synchronous call.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn yopo_monitor_classify(bytes: *const u8, len: usize) -> i32 {
-    if bytes.is_null() || len == 0 || len > LIMIT {
-        return 0;
-    }
-    yopo_rs::monitor_classify(unsafe { std::slice::from_raw_parts(bytes, len) })
-}
-
 // AppKit calls this synchronously while its NSData and the caller's Vec are live.
 unsafe extern "C" fn receive(data: *const u8, len: usize, out: *mut std::ffi::c_void) {
     if len > LIMIT || len == 0 {

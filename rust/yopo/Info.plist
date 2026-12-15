@@ -8,6 +8,6 @@
   <key>CFBundleExecutable</key><string>yopo-rs</string>
   <key>CFBundleIconFile</key><string>Yopo.icns</string>
   <key>CFBundleName</key><string>Yopo</string>
-  <key>CFBundleVersion</key><string>3</string>
-  <key>CFBundleShortVersionString</key><string>0.3.0</string>
+  <key>CFBundleVersion</key><string>4</string>
+  <key>CFBundleShortVersionString</key><string>0.4.0</string>
 </dict></plist>

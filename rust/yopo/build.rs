@@ -8,6 +8,11 @@ fn main() {
     println!("cargo:rustc-link-lib=framework=QuartzCore");
     println!("cargo:rerun-if-changed=src/icon.h");
     println!("cargo:rerun-if-changed=src/slack.h");
+    for header in ["monitor.h", "monitor_session.h", "monitor_notifications.h"] {
+        println!("cargo:rerun-if-changed=src/{header}");
+    }
+    println!("cargo:rustc-link-lib=framework=UserNotifications");
+    println!("cargo:rustc-link-lib=framework=UniformTypeIdentifiers");
     cc::Build::new()
         .file("src/macos.m")
         .flag("-fobjc-arc")

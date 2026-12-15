@@ -34,26 +34,23 @@ fn language(input: &str) -> Option<Language> {
         let Some(first) = words.next() else { continue };
         let second = words.next().unwrap_or_default();
         let third = words.next().unwrap_or_default();
-        if matches!(
-            (
-                first.to_ascii_lowercase().as_str(),
-                second.to_ascii_lowercase().as_str(),
-                third.to_ascii_lowercase().as_str()
-            ),
-            ("do", "shell", "script")
-                | ("set", _, "to")
-                | ("return", "do", "shell")
-                | ("display", "dialog", _)
-                | ("run", "script", _)
-                | ("tell", "application", _)
-        ) {
+        let starts = |verb: &str, noun: &str| {
+            first.eq_ignore_ascii_case(verb) && second.eq_ignore_ascii_case(noun)
+        };
+        if (starts("do", "shell") && third.eq_ignore_ascii_case("script"))
+            || (first.eq_ignore_ascii_case("set") && third.eq_ignore_ascii_case("to"))
+            || (starts("return", "do") && third.eq_ignore_ascii_case("shell"))
+            || starts("display", "dialog")
+            || starts("run", "script")
+            || starts("tell", "application")
+        {
             return Some(Language::AppleScript);
         }
         if line.contains(['|', ';', '&', '`'])
             || line.contains("$(")
             || first.contains('=')
             || matches!(
-                first.rsplit('/').next().unwrap_or_default(),
+                super::basename(first),
                 "curl"
                     | "wget"
                     | "git"
@@ -124,4 +121,13 @@ fn classify(bytes: &[u8]) -> Alert {
 /// Return the native alert category, or zero when no alert should be shown.
 pub fn monitor_classify(bytes: &[u8]) -> i32 {
     classify(bytes) as i32
+}
+
+// AppKit keeps the buffer alive for this synchronous call.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn yopo_monitor_classify(bytes: *const u8, len: usize) -> i32 {
+    if bytes.is_null() || len == 0 || len > super::LIMIT {
+        return 0;
+    }
+    monitor_classify(unsafe { std::slice::from_raw_parts(bytes, len) })
 }

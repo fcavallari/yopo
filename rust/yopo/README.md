@@ -31,7 +31,7 @@ open target/release/Yopo.app
 
 You can also double-click `target/release/Yopo.app` in Finder to launch Yopo with its own Dock icon, without opening Terminal. The standalone CLI remains at `target/release/yopo-rs`.
 
-### Prepare the 0.3.0 distribution ZIP
+### Prepare the 0.4.0 distribution ZIP
 
 This build uses a local ad hoc signature and needs no paid Apple Developer account. Install `cargo-audit`, then package the app.
 
@@ -40,7 +40,7 @@ cargo install cargo-audit --locked
 sh build-release.sh
 ~~~
 
-The script checks formatting, Clippy, tests, RustSec advisories and version consistency. It builds and signs the Apple Silicon app, verifies that App Sandbox is active at startup and prints the SHA-256 of `target/release/Yopo-0.3.0-macos-arm64.zip`. Publish the checksum with the ZIP so people can verify the file they downloaded.
+The script checks formatting, Clippy, tests, RustSec advisories and version consistency. It builds and signs the Apple Silicon app, verifies that App Sandbox is active at startup and prints the SHA-256 of `target/release/Yopo-0.4.0-macos-arm64.zip`. Publish the checksum with the ZIP so people can verify the file they downloaded.
 
 The ZIP is **not notarized**. macOS may block its first launch because it cannot verify the developer. After checking the published checksum and source, users who choose to run it can use **System Settings → Privacy & Security → Open Anyway** for this app, as described in [Apple's guidance](https://support.apple.com/en-us/102445). Do not disable Gatekeeper globally or remove quarantine attributes to open it.
 
@@ -56,7 +56,7 @@ The static evaluator supports simple assignments, parentheses, concatenation, ch
 
 ### Reviewing results
 
-**Result** shows the verdict, recommendation and findings by line. The sample stays visible next to the report. Editing it hides the previous result and disables the previous inspection. Click **Clear** to remove it from the window. Closing the window returns the last analysis code, or 130 if you never ran a check.
+**Result** shows the verdict, recommendation and findings by line. The sample stays visible next to the report. Editing it hides the previous result and disables the previous inspection. Click **Clear** to remove it from the window. With monitoring off, closing the window returns the last analysis code, or 130 if you never ran a check.
 
 To check the current clipboard once, type the command below. Copying it would replace the text you want to check.
 
@@ -64,7 +64,7 @@ To check the current clipboard once, type the command below. Copying it would re
 ./target/release/yopo-rs --clipboard
 ~~~
 
-Clipboard contents can include personal information. macOS may ask for permission. If access fails, use the window instead. Yopo does not monitor clipboard changes, modify the general clipboard, keep a history or echo the sample in the default report. The initial check runs offline. Clipboard mode writes to stderr. Neither mode accepts a sample as a command-line argument.
+Clipboard contents can include personal information. macOS may ask for permission. If access fails, use the window instead. The CLI never starts monitoring, modifies the general clipboard, keeps a history or echoes the sample in the default report. The initial check runs offline. Clipboard mode writes to stderr. Neither mode accepts a sample as a command-line argument.
 
 | Exit code | Meaning |
 | --- | --- |
@@ -73,6 +73,24 @@ Clipboard contents can include personal information. macOS may ask for permissio
 | 11 | High risk |
 | 2 | Invalid usage or input not analyzed |
 | 130 | Window closed before analysis |
+
+## Clipboard Monitor
+
+Available in **Yopo.app** built from the 0.4.0 source on macOS 15.4 or later. The 0.3.0 download and the standalone CLI do not include the menu bar controls. Every launch starts with monitoring off, even if macOS remembers a permission.
+
+1. Click **Clipboard Monitor · Off** or choose **Yopo → Clipboard Monitor → Start monitoring…**. Read the privacy notice. Cancel leaves monitoring off.
+2. If you see **Access needed**, check the clipboard permission for Yopo in System Settings. Continuous checks require **Always Allow**. If Yopo is missing, choose **Test access** and copy a harmless phrase within 30 seconds. This requests access for one new copy and discards the text. Use **Retry** after changing the setting. You can keep automatic access disabled and paste manually.
+3. The green dreamcatcher in the menu bar indicates activity. **Pause monitoring** suspends reads. **Resume monitoring** skips the current copy. Sleep and switching away from the user session pause monitoring. Closing the window keeps the session in the menu bar. **Open Yopo** returns to the editor. **Stop monitoring** removes the indicator. **Quit Yopo** ends the process.
+4. **Suspicious** and **High risk** appear in the menu. Choose **Enable notifications…** for optional high-risk banners. If notifications are unavailable, the menu still works. Banners contain fixed text only and are limited to one every ten seconds.
+5. **Review in Yopo** shows the risk without reading the clipboard again. **Load current copy** explicitly rereads the same copy into the editor. Confirm before replacing an existing draft. You can then analyze it manually. A new copy, pause, stop or 60-second timeout invalidates the alert.
+
+### Privacy and timing
+
+The monitor checks for changes roughly twice a second. It skips the initial clipboard, multiple items, recognized file and image types, and common concealed, transient or autogenerated markers. Those markers are optional. **Other apps can copy passwords or private messages as ordinary text.** Yopo may read these before deciding whether they look like code. The analyzer accepts plain UTF-8 text up to 256 KiB. A provider can supply more data before that limit is checked.
+
+The automatic path has no clipboard history, sample logging, uploads, Slack reports, URL requests or command execution. Only the current alert category and short-lived identifiers remain for review. A system notification may remain after a crash until the next launch. Manually loading a sample makes it visible in the editor. Remote inspection and reporting still require separate confirmation.
+
+Fast copies may be skipped. An alert may arrive after you paste. Inconclusive results and unrecognized syntax are silent. Yopo cannot prevent a paste or certify that a command is safe.
 
 ## Understand the findings
 
@@ -143,3 +161,16 @@ sh tests/build-window.sh
 ~~~
 
 The window test uses a simulated Slack transport. To also test Keychain access, run `YOPO_TEST_KEYCHAIN=1 ./target/window-test`. It creates and deletes a synthetic entry under a random account without reading the configured webhook.
+
+### Clipboard Monitor tests
+
+Run these checks in a graphical macOS session. They use a uniquely named pasteboard, a simulated notification sink and a temporary real status item. The benchmark measures 100 synthetic 4 KiB copies through the Rust classifier to the menu update. The idle test runs the poller for ten minutes.
+
+~~~sh
+sh tests/build-monitor.sh
+target/monitor-test
+target/monitor-test --benchmark
+target/monitor-idle
+~~~
+
+Before release, use an isolated macOS test account with synthetic clipboard data. Check the packaged app with Ask, Always Allow, denial and revocation. Exercise notification delivery and denial, a stale notification after relaunch, user switching, sleep, a crowded menu bar, light and dark appearance, and VoiceOver. Confirm that Stop remains available during manual inspection. Check idle CPU and memory growth across repeated bursts. The target is below 1% of one core at idle and below 1.5 seconds at p95 for the menu update.
