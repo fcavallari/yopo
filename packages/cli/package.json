@@ -1,1 +1,0 @@
-{"name":"@yopo/cli","version":"0.1.0","type":"module","bin":{"yopo":"./dist/main.js"},"dependencies":{"@yopo/engine":"*"},"scripts":{"test":"tsx --test test/*.test.ts"}}
