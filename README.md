@@ -1,20 +1,28 @@
 # Yopo · Codecatcher
 
-O Yopo é um app para macOS e uma CLI em Rust para revisar comandos de shell e AppleScript antes de executá-los. A análise inicial é local e não executa o código recebido. A inspeção HTTPS de um script exige App Sandbox e confirmação explícita do destino.
+Yopo is a native macOS app and command-line tool built in Rust. It helps you review shell commands and deobfuscate AppleScript before you run them. The initial analysis works offline and never executes the code you provide.
 
-**[Baixar o Yopo 0.3.0 para Apple Silicon](https://github.com/fcavallari/yopo/releases/download/v0.3.0/Yopo-0.3.0-macos-arm64.zip)** · [Notas da versão e SHA-256](https://github.com/fcavallari/yopo/releases/tag/v0.3.0)
+**[Download Yopo 0.3.0 for Apple Silicon](https://github.com/fcavallari/yopo/releases/download/v0.3.0/Yopo-0.3.0-macos-arm64.zip)** · [Release notes and SHA-256 checksum](https://github.com/fcavallari/yopo/releases/tag/v0.3.0)
 
-Extraia o ZIP e mova `Yopo.app` para Aplicativos. O app tem assinatura local e ainda não passou pela notarização da Apple. O macOS pode bloquear a abertura.
+Extract the ZIP and move `Yopo.app` to Applications. The app has an ad hoc signature and has not been notarized by Apple. macOS may block it from opening.
 
-## Conferir um comando
+## Check a command before you paste it into Terminal
 
-Escolha **Shell command** ou **AppleScript**, cole o texto e revise o resultado antes de usá-lo. A versão 0.3.0 oferece leitura do clipboard sob demanda. A CLI também aceita `--clipboard` para uma única leitura.
+Choose **Shell command** or **AppleScript**, paste the text into Yopo, and review the findings. If you choose to inspect a remote script over HTTPS, Yopo requires App Sandbox and asks you to confirm the destination before downloading it.
 
-No app 0.4.0 compilado a partir do código, o [Clipboard Monitor](rust/yopo/README.md#clipboard-monitor) é opcional e começa desligado. No macOS 15.4 ou posterior, use **Yopo → Clipboard Monitor → Start monitoring…** para iniciar uma sessão. Fechar a janela mantém a sessão na barra de menus. Para encerrá-la, escolha **Stop monitoring** ou **Quit Yopo**. O monitor não bloqueia colagens. Ele pode ler texto sensível e o aviso pode chegar depois da colagem.
+In **0.3.0**, Yopo reads the clipboard only on request. The CLI accepts `--clipboard` for a single read.
 
-## Compilar no macOS
+### Optional Clipboard Monitor in 0.4.0
 
-Com Rust estável e Xcode Command Line Tools instalados, execute a partir da raiz do repositório.
+[Build from source](#build-on-macos) to try the [Clipboard Monitor](rust/yopo/README.md#clipboard-monitor) on macOS 15.4 or later. Monitoring starts off every time you launch Yopo.
+
+Choose **Yopo → Clipboard Monitor → Start monitoring…** to begin a session. Closing the window keeps the monitor active in the menu bar. Choose **Stop monitoring** or **Quit Yopo** to end the session.
+
+The monitor can read sensitive text. It cannot block a paste, and a warning may arrive after you paste.
+
+## Build on macOS
+
+Install stable Rust and the Xcode Command Line Tools, then run these commands from the repository root.
 
 ```sh
 cd rust/yopo
@@ -22,14 +30,14 @@ sh build-local.sh
 open target/release/Yopo.app
 ```
 
-Consulte o [guia do app e da CLI](rust/yopo/README.md) para instruções de uso, testes e distribuição. A interface e os relatórios estão em inglês.
+See the [app and CLI guide](rust/yopo/README.md) for usage, testing, and distribution instructions. The interface and reports are in English.
 
-A versão web está pausada. A [página do projeto](https://fcavallari.github.io/yopo/) oferece o download do app e é publicada pela [branch gh-pages](https://github.com/fcavallari/yopo/tree/gh-pages).
+The web analyzer is paused. The [project website](https://fcavallari.github.io/yopo/) hosts the app download page and is published from the [gh-pages branch](https://github.com/fcavallari/yopo/tree/gh-pages).
 
-## Por que Yopo?
+## Why Yopo?
 
-Yopo é o nome de um preparado feito com sementes da árvore *Anadenanthera peregrina*. Alguns povos indígenas da bacia do Orinoco o utilizam em [rituais ligados a experiências visionárias](https://pubmed.ncbi.nlm.nih.gov/17610173/). A ideia de enxergar além da primeira impressão inspirou o nome do projeto, que também forma o acrônimo *You Outfox Pesky Obfuscators*.
+Yopo takes its name from a preparation made from the seeds of *Anadenanthera peregrina*. Some Indigenous communities in the Orinoco basin use it in [visionary rituals](https://pubmed.ncbi.nlm.nih.gov/17610173/). The idea of seeing beyond a first impression inspired the name. It also spells out *You Outfox Pesky Obfuscators*.
 
-O ícone do app para macOS veio de outra inspiração, o filtro dos sonhos. No nosso desenho, fios se cruzam e viram trilhas de circuito. Foi daí que surgiu **Codecatcher**. Antes de colar um comando no Terminal, você pode colocá-lo nessa trama e ver o que ele esconde. Letras soltas e números, por exemplo, podem formar uma instrução para baixar um arquivo.
+The app icon draws on a separate image, a dreamcatcher woven from circuit traces. That gave us **Codecatcher**. A line of AppleScript might look like a handful of letters and numbers until you see the command they spell out.
 
 *See through the illusion. Catch the code.*
