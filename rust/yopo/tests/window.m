@@ -15,6 +15,7 @@ static void captureExample(const unsigned char *bytes, size_t len, void *out) {
 static void schedule(void (^action)(void)) {
     NSTimer *timer = [NSTimer timerWithTimeInterval:0.3 repeats:NO block:^(NSTimer *timer){ action(); }];
     [NSRunLoop.mainRunLoop addTimer:timer forMode:NSModalPanelRunLoopMode];
+    [NSRunLoop.mainRunLoop addTimer:timer forMode:NSDefaultRunLoopMode];
 }
 
 static void snapshot(NSString *name) {
@@ -64,7 +65,7 @@ int main(void) {
         assert(collect("abc", 1, 3, &limited) == 3);
         assert(collect("de", 1, 2, &limited) == 0 && limited.size == 3);
         schedule(^{
-            NSWindow *window = NSApp.modalWindow;
+            NSWindow *window = workspace.window;
             NSTextView *editor = (NSTextView *)window.firstResponder;
             assert([editor isKindOfClass:NSTextView.class] && !editor.string.length);
             assert(!editor.richText && !editor.allowsUndo && !window.restorable);
@@ -75,7 +76,7 @@ int main(void) {
             assert(edit.numberOfItems==4 && [edit indexOfItemWithTitle:@"Writing Tools"]<0);
             snapshot(@"inicio");
             [editor insertText:sample replacementRange:NSMakeRange(0,0)];
-            assert(NSApp.modalWindow == window);
+            assert(!NSApp.modalWindow && window.visible);
             [(Workspace *)window.delegate analyze:nil];
         });
         assert(workspace_next(capture,NULL)==1 && received==1);
@@ -115,7 +116,7 @@ int main(void) {
         schedule(^{[NSApp stopModalWithCode:NSAlertSecondButtonReturn];});
         assert(sendReviewedReport(fixture,report,fakeSlack) && posts==1);
         void (^resumeReport)(void)=^{
-            assert(NSApp.modalWindow==workspace.window && [workspace.slackReport isEqual:report]);
+            assert(!NSApp.modalWindow && workspace.window.visible && [workspace.slackReport isEqual:report]);
             assert([workspace.sample containsString:@"base64"]);
             snapshot(@"resultado");
             tabs.selectedSegment=1; [workspace selectTab:nil];
@@ -144,6 +145,8 @@ int main(void) {
             NSInteger index=[appMenu indexOfItemWithTitle:@"About Yopo"];
             [appMenu update];
             assert(index>=0 && [appMenu itemAtIndex:index].enabled);
+            assert([appMenu itemWithTitle:@"Slack Settings…"].enabled);
+            assert([appMenu itemWithTitle:@"Quit Yopo"].enabled);
             schedule(^{
                 NSPanel *panel=[workspace valueForKey:@"aboutPanel"];
                 assert(NSApp.modalWindow==panel && panel.visible && [panel.title isEqualToString:@"About Yopo"]);
@@ -158,7 +161,7 @@ int main(void) {
                 assert(signature && done);
                 snapshot(@"about");
                 schedule(^{
-                    assert(NSApp.modalWindow==workspace.window && !panel.visible);
+                    assert(!NSApp.modalWindow && workspace.window.visible && !panel.visible);
                     schedule(^{
                         assert(NSApp.modalWindow==panel && panel.visible);
                         schedule(resumeReport);
@@ -182,7 +185,10 @@ int main(void) {
         assert(!confirm_inspection("https://get.invalid/script"));
         schedule(^{[NSApp stopModalWithCode:NSAlertSecondButtonReturn];});
         assert(confirm_inspection("https://get.invalid/script"));
+        uint64_t revision=workspace_begin_inspection();
+        assert(workspace.inspecting && ![[workspace valueForKey:@"share"] isEnabled]);
         schedule(^{
+            assert(workspace.inspecting && !NSApp.modalWindow);
             [workspace.window setContentSize:NSMakeSize(780,480)];
             [workspace clear:nil];
             assert(!workspace.slackReport);
@@ -201,6 +207,9 @@ int main(void) {
         });
         assert(workspace_next(captureExample,NULL)==7);
         workspace_report("Suspicious\nLine 3 · Shell argument","{\"decoded\":\"set verb to \\\"echo\\\"\\nset wordsList to {\\\"Hello\\\", \\\"Yopo\\\"}\\ndo shell script \\\"echo Yopo\\\"\"}",false,10);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
+            workspace_finish_inspection(revision,"High risk\nStale report",NULL,11);
+        });
         assert(tabs.segmentCount==5);
         tabs.selectedSegment=4;
         [workspace selectTab:nil];
@@ -208,6 +217,8 @@ int main(void) {
         snapshot(@"apple");
         schedule(^{
             NSSegmentedControl *language=[workspace valueForKey:@"language"];
+            assert(!workspace.inspecting && workspace.reportCode==10);
+            assert([[workspace valueForKey:@"share"] isEnabled] && [reader.string containsString:@"echo Yopo"]);
             [language sendAction:language.action to:language.target];
             assert(!tabs.hidden && workspace.slackReport);
             language.selectedSegment=0;
@@ -217,6 +228,6 @@ int main(void) {
             [workspace clear:nil];
             [workspace.window performClose:nil];
         });
-        assert(workspace_next(capture,NULL)==0 && received==1);
+        assert(workspace_next(capture,NULL)==0 && received==1 && workspace_exit_code()==10);
     }
 }
