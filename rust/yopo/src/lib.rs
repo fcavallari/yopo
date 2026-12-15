@@ -1,6 +1,8 @@
 pub use report::escaped as preview_text;
 mod applescript;
 mod explain;
+mod monitor;
+pub use monitor::monitor_classify;
 pub mod remote;
 mod report;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -36,6 +38,14 @@ impl std::fmt::Debug for Report {
             .finish_non_exhaustive()
     }
 }
+enum Verdict {
+    Invalid,
+    HighRisk,
+    Inconclusive,
+    Suspicious,
+    Clear,
+}
+
 impl Report {
     pub fn code(&self) -> i32 {
         if self.invalid {
@@ -48,13 +58,29 @@ impl Report {
                 .unwrap_or_default()
         }
     }
-    fn verdict(&self) -> (&'static str, &'static str) {
+    fn classification(&self) -> Verdict {
         match self.code() {
-            2 => (
+            2 => Verdict::Invalid,
+            11 => Verdict::HighRisk,
+            10 if self
+                .findings
+                .iter()
+                .all(|f| f.level == 0 || f.id == "partial") =>
+            {
+                Verdict::Inconclusive
+            }
+            10 => Verdict::Suspicious,
+            _ => Verdict::Clear,
+        }
+    }
+
+    fn verdict(&self) -> (&'static str, &'static str) {
+        match self.classification() {
+            Verdict::Invalid => (
                 "Not analyzed",
                 "Enter up to 256 KiB of nonempty text without null bytes.",
             ),
-            11 => (
+            Verdict::HighRisk => (
                 "High risk",
                 if self.decoded.is_some() {
                     "Do not run this script. Contact your security team."
@@ -62,21 +88,15 @@ impl Report {
                     "Do not run this command. Contact your security team."
                 },
             ),
-            10 if self
-                .findings
-                .iter()
-                .all(|f| f.level == 0 || f.id == "partial") =>
-            {
-                (
-                    "Inconclusive",
-                    if self.decoded.is_some() {
-                        "Review unresolved statements before running this script."
-                    } else {
-                        "Do not run this command until you understand the parts Yopo could not analyze."
-                    },
-                )
-            }
-            10 => (
+            Verdict::Inconclusive => (
+                "Inconclusive",
+                if self.decoded.is_some() {
+                    "Review unresolved statements before running this script."
+                } else {
+                    "Do not run this command until you understand the parts Yopo could not analyze."
+                },
+            ),
+            Verdict::Suspicious => (
                 "Suspicious",
                 if self.decoded.is_some() {
                     "Verify the source and purpose before running this script."
@@ -84,7 +104,7 @@ impl Report {
                     "Verify the source and purpose before running this command."
                 },
             ),
-            _ => (
+            Verdict::Clear => (
                 "No warning signs found",
                 "This check is limited and cannot guarantee safety.",
             ),
