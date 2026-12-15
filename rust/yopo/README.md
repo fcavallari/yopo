@@ -33,7 +33,7 @@ You can also double-click `target/release/Yopo.app` in Finder to launch Yopo wit
 
 ### Prepare the 0.4.0 distribution ZIP
 
-This build uses a local ad hoc signature and needs no paid Apple Developer account. Install `cargo-audit`, then package the app.
+This build uses a local ad hoc signature and needs no paid Apple Developer account. Use Python 3 and install `cargo-audit`, then package the app.
 
 ~~~sh
 cargo install cargo-audit --locked
@@ -174,3 +174,16 @@ target/monitor-idle
 ~~~
 
 Before release, use an isolated macOS test account with synthetic clipboard data. Check the packaged app with Ask, Always Allow, denial and revocation. Exercise notification delivery and denial, a stale notification after relaunch, user switching, sleep, a crowded menu bar, light and dark appearance, and VoiceOver. Confirm that Stop remains available during manual inspection. Check idle CPU and memory growth across repeated bursts. The target is below 1% of one core at idle and below 1.5 seconds at p95 for the menu update.
+
+## License and distribution
+
+Yopo is licensed under the [Apache License, Version 2.0](../../LICENSE). Builds from this source include [LICENSE](../../LICENSE), [NOTICE](../../NOTICE), and [THIRD_PARTY_NOTICES](../../THIRD_PARTY_NOTICES) in `Yopo.app/Contents/Resources/`. Include these documents when distributing the standalone CLI.
+
+After changing dependencies, review upstream license and attribution files, including notices for bundled code. From `rust/yopo`, regenerate the notices and review the diff before committing.
+
+~~~sh
+python3 generate-notices.py > target-notices.txt && mv target-notices.txt ../../THIRD_PARTY_NOTICES
+git diff -- ../../THIRD_PARTY_NOTICES
+~~~
+
+The generator selects MIT where available and groups identical texts. The Tree-sitter crate omits its repository's MIT license. When upgrading it, verify the upstream license at the revision recorded in the crate's `.cargo_vcs_info.json` and update the versioned file under `licenses/`. The release script checks the generated notices and verifies all three documents inside the signed app in the ZIP.

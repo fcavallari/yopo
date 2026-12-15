@@ -368,7 +368,7 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
 }
 - (void)runAbout {
     if (!aboutPanel) {
-        NSRect frame=NSMakeRect(0,0,436,416);
+        NSRect frame=NSMakeRect(0,0,436,440);
         aboutPanel=[[NSPanel alloc] initWithContentRect:frame
             styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable
             backing:NSBackingStoreBuffered defer:NO];
@@ -389,9 +389,10 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
         aboutLabel(page,@"See through the illusion. Catch the code.",188,17,NSFontWeightSemibold,Lime);
         aboutLabel(page,@"Yopo takes its name from a preparation used in visionary rituals in the Orinoco basin. A dreamcatcher woven from circuit traces inspired Codecatcher, a place to see what a command hides before you run it.",229,14,NSFontWeightRegular,Ink);
         aboutLabel(page,version?[NSString stringWithFormat:@"Version %@",version]:@"Yopo for macOS",337,12,NSFontWeightRegular,Muted);
+        aboutLabel(page,@"© 2026 Fioravante Souza  ·  Apache License 2.0",358,12,NSFontWeightRegular,Muted);
         Action *done=[self button:@"Done" parent:page action:@selector(closeAbout:)];
         done.primary=YES;
-        done.frame=NSMakeRect(164,366,108,34);
+        done.frame=NSMakeRect(164,390,108,34);
         done.keyEquivalent=@"\r";
     }
     [aboutPanel setFrameOrigin:NSMakePoint(round(NSMidX(_window.frame)-NSWidth(aboutPanel.frame)/2),

@@ -18,6 +18,12 @@ package_version=$(cargo pkgid | sed 's/.*#//; s/^.*@//')
     exit 1
 }
 
+mkdir -p target
+python3 generate-notices.py > target/THIRD_PARTY_NOTICES
+cmp ../../THIRD_PARTY_NOTICES target/THIRD_PARTY_NOTICES || {
+    echo "Review dependency changes and regenerate THIRD_PARTY_NOTICES." >&2
+    exit 1
+}
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
@@ -38,5 +44,8 @@ codesign -dv "$app" 2>&1 | grep -q 'Signature=adhoc' || {
 archive="target/release/Yopo-$version-macos-arm64.zip"
 ditto -c -k --keepParent "$app" "$archive"
 unzip -tq "$archive" >/dev/null
+for document in LICENSE NOTICE THIRD_PARTY_NOTICES; do
+    unzip -p "$archive" "Yopo.app/Contents/Resources/$document" | cmp "../../$document" -
+done
 shasum -a 256 "$archive"
 echo "Ad hoc signed and sandboxed. This ZIP is not notarized; macOS may require Open Anyway."

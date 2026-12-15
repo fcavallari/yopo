@@ -8,6 +8,7 @@
   <key>CFBundleExecutable</key><string>yopo-rs</string>
   <key>CFBundleIconFile</key><string>Yopo.icns</string>
   <key>CFBundleName</key><string>Yopo</string>
+  <key>NSHumanReadableCopyright</key><string>Copyright © 2026 Fioravante Souza</string>
   <key>CFBundleVersion</key><string>4</string>
   <key>CFBundleShortVersionString</key><string>0.4.0</string>
 </dict></plist>
