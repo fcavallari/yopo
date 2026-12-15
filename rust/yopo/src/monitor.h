@@ -1,7 +1,9 @@
 // Session UI. All actions and callbacks below run on the AppKit thread.
 #import "monitor_session.h"
 #import "monitor_notifications.h"
-#import "icon.h"
+#import "monitor_popup.h"
+
+typedef NS_ENUM(NSInteger,YopoAlertStyle) { YopoPopups, YopoBanners, YopoMenuOnly };
 
 extern int yopo_monitor_classify(const unsigned char *,size_t);
 
@@ -9,6 +11,7 @@ extern int yopo_monitor_classify(const unsigned char *,size_t);
 @property(nonatomic,readonly) YopoSession *session;
 @property(nonatomic,readonly) NSStatusItem *item;
 @property(nonatomic,readonly) NSMenu *menu;
+@property(nonatomic,readonly) YopoWarningPanel *popup;
 @property(nonatomic,copy) void (^updateHeader)(NSString *,BOOL);
 @property(nonatomic,copy) void (^openEditor)(void);
 @property(nonatomic,copy) void (^quitApp)(void);
@@ -24,7 +27,7 @@ extern int yopo_monitor_classify(const unsigned char *,size_t);
     YopoNotifications *_notifications;
     NSString *_shown;
     NSTimeInterval _nextBanner;
-    BOOL _banners;
+    YopoAlertStyle _style;
     BOOL _requesting;
     NSUInteger _activation;
 }
@@ -90,12 +93,15 @@ extern int yopo_monitor_classify(const unsigned char *,size_t);
     switch (_session.state) {
         case YopoMonitoring:
             [self add:@"Pause monitoring" to:menu action:@selector(pause:)];
-            if (!_banners) {
-                [self add:@"Menu bar alerts only" to:menu action:nil];
-                menu.itemArray.lastObject.enabled=NO;
-                [self add:@"Enable notifications…" to:menu action:@selector(enable:)];
-                menu.itemArray.lastObject.enabled=!_requesting;
-            } else [self add:@"Use menu bar alerts only" to:menu action:@selector(silence:)];
+            [menu addItem:NSMenuItem.separatorItem];
+            [self add:@"Warning popups" to:menu action:@selector(popups:)];
+            menu.itemArray.lastObject.state=_style==YopoPopups;
+            [self add:@"macOS notifications (high risk only)…" to:menu action:@selector(enable:)];
+            menu.itemArray.lastObject.state=_style==YopoBanners;
+            menu.itemArray.lastObject.enabled=!_requesting;
+            [self add:@"Menu bar alerts only" to:menu action:@selector(silence:)];
+            menu.itemArray.lastObject.state=_style==YopoMenuOnly;
+            [menu addItem:NSMenuItem.separatorItem];
             break;
         case YopoPaused: [self add:@"Resume monitoring" to:menu action:@selector(resume:)]; break;
         case YopoNeedsAccess:
@@ -109,13 +115,22 @@ extern int yopo_monitor_classify(const unsigned char *,size_t);
     [menu addItem:NSMenuItem.separatorItem];
     [self add:@"Quit Yopo" to:menu action:@selector(quit:)];
 }
+- (NSString *)reason {
+    return _session.risk==YopoDownload?@"A copied command may run downloaded code.":
+        (yopoIsScript(_session.risk)?@"Copied AppleScript may be unsafe.":@"A copied shell command may be unsafe.");
+}
+- (void)clearPopup {
+    [_popup orderOut:nil];
+    _popup=nil;
+}
 - (void)refresh {
     if (_session.state==YopoOff && _item) {
         [_item removeObserver:self forKeyPath:@"visible"];
         [NSStatusBar.systemStatusBar removeStatusItem:_item];
         _item=nil;
         _activation++;
-        _banners=_requesting=NO;
+        _style=YopoPopups;
+        _requesting=NO;
         _nextBanner=0;
     }
     if (_item) {
@@ -131,13 +146,22 @@ extern int yopo_monitor_classify(const unsigned char *,size_t);
     if (_updateHeader) _updateHeader([self status],_session.risk!=0);
     if (_shown==_session.alertID) return;
     [_notifications clear];
+    [self clearPopup];
     _shown=_session.alertID;
-    if (!_shown || ![self high] || !_banners || _session.now()<_nextBanner) return;
+    if (!_shown) return;
     NSString *identifier=_shown;
     __weak ClipboardMonitor *weak=self;
+    if (_style==YopoPopups) {
+        _popup=[[YopoWarningPanel alloc] initWithStatus:[self status] high:[self high] reason:[self reason]];
+        _popup.onReview=^{ [weak review:identifier]; };
+        [_popup present];
+        return;
+    }
+    if (_style!=YopoBanners || ![self high] || _session.now()<_nextBanner) return;
+    NSUInteger activation=_activation;
     [_notifications post:identifier download:_session.risk==YopoDownload completion:^(BOOL ok){
         ClipboardMonitor *owner=weak;
-        if (!owner || ![owner.session.alertID isEqual:identifier]) return;
+        if (!owner || owner->_activation!=activation || ![owner.session.alertID isEqual:identifier]) return;
         if (ok) owner->_nextBanner=owner.session.now()+10;
         else [owner silence:nil];
     }];
@@ -157,7 +181,7 @@ extern int yopo_monitor_classify(const unsigned char *,size_t);
     if (_session.state==YopoPaused || _session.state==YopoNeedsAccess) [_session start];
 }
 - (void)enable:(id)sender {
-    if (_requesting || _session.state!=YopoMonitoring) return;
+    if (_style==YopoBanners || _requesting || _session.state!=YopoMonitoring) return;
     _requesting=YES;
     NSUInteger activation=_activation;
     __weak ClipboardMonitor *weak=self;
@@ -165,14 +189,19 @@ extern int yopo_monitor_classify(const unsigned char *,size_t);
         ClipboardMonitor *owner=weak;
         if (!owner || owner->_activation!=activation) return;
         owner->_requesting=NO;
-        owner->_banners=granted;
-        [owner refresh];
+        if (granted) [owner selectStyle:YopoBanners];
+        else [owner refresh];
         if (!granted && owner.session.state==YopoMonitoring)
-            [owner message:@"Menu bar alerts only" detail:@"Notifications are unavailable. Check Yopo in System Settings → Notifications. The menu bar still shows warnings."];
+            [owner message:@"Alert style unchanged" detail:@"Notifications are unavailable. Check Yopo in System Settings → Notifications. The menu bar still shows warnings."];
     }];
 }
-- (void)silence:(id)sender {
-    _banners=NO;
+- (void)popups:(id)sender { [self selectStyle:YopoPopups]; }
+- (void)silence:(id)sender { [self selectStyle:YopoMenuOnly]; }
+- (void)selectStyle:(YopoAlertStyle)style {
+    _activation++;
+    _requesting=NO;
+    _style=style;
+    [self clearPopup];
     [_notifications clear];
     [self refresh];
 }
@@ -191,7 +220,7 @@ extern int yopo_monitor_classify(const unsigned char *,size_t);
     if (@available(macOS 15.4,*)) {
         NSAlert *alert=[NSAlert new];
         alert.messageText=@"Monitor new copies until you quit Yopo?";
-        alert.informativeText=@"Copied text can include passwords and private messages. Yopo checks it locally and keeps no history. Alerts may arrive after you paste.\n\nClosing the window keeps monitoring active. Stop from the menu bar or quit Yopo. Notifications are optional.";
+        alert.informativeText=@"Copied text can include passwords and private messages. Yopo checks it locally and keeps no history. Alerts may arrive after you paste.\n\nClosing the window keeps monitoring active. Stop from the menu bar or quit Yopo. Warnings appear as popups without copied text. Change the alert style in the menu bar.";
         [alert addButtonWithTitle:@"Start monitoring"];
         [alert addButtonWithTitle:@"Cancel"];
         if ([alert runModal]!=NSAlertFirstButtonReturn) return;
@@ -234,13 +263,12 @@ extern int yopo_monitor_classify(const unsigned char *,size_t);
     [self message:@"This copy is no longer available." detail:@"Paste the text you want to check into Yopo manually."];
 }
 - (void)review:(NSString *)identifier {
+    if ([_shown isEqual:identifier]) [self clearPopup];
     [self open:nil];
     if (![_session valid:identifier]) { [self expired]; return; }
     NSAlert *alert=[NSAlert new];
     alert.messageText=[self status];
-    NSString *reason=_session.risk==YopoDownload?@"A copied command may run downloaded code.":
-        (yopoIsScript(_session.risk)?@"Copied AppleScript may be unsafe.":@"A copied shell command may be unsafe.");
-    alert.informativeText=[reason stringByAppendingString:@"\n\nLoad current copy reads the clipboard again and displays its text in the editor. It may contain secrets."];
+    alert.informativeText=[[self reason] stringByAppendingString:@"\n\nLoad current copy reads the clipboard again and displays its text in the editor. It may contain secrets."];
     [alert addButtonWithTitle:@"Close"];
     [alert addButtonWithTitle:@"Load current copy"];
     if ([alert runModal]!=NSAlertSecondButtonReturn) return;
