@@ -1,0 +1,109 @@
+# Yopo for macOS in Rust
+
+Yopo checks shell commands without running them. This standalone experimental binary uses Rust and the Tree-sitter Bash grammar for analysis, with an Objective-C bridge to AppKit for the window and clipboard. It uses system libraries at runtime and has been tested on Apple Silicon. The app and command-line interface use English only.
+
+## Download for Apple Silicon
+
+[Download Yopo 0.2.0 for macOS (ZIP)](https://github.com/fcavallari/yopo/releases/download/v0.2.0/Yopo-0.2.0-macos-arm64.zip) or [view the release notes and SHA-256 checksum](https://github.com/fcavallari/yopo/releases/tag/v0.2.0). Extract the ZIP and move **Yopo.app** to Applications.
+
+This experimental build has an ad hoc signature and has not been notarized by Apple. macOS may block it. See [Apple’s guidance on opening apps safely](https://support.apple.com/en-us/102445) or build from source below.
+
+## Build and run
+
+From `rust/yopo`, use a recent stable Rust toolchain and Xcode Command Line Tools. The first build may download dependencies.
+
+~~~sh
+sh build-local.sh
+open target/release/Yopo.app
+~~~
+
+You can also double-click `target/release/Yopo.app` in Finder to launch Yopo with its own Dock icon, without opening Terminal. The standalone CLI remains at `target/release/yopo-rs`.
+
+Paste text into **Sample** or click **Load example**. Click **Analyze** or press **⌘ Enter**. Enter alone inserts a newline. Never paste the sample into a Terminal prompt.
+
+**Result** shows the verdict, recommendation and findings by line. The sample stays visible next to the report. Editing it hides the previous result and disables the previous inspection. Click **Clear** to remove it from the window. Closing the window returns the last analysis code, or 130 if you never ran a check.
+
+To check the current clipboard once, type the command below. Copying it would replace the text you want to check.
+
+~~~sh
+./target/release/yopo-rs --clipboard
+~~~
+
+Clipboard contents can include personal information. macOS may ask for permission. If access fails, use the window instead. Yopo does not monitor clipboard changes, modify the general clipboard, keep a history or echo the sample in the default report. The initial check runs offline. Clipboard mode writes to stderr. Neither mode accepts a sample as a command-line argument.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | No warning signs found, or help |
+| 10 | Suspicious or inconclusive |
+| 11 | High risk |
+| 2 | Invalid usage or input not analyzed |
+| 130 | Window closed before analysis |
+
+## Understand the findings
+
+Yopo joins literal fragments of command names. It flags a disguised download feeding a shell as **High risk**. The same applies when curl disables TLS certificate verification in that chain. Masked URLs stay masked.
+
+The **Result** panel has four views.
+
+- **Overview** shows risk and coverage separately. Limited coverage means that remote content is unknown. Partial coverage means there are unsupported expressions or evidence limits. Complete coverage only applies to the supported syntax and is never a guarantee of safety.
+- **Steps** lists static findings in analysis order. Select a finding to highlight its command, or the source line if a precise range is unavailable. This is not an execution trace.
+- **Layers** lets you navigate derived previews. Layer 0 is the original input. Each derived layer shows its parent and line. Inline AppleScript supports a bounded subset of literal `osascript -e` statements, simple assignments, concatenation, character IDs and literal shell arguments. Dynamic values, loops and unsupported constructs can leave coverage partial.
+- **Indicators** shows defanged hosts, masked URLs, possible SHA-256 values and selected paths. These are lexical observations. A match does not establish malicious intent. Downloaded evidence is labeled separately and never highlights an unrelated line in the original command.
+
+Previews and paths may reveal secrets. The CLI option `--clipboard --details` prints previews to terminal scrollback. Control and non-ASCII characters appear as escape sequences. Each local preview is limited to roughly 4 KiB, with up to 32 derived layers and 64 indicator entries per input. The CLI limits the combined preview to roughly 4 KiB. Do not run the displayed text.
+
+## Export a report
+
+Choose **Export…** and select JSON or Markdown. The app requests access to the location you select in the macOS save dialog. Clipboard mode can also write a redacted report to stdout.
+
+~~~sh
+./target/release/yopo-rs --clipboard --json > report.json
+./target/release/yopo-rs --clipboard --markdown > report.md
+~~~
+
+Each invocation reads the clipboard once and returns the analysis exit code. JSON schema version 1 records risk, coverage, findings, layer ancestry and indicator counts. Exports omit raw commands, previews, paths, URLs and extracted indicator values. If you inspected a download, the app includes its analysis and computed SHA-256. The JSON inspection object describes the download separately and `combinedRisk` records the overall rating.
+
+## Inspect a source
+
+For eligible URLs, click **Inspect source…** or use `./target/release/yopo-rs --clipboard --inspect`. Each CLI invocation reads the clipboard again. Check the full URL in the dialog. Only **Confirm download** authorizes DNS resolution and the request. The server can log your IP and identify you through the URL path. Cancel if it contains a sensitive identifier.
+
+The build script signs the binary locally with App Sandbox and the network client entitlement. Check `--help` for availability. A Cargo build without these entitlements works offline only. The locally signed process runs entirely in the sandbox. Yopo never executes the sample.
+
+- Inspection accepts a single literal HTTPS URL of up to 512 bytes in a supported curl or wget command. It requires a lowercase ASCII hostname and simple path. It rejects credentials, queries, fragments, explicit ports and masked addresses.
+- Yopo validates resolved addresses, pins a public IPv4 address and verifies the original host certificate. It does not forward command options, cookies or authentication, use a proxy or follow redirects.
+- Yopo accepts only an HTTP 200 response of up to 256 KiB. It requires UTF-8 text without null bytes, computes SHA-256 and analyzes the response in memory. The second check never triggers another download. The exit code preserves the higher risk rating. The findings apply only to the response received.
+
+## Report to #secops
+
+Slack reporting is optional and available in the signed macOS app. The CLI never posts reports. No webhook is bundled with the app.
+
+1. Create a [Slack incoming webhook](https://docs.slack.dev/messaging/sending-messages-using-incoming-webhooks/) for **#secops** in your workspace. Verify the destination in Slack. The webhook determines the channel and Yopo cannot verify or override it.
+2. Open **Yopo → Slack Settings…** (⌘,) and paste the URL into the secure field. Choose **Save**. The same setup appears the first time you click **Report to #secops…**. Saving makes no network request.
+3. For a suspicious, inconclusive or high-risk result, click **Report to #secops…**. Review the exact text and choose **Send report** or **Cancel**. The report includes the verdict, coverage, layer and indicator counts, recommendation, line findings and any inspection summary including SHA-256 when available. It excludes the command, URLs and decoded preview. This does not anonymize your connection to Slack.
+4. If delivery is uncertain, check the destination before trying again. Yopo does not retry automatically.
+
+The webhook is a secret. Keep it out of the repository, shell history, screenshots and chat. Yopo stores it in the local macOS Keychain under service `local.yopo.rust.slack` and account `secops`. Replace or remove it in **Slack Settings…**. Removing the local copy does not revoke the webhook in Slack. Revoke it in Slack if exposed.
+
+## Limits
+
+The analyzer covers a subset of commands, pipelines, literal shell invocations, downloads and decoding steps. It retains distinct command locations within the evidence limits and groups repeated coverage warnings. A known source is a local text match. Remote contents remain unknown without inspection. Yopo cannot determine local state, aliases or actual executable resolution. Dynamic text, AppleScript and zsh-specific syntax may lead to incomplete results or missed findings. False positives and negatives are possible. Never use the verdict to authorize automatic execution.
+
+The engine accepts up to 256 KiB of UTF-8 text after macOS supplies the input, three nested levels and 256 KiB of cumulative expansion. The Rust version coexists with the TypeScript CLI. To remove the local build, run `cargo clean` in this directory.
+
+## Verification
+
+~~~sh
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+~~~
+
+The following optional tests require a graphical session. The first uses a private pasteboard with synthetic data. The second opens test windows and inserts text directly into the editor.
+
+~~~sh
+cargo test --locked private_pasteboard -- --ignored
+sh tests/build-window.sh
+./target/window-test
+~~~
+
+The window test uses a simulated Slack transport. To also test Keychain access, run `YOPO_TEST_KEYCHAIN=1 ./target/window-test`. It creates and deletes a synthetic entry under a random account without reading the configured webhook.

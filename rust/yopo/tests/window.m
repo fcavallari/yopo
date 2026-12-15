@@ -1,0 +1,157 @@
+// Run in a logged-in macOS session. Only interacts with this process's windows.
+#import "../src/macos.m"
+#include <assert.h>
+#include <unistd.h>
+static NSString *const sample = @"echo “test”\n\nsecond line\n";
+static int received;
+static void capture(const unsigned char *bytes, size_t len, void *out) {
+    assert([[[NSString alloc] initWithBytes:bytes length:len encoding:NSUTF8StringEncoding] isEqual:sample]);
+    received++;
+}
+
+static void captureExample(const unsigned char *bytes, size_t len, void *out) {
+    assert(len>10);
+}
+static void schedule(void (^action)(void)) {
+    NSTimer *timer = [NSTimer timerWithTimeInterval:0.3 repeats:NO block:^(NSTimer *timer){ action(); }];
+    [NSRunLoop.mainRunLoop addTimer:timer forMode:NSModalPanelRunLoopMode];
+}
+
+static void snapshot(NSString *name) {
+    if (!getenv("YOPO_SNAPSHOTS")) return;
+    NSView *view=workspace.window.contentView;
+    [view displayIfNeeded];
+    NSBitmapImageRep *image=[view bitmapImageRepForCachingDisplayInRect:view.bounds];
+    [view cacheDisplayInRect:view.bounds toBitmapImageRep:image];
+    NSString *path=[NSTemporaryDirectory() stringByAppendingPathComponent:[name stringByAppendingString:@".png"]];
+    assert([[image representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:path atomically:YES]);
+    puts(path.UTF8String);
+}
+
+static int posts;
+static BOOL fakeSlack(NSString *url, NSData *payload) {
+    NSDictionary *json = [NSJSONSerialization JSONObjectWithData:payload options:0 error:nil];
+    NSString *text=json[@"text"];
+    assert([text containsString:@"High risk"] && [text containsString:@"Line 1"]);
+    assert(![text containsString:@"echo hi"] && ![text containsString:@"ZWNoby"] && ![text containsString:url]);
+    assert([json[@"mrkdwn"] isEqual:@NO] && [json[@"unfurl_links"] isEqual:@NO]);
+    posts++;
+    return YES;
+}
+
+int main(void) {
+    @autoreleasepool {
+        alarm(25);
+        NSString *fixture=[@"https://hooks.slack.com/" stringByAppendingString:@"services/TTEST/BTEST/fake"];
+        assert(validWebhook(fixture));
+        assert(!validWebhook([fixture stringByAppendingString:@"?x=1"]));
+        assert(!validWebhook([fixture stringByReplacingOccurrencesOfString:@"hooks.slack.com" withString:@"hooks.slack.com.invalid"]));
+        assert(!validWebhook([fixture stringByReplacingOccurrencesOfString:@"https:" withString:@"http:"]));
+        if (getenv("YOPO_TEST_KEYCHAIN")) {
+            NSDictionary *key=hookKey(NSUUID.UUID.UUIDString);
+            OSStatus saved=saveHook(key,fixture);
+            fprintf(stderr,"Test Keychain write status: %d\n",(int)saved);
+            assert(saved==errSecSuccess);
+            NSString *stored=nil;
+            OSStatus read=loadHook(key,&stored);
+            assert(SecItemDelete((__bridge CFDictionaryRef)key)==errSecSuccess);
+            assert(read==errSecSuccess && [stored isEqual:fixture]);
+        }
+        assert(sandbox_active());
+        unsigned char buf[4];
+        Buffer limited = {buf, sizeof buf, 0};
+        assert(collect("abc", 1, 3, &limited) == 3);
+        assert(collect("de", 1, 2, &limited) == 0 && limited.size == 3);
+        schedule(^{
+            NSWindow *window = NSApp.modalWindow;
+            NSTextView *editor = (NSTextView *)window.firstResponder;
+            assert([editor isKindOfClass:NSTextView.class] && !editor.string.length);
+            assert(!editor.richText && !editor.allowsUndo && !window.restorable);
+            assert(!workspace.slackReport);
+            snapshot(@"inicio");
+            [editor insertText:sample replacementRange:NSMakeRange(0,0)];
+            assert(NSApp.modalWindow == window);
+            [(Workspace *)window.delegate analyze:nil];
+        });
+        assert(workspace_next(capture,NULL)==1 && received==1);
+        workspace_report("Inconclusive\nUnrecognized text.",NULL,false,10);
+        schedule(^{
+            [workspace clear:nil];
+            [workspace example:nil];
+            assert([workspace.sample containsString:@"base64"]);
+            NSEvent *shortcut=[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+                modifierFlags:NSEventModifierFlagCommand timestamp:0 windowNumber:workspace.window.windowNumber
+                context:nil characters:@"\r" charactersIgnoringModifiers:@"\r" isARepeat:NO keyCode:36];
+            assert([workspace.window performKeyEquivalent:shortcut]);
+        });
+        assert(workspace_next(captureExample,NULL)==1);
+        NSDictionary *view=@{
+            @"layers":@[@{@"id":@1,@"line":@1,@"parent":@0,@"parentLine":@1,@"kind":@"Decoded Base64"}],
+            @"previews":@[@"echo hi"],
+            @"steps":@[@{@"line":@1,@"layer":@0,@"category":@"Decode and run",@"span":@[@20,@29],@"severity":@"High risk",
+                @"message":@"The command links a decoding step to a shell."},
+                @{@"line":@1,@"layer":@0,@"category":@"Shell execution",@"span":@[@32,@34],@"severity":@"Suspicious",
+                @"message":@"A shell receives the output of another command as input."}],
+            @"indicators":@[],@"json":@"{}",@"markdown":@"# Yopo"
+        };
+        NSString *payload=[[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:view options:0 error:nil] encoding:NSUTF8StringEncoding];
+        workspace_report("High risk\nDo not run this command. Contact your security team.\nCoverage: Complete within supported syntax\n1 derived layer · 0 indicators\n\nLine 1 · The command links a decoding step to a shell.\n\nLine 1 · A shell receives the output of another command as input.",payload.UTF8String,false,11);
+        NSSegmentedControl *tabs=[workspace valueForKey:@"tabs"];
+        NSPopUpButton *picker=[workspace valueForKey:@"picker"];
+        NSTextView *reader=[workspace valueForKey:@"reader"];
+        NSTextView *field=[workspace valueForKey:@"editor"];
+        tabs.selectedSegment=2;
+        [workspace selectTab:nil];
+        NSString *report=workspace.slackReport;
+        assert(report && ![report containsString:@"echo hi"]);
+        tabs.selectedSegment=0; [workspace selectTab:nil];
+        schedule(^{[NSApp stopModalWithCode:NSAlertFirstButtonReturn];});
+        assert(!sendReviewedReport(fixture,report,fakeSlack) && posts==0);
+        schedule(^{[NSApp stopModalWithCode:NSAlertSecondButtonReturn];});
+        assert(sendReviewedReport(fixture,report,fakeSlack) && posts==1);
+        schedule(^{
+            snapshot(@"resultado");
+            tabs.selectedSegment=1; [workspace selectTab:nil];
+            assert(picker.numberOfItems==2);
+            assert([field.layoutManager temporaryAttribute:NSBackgroundColorAttributeName atCharacterIndex:20 effectiveRange:NULL]);
+            snapshot(@"steps");
+            [picker selectItemAtIndex:1]; [workspace selectEntry:nil];
+            assert([reader.string containsString:@"A shell receives"]);
+            assert([field.layoutManager temporaryAttribute:NSBackgroundColorAttributeName atCharacterIndex:32 effectiveRange:NULL]);
+            assert(![field.layoutManager temporaryAttribute:NSBackgroundColorAttributeName atCharacterIndex:0 effectiveRange:NULL]);
+            tabs.selectedSegment=2; [workspace selectTab:nil];
+            snapshot(@"layers");
+            assert([[[workspace valueForKey:@"reader"] string] containsString:@"echo hi"]);
+            assert(![workspace.slackReport containsString:@"echo hi"]);
+            tabs.selectedSegment=3; [workspace selectTab:nil];
+            assert([reader.string containsString:@"No supported indicators"]);
+            assert(![field.layoutManager temporaryAttribute:NSBackgroundColorAttributeName atCharacterIndex:0 effectiveRange:NULL]);
+            [workspace.window setContentSize:NSMakeSize(920,560)];
+            [workspace clear:nil];
+            NSTextView *editor=(NSTextView *)[workspace.window firstResponder];
+            [editor insertText:@"curl https://get.invalid/script | sh" replacementRange:NSMakeRange(0,0)];
+            [workspace analyze:nil];
+        });
+        assert(workspace_next(captureExample,NULL)==1);
+        workspace_report("Suspicious\nSample source for inspection","{\"indicators\":[{\"line\":1,\"layer\":0,\"kind\":\"Host\",\"value\":\"get[.]invalid\"}]}",true,10);
+        tabs.selectedSegment=3; [workspace selectTab:nil];
+        assert([reader.string containsString:@"get[.]invalid"] && ![workspace.slackReport containsString:@"get[.]invalid"]);
+        schedule(^{
+            [workspace inspect:nil];
+        });
+        assert(workspace_next(capture,NULL)==2);
+        schedule(^{[NSApp stopModalWithCode:NSAlertFirstButtonReturn];});
+        assert(!confirm_inspection("https://get.invalid/script"));
+        schedule(^{[NSApp stopModalWithCode:NSAlertSecondButtonReturn];});
+        assert(confirm_inspection("https://get.invalid/script"));
+        schedule(^{
+            [workspace.window setContentSize:NSMakeSize(780,480)];
+            [workspace clear:nil];
+            assert(!workspace.slackReport);
+            assert(!workspace.sample.length && [[workspace valueForKey:@"inspect"] isHidden]);
+            snapshot(@"compacto");
+            [workspace.window performClose:nil];
+        });
+        assert(workspace_next(capture,NULL)==0 && received==1);
+    }
+}

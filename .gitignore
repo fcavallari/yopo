@@ -3,3 +3,5 @@ packages/*/dist/
 packages/*/*.tsbuildinfo
 .superpowers/
 site-dist/
+
+/rust/yopo/target/

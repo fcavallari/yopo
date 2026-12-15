@@ -1,0 +1,14 @@
+[package]
+name = "yopo-rs"
+version = "0.2.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+tree-sitter = "0.25"
+tree-sitter-bash = "0.25"
+base64 = "0.22"
+serde_json = "1"
+
+[build-dependencies]
+cc = "1"

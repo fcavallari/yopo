@@ -1,0 +1,17 @@
+fn main() {
+    println!("cargo:rerun-if-changed=Info.plist");
+    println!("cargo:rustc-link-arg-bin=yopo-rs=-Wl,-sectcreate,__TEXT,__info_plist,Info.plist");
+    println!("cargo:rustc-link-lib=framework=Security");
+    println!("cargo:rustc-link-lib=curl");
+    println!("cargo:rerun-if-changed=src/macos.m");
+    println!("cargo:rerun-if-changed=src/workspace.h");
+    println!("cargo:rustc-link-lib=framework=QuartzCore");
+    println!("cargo:rerun-if-changed=src/icon.h");
+    println!("cargo:rerun-if-changed=src/slack.h");
+    cc::Build::new()
+        .file("src/macos.m")
+        .flag("-fobjc-arc")
+        .compile("macos");
+    println!("cargo:rustc-link-lib=framework=AppKit");
+    println!("cargo:rustc-link-lib=framework=Foundation");
+}

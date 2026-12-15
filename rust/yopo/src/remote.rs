@@ -1,0 +1,87 @@
+// Narrow URL grammar shared by the confirmation and the transport. No URL rewriting.
+#[derive(Default)]
+pub(super) struct Targets {
+    count: usize,
+    single: Option<String>,
+}
+
+impl Targets {
+    pub(super) fn consider(&mut self, name: &str, args: &[&str], depth: usize) {
+        self.count += 1;
+        if self.count != 1 || depth != 0 || !matches!(name, "curl" | "wget") {
+            self.single = None;
+            return;
+        }
+        let mut urls = args.iter().filter(|arg| !arg.starts_with('-'));
+        if let Some(&url) = urls.next()
+            && urls.next().is_none()
+            && host(url).is_some()
+            && args.iter().all(|a| {
+                *a == url
+                    || matches!(
+                        *a,
+                        "--compressed"
+                            | "--insecure"
+                            | "--location"
+                            | "--silent"
+                            | "--fail"
+                            | "--show-error"
+                    )
+                    || (a.starts_with('-')
+                        && a.len() > 1
+                        && a[1..].chars().all(|c| "sSLkfOq".contains(c)))
+            })
+        {
+            self.single = Some(url.to_owned());
+        }
+    }
+}
+
+pub fn host(url: &str) -> Option<&str> {
+    if url.len() > 512 {
+        return None;
+    }
+    let address = url.strip_prefix("https://")?;
+    let (host, path) = address.split_once('/').unwrap_or((address, ""));
+    if !path
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"-_./~".contains(&b))
+        || path.split('/').any(|p| matches!(p, "." | ".."))
+        || host.len() > 253
+        || !host.contains('.')
+        || host.ends_with(".local")
+        || host.ends_with(".localhost")
+        || host.ends_with(".internal")
+        || host.ends_with(".home.arpa")
+        || !host
+            .rsplit('.')
+            .next()?
+            .bytes()
+            .all(|b| b.is_ascii_lowercase())
+        || !host.split('.').all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && !l.starts_with("xn--")
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+    {
+        return None;
+    }
+    Some(host)
+}
+impl super::Report {
+    pub fn target(&self) -> Option<&str> {
+        if self.invalid
+            || self
+                .findings
+                .iter()
+                .any(|f| matches!(f.id, "partial" | "invisible" | "masked-url"))
+        {
+            return None;
+        }
+        self.targets.single.as_deref()
+    }
+}

@@ -12,6 +12,17 @@ Brasil, a mesma espécie é conhecida como angico, angico-vermelho ou paricá. A
 sementes contêm principalmente bufotenina (5-HO-DMT), com quantidades menores de
 DMT e 5-MeO-DMT, triptaminas que agem nos receptores de serotonina.
 
+## Conferir um comando antes de colar no Terminal
+
+[Baixar o Yopo 0.2.0 para macOS com Apple Silicon](https://github.com/fcavallari/yopo/releases/tag/v0.2.0).
+O aplicativo tem assinatura local e ainda não passou pela notarização da Apple.
+
+O [Yopo experimental em Rust para macOS](rust/yopo/README.md) abre uma janela
+para análise local ou lê o clipboard uma única vez com `--clipboard`.
+O binário é independente do CLI TypeScript e não monitora o clipboard.
+A análise inicial é offline. A prévia decodificada é opcional e a inspeção
+HTTPS de um script exige App Sandbox e confirmação explícita do destino.
+
 ## Uso
 
 ```sh

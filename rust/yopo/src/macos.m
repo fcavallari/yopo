@@ -1,0 +1,133 @@
+#import <AppKit/AppKit.h>
+
+typedef void (*Receive)(const unsigned char *, size_t, void *);
+
+static void sendText(NSString *s, Receive receive, void *out) {
+    NSData *data = [s dataUsingEncoding:NSUTF8StringEncoding];
+    receive(data.bytes, data.length, out);
+}
+
+bool read_clipboard(Receive receive, void *out, bool fixture) {
+    @autoreleasepool {
+        NSPasteboard *board = fixture ? [NSPasteboard pasteboardWithUniqueName] : NSPasteboard.generalPasteboard;
+        if (fixture) [board setString:@"echo hello" forType:NSPasteboardTypeString];
+        NSString *text = [board stringForType:NSPasteboardTypeString];
+        if (text) sendText(text, receive, out);
+        if (fixture) [board releaseGlobally];
+        return text != nil;
+    }
+}
+
+#import "icon.h"
+
+static void startYopo(void) {
+    [NSApplication sharedApplication];
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+    // Finder uses the bundled ICNS. A standalone executable has no resource directory.
+    if (![NSBundle.mainBundle.bundlePath.pathExtension isEqualToString:@"app"]) {
+        NSApp.applicationIconImage = [NSImage imageWithSize:NSMakeSize(512,512)
+            flipped:NO drawingHandler:^BOOL(NSRect bounds) {
+                drawYopoIcon(bounds.size.width);
+                return YES;
+            }];
+    }
+    [NSApp finishLaunching];
+}
+
+static BOOL slackAction(NSString *text);
+#include "workspace.h"
+
+static NSScrollView *readOnlyText(NSString *content) {
+    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0,0,500,240)];
+    scroll.hasVerticalScroller = YES;
+    scroll.borderType = NSBezelBorder;
+    NSTextView *text = [[NSTextView alloc] initWithFrame:NSMakeRect(0,0,scroll.contentSize.width,scroll.contentSize.height)];
+    text.autoresizingMask = NSViewWidthSizable;
+    text.verticallyResizable = YES;
+    text.textContainer.widthTracksTextView = YES;
+    text.textContainerInset = NSMakeSize(8,8);
+    text.richText = NO;
+    text.editable = NO;
+    text.selectable = NO;
+    text.font = [NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightRegular];
+    text.string = content;
+    scroll.documentView = text;
+    return scroll;
+}
+
+#import <Security/SecTask.h>
+#import <curl/curl.h>
+
+bool sandbox_active(void) {
+    SecTaskRef task = SecTaskCreateFromSelf(NULL);
+    if (!task) return false;
+    CFTypeRef sandbox = SecTaskCopyValueForEntitlement(task, CFSTR("com.apple.security.app-sandbox"), NULL);
+    CFTypeRef client = SecTaskCopyValueForEntitlement(task, CFSTR("com.apple.security.network.client"), NULL);
+    bool enabled = sandbox == kCFBooleanTrue && client == kCFBooleanTrue;
+    if (sandbox) CFRelease(sandbox);
+    if (client) CFRelease(client);
+    CFRelease(task);
+    return enabled;
+}
+
+bool confirm_inspection(const char *url) {
+    @autoreleasepool {
+        if (!NSApp) {
+            startYopo();
+            if (@available(macOS 14.0, *)) [NSApp activate];
+            else [NSApp activateIgnoringOtherApps:YES];
+        }
+        NSAlert *prompt = [NSAlert new];
+        prompt.messageText = @"Download a copy for static analysis?";
+        prompt.informativeText = @"The server may log your IP address and any identifiers in the URL. Yopo will make one HTTPS request in the sandbox. It won't follow redirects, save the file or run its contents.";
+        prompt.accessoryView = readOnlyText([NSString stringWithUTF8String:url]);
+        [prompt addButtonWithTitle:@"Cancel"];
+        [prompt addButtonWithTitle:@"Confirm download"];
+        return [prompt runModal] == NSAlertSecondButtonReturn;
+    }
+}
+
+typedef struct { unsigned char *bytes; size_t capacity, size; } Buffer;
+static size_t collect(char *data, size_t size, size_t count, void *opaque) {
+    Buffer *out = opaque;
+    if (!size || count > (out->capacity - out->size) / size) return 0;
+    memcpy(out->bytes + out->size, data, count * size);
+    out->size += count * size;
+    return count * size;
+}
+
+// The caller supplies an approved IPv4 address. Keep the original hostname for TLS.
+size_t fetch_text(const char *url, const char *resolve, unsigned char *out, size_t capacity) {
+    if (!sandbox_active() || curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) return 0;
+    CURL *handle = curl_easy_init();
+    struct curl_slist *pin = curl_slist_append(NULL, resolve);
+    Buffer buffer = {out, capacity, 0};
+    long status = 0;
+    size_t result = 0;
+    if (!handle || !pin) goto done;
+#define SET(option, value) if (curl_easy_setopt(handle, option, value) != CURLE_OK) goto done
+    SET(CURLOPT_URL, url);
+    SET(CURLOPT_RESOLVE, pin);
+    SET(CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
+    SET(CURLOPT_PROXY, "");
+    SET(CURLOPT_FOLLOWLOCATION, 0L);
+    SET(CURLOPT_SSL_VERIFYPEER, 1L);
+    SET(CURLOPT_SSL_VERIFYHOST, 2L);
+    SET(CURLOPT_NOSIGNAL, 1L);
+    SET(CURLOPT_CONNECTTIMEOUT, 5L);
+    SET(CURLOPT_TIMEOUT, 12L);
+    SET(CURLOPT_MAXFILESIZE_LARGE, (curl_off_t)capacity);
+    SET(CURLOPT_WRITEFUNCTION, collect);
+    SET(CURLOPT_WRITEDATA, &buffer);
+#undef SET
+    if (curl_easy_perform(handle) == CURLE_OK &&
+        curl_easy_getinfo(handle, CURLINFO_RESPONSE_CODE, &status) == CURLE_OK && status == 200)
+        result = buffer.size;
+done:
+    if (handle) curl_easy_cleanup(handle);
+    curl_slist_free_all(pin);
+    curl_global_cleanup();
+    return result;
+}
+
+#include "slack.h"

@@ -1,0 +1,576 @@
+// AppKit workspace, included by macos.m and its native test harness.
+#import <QuartzCore/QuartzCore.h>
+
+static NSColor *rgb(unsigned c) {
+    return [NSColor colorWithSRGBRed:((c>>16)&255)/255.0 green:((c>>8)&255)/255.0 blue:(c&255)/255.0 alpha:1];
+}
+enum { Ground=0x121513, Surface=0x0e110f, Border=0x282e29, Ink=0xf2f4ef,
+       Muted=0xa0a8a0, Lime=0xb9f071, Red=0xef6b80, Amber=0xdcaa48 };
+static NSFont *font(CGFloat size, NSFontWeight weight) {
+    return [NSFont systemFontOfSize:size weight:weight];
+}
+
+@interface Canvas : NSView
+@end
+@implementation Canvas
+- (BOOL)isFlipped { return YES; }
+@end
+
+@interface Rings : NSView
+@end
+@implementation Rings
+- (void)drawRect:(NSRect)dirty {
+    CGFloat size = self.bounds.size.width;
+    BOOL mark = size < 50;
+    [rgb(Lime) setStroke];
+    for (int pass=0; pass<(mark?1:2); pass++) {
+        CGFloat x=size/2 + (mark?0:(pass?1:-1)*size*.041);
+        CGFloat y=size/2 + (mark?0:(pass?1:-1)*size*.022);
+        for (int i=1;i<=(mark?3:14);i++) {
+            CGFloat r=mark?(5*i-1)*size/32:i*size*.0315;
+            NSBezierPath *ring=[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(x-r,y-r,r*2,r*2)];
+            ring.lineWidth=mark?1.9:size*.011;
+            [ring stroke];
+        }
+    }
+}
+@end
+
+@interface Action : NSButton
+@property BOOL accent;
+@property BOOL primary;
+@end
+@implementation Action
+- (BOOL)acceptsFirstResponder { return YES; }
+- (void)resetCursorRects { [self addCursorRect:self.bounds cursor:NSCursor.pointingHandCursor]; }
+- (void)drawRect:(NSRect)dirty {
+    BOOL active=self.highlighted;
+    if (self.primary || active) {
+        [rgb(self.primary?(active?Ink:Lime):Border) setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:18 yRadius:18] fill];
+    }
+    NSDictionary *style=@{NSFontAttributeName:font(13,self.primary?NSFontWeightSemibold:NSFontWeightMedium),
+        NSForegroundColorAttributeName:rgb(self.primary?Surface:(active?Ink:(self.accent?Lime:Muted)))};
+    NSSize size=[self.title sizeWithAttributes:style];
+    [self.title drawAtPoint:NSMakePoint(round((NSWidth(self.bounds)-size.width)/2),
+        round((NSHeight(self.bounds)-size.height)/2)) withAttributes:style];
+}
+@end
+
+static Canvas *panel(NSView *parent) {
+    Canvas *v=[Canvas new];
+    v.wantsLayer=YES;
+    v.layer.backgroundColor=rgb(Surface).CGColor;
+    v.layer.borderWidth=1;
+    v.layer.borderColor=rgb(Border).CGColor;
+    v.layer.cornerRadius=8;
+    [parent addSubview:v];
+    return v;
+}
+static NSTextField *label(NSView *parent,NSString *text,CGFloat size,NSFontWeight weight,unsigned color) {
+    NSTextField *f=[NSTextField labelWithString:text];
+    f.font=font(size,weight);
+    f.textColor=rgb(color);
+    [parent addSubview:f];
+    return f;
+}
+static NSView *line(NSView *parent) {
+    NSView *v=[NSView new];
+    v.wantsLayer=YES;
+    v.layer.backgroundColor=rgb(Border).CGColor;
+    [parent addSubview:v];
+    return v;
+}
+static NSScrollView *scrollText(NSView *parent, NSTextView *text) {
+    NSScrollView *scroll=[[NSScrollView alloc] initWithFrame:NSMakeRect(0,0,300,300)];
+    scroll.hasVerticalScroller=YES;
+    scroll.autohidesScrollers=YES;
+    scroll.drawsBackground=NO;
+    scroll.focusRingType=NSFocusRingTypeNone;
+    text.drawsBackground=NO;
+    text.focusRingType=NSFocusRingTypeNone;
+    text.verticallyResizable=YES;
+    text.horizontallyResizable=NO;
+    text.autoresizingMask=NSViewWidthSizable;
+    text.textContainer.containerSize=NSMakeSize(300,CGFLOAT_MAX);
+    text.textContainer.widthTracksTextView=YES;
+    text.textContainerInset=NSMakeSize(14,16);
+    text.font=[NSFont monospacedSystemFontOfSize:13 weight:NSFontWeightRegular];
+    text.textColor=rgb(Ink);
+    text.insertionPointColor=rgb(Lime);
+    scroll.documentView=text;
+    [parent addSubview:scroll];
+    return scroll;
+}
+
+@interface Workspace : NSObject <NSWindowDelegate,NSTextViewDelegate> {
+    Canvas *root,*source,*result,*empty;
+    NSTextField *title,*intro,*safety,*status,*count,*placeholder,*emptyTitle,*emptyHint;
+    NSView *dot,*topLine,*sourceLine,*resultLine,*footLine,*resultFoot;
+    Rings *rings;
+    NSScrollView *input,*output;
+    NSTextView *editor,*reader;
+    Action *example,*clear,*analyze,*exportButton,*inspect,*share;
+    NSDictionary *analysis;
+    NSMutableArray<NSDictionary *> *entries;
+    NSSegmentedControl *tabs;
+    NSPopUpButton *picker;
+    NSAttributedString *summary;
+}
+@property(strong) NSWindow *window;
+- (void)present:(NSString *)message details:(NSString *)extra inspect:(BOOL)canInspect code:(int)code;
+@end
+
+@implementation Workspace
+- (Action *)button:(NSString *)text parent:(NSView *)parent action:(SEL)action {
+    Action *b=[[Action alloc] initWithFrame:NSZeroRect];
+    b.bordered=NO;
+    b.title=text;
+    b.target=self;
+    b.action=action;
+    [parent addSubview:b];
+    return b;
+}
+- (instancetype)init {
+    if (!(self=[super init])) return nil;
+    NSRect visible=NSScreen.mainScreen.visibleFrame;
+    NSRect rect=NSMakeRect(0,0,MIN(1056,visible.size.width-40),MIN(664,visible.size.height-60));
+    _window=[[NSWindow alloc] initWithContentRect:rect styleMask:NSWindowStyleMaskTitled |
+        NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable
+        backing:NSBackingStoreBuffered defer:NO];
+    _window.title=@"Yopo";
+    _window.titleVisibility=NSWindowTitleHidden;
+    _window.titlebarAppearsTransparent=YES;
+    _window.backgroundColor=rgb(Ground);
+    _window.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    _window.releasedWhenClosed=NO;
+    _window.restorable=NO;
+    _window.contentMinSize=NSMakeSize(780,480);
+    root=[[Canvas alloc] initWithFrame:rect];
+    _window.contentView=root;
+    root.wantsLayer=YES;
+    root.layer.backgroundColor=rgb(Ground).CGColor;
+    Rings *mark=[[Rings alloc] initWithFrame:NSMakeRect(24,11,24,24)];
+    [root addSubview:mark];
+    label(root,@"yopo",18,NSFontWeightBold,Ink).frame=NSMakeRect(56,11,55,25);
+    label(root,@"You Outfox Pesky Obfuscators",12,NSFontWeightRegular,Muted).frame=NSMakeRect(114,16,240,20);
+    safety=label(root,@"Local · no commands run",13,NSFontWeightRegular,Muted);
+    safety.alignment=NSTextAlignmentRight;
+    dot=line(root);
+    dot.layer.backgroundColor=rgb(Lime).CGColor;
+    dot.layer.cornerRadius=3.5;
+    topLine=line(root);
+    title=label(root,@"Command analysis",25,NSFontWeightBold,Ink);
+    intro=label(root,@"Check what a command might do before pasting it into Terminal.",14,NSFontWeightRegular,Muted);
+    source=panel(root);
+    result=panel(root);
+    label(source,@"Sample",14,NSFontWeightSemibold,Ink).frame=NSMakeRect(18,16,100,22);
+    label(result,@"Result",14,NSFontWeightSemibold,Ink).frame=NSMakeRect(18,16,108,22);
+    example=[self button:@"Load example" parent:source action:@selector(example:)];
+    clear=[self button:@"Clear" parent:source action:@selector(clear:)];
+    sourceLine=line(source);
+    resultLine=line(result);
+    footLine=line(source);
+    resultFoot=line(result);
+    status=label(result,@"",13,NSFontWeightRegular,Muted);
+    status.alignment=NSTextAlignmentRight;
+    share=[self button:@"Report to #secops…" parent:result action:@selector(reportToSecOps:)];
+    share.accent=YES;
+    share.toolTip=@"Review the report before sharing it in Slack";
+    count=label(source,@"",13,NSFontWeightRegular,Muted);
+    analyze=[self button:@"Analyze    ⌘↵" parent:source action:@selector(analyze:)];
+    analyze.primary=YES;
+    analyze.keyEquivalent=@"\r";
+    analyze.keyEquivalentModifierMask=NSEventModifierFlagCommand;
+    analyze.toolTip=@"Analyze (⌘ Enter)";
+    analyze.accessibilityLabel=@"Analyze command";
+    tabs=[NSSegmentedControl segmentedControlWithLabels:@[@"Overview",@"Steps",@"Layers",@"Indicators"]
+        trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(selectTab:)];
+    tabs.segmentDistribution=NSSegmentDistributionFillEqually;
+    tabs.controlSize=NSControlSizeRegular;
+    [result addSubview:tabs];
+    picker=[[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    picker.target=self;
+    picker.action=@selector(selectEntry:);
+    picker.accessibilityLabel=@"Evidence item";
+    [result addSubview:picker];
+    exportButton=[self button:@"Export…" parent:result action:@selector(exportReport:)];
+    exportButton.toolTip=@"Save a redacted JSON or Markdown report";
+    inspect=[self button:@"Inspect source…" parent:result action:@selector(inspect:)];
+    placeholder=label(source,@"Paste a command here…",13,NSFontWeightRegular,Muted);
+    placeholder.font=[NSFont monospacedSystemFontOfSize:13 weight:NSFontWeightRegular];
+    editor=[[NSTextView alloc] initWithFrame:NSMakeRect(0,0,300,300)];
+    editor.richText = NO;
+    editor.importsGraphics = NO;
+    editor.allowsUndo = NO;
+    editor.automaticQuoteSubstitutionEnabled = NO;
+    editor.automaticDashSubstitutionEnabled = NO;
+    editor.automaticTextReplacementEnabled = NO;
+    editor.automaticSpellingCorrectionEnabled = NO;
+    editor.continuousSpellCheckingEnabled = NO;
+    editor.grammarCheckingEnabled = NO;
+    editor.automaticLinkDetectionEnabled = NO;
+    editor.automaticDataDetectionEnabled = NO;
+    editor.automaticTextCompletionEnabled = NO;
+    if (@available(macOS 15.0, *)) editor.writingToolsBehavior = NSWritingToolsBehaviorNone;
+    editor.delegate=self;
+    [editor setAccessibilityLabel:@"Command to analyze"];
+    input=scrollText(source,editor);
+    empty=[Canvas new];
+    [result addSubview:empty];
+    rings=[Rings new];
+    [empty addSubview:rings];
+    emptyTitle=label(empty,@"Nothing to unmask yet.",16,NSFontWeightSemibold,Ink);
+    emptyHint=label(empty,@"Paste a command or load the example.",13,NSFontWeightRegular,Muted);
+    emptyTitle.alignment=emptyHint.alignment=NSTextAlignmentCenter;
+    reader=[[NSTextView alloc] initWithFrame:NSMakeRect(0,0,300,300)];
+    reader.editable=NO;
+    reader.selectable=NO;
+    [reader setAccessibilityLabel:@"Analysis report"];
+    output=scrollText(result,reader);
+    NSMenu *bar = [NSMenu new];
+    NSMenuItem *app = [bar addItemWithTitle:@"Yopo" action:nil keyEquivalent:@""];
+    app.submenu = [[NSMenu alloc] initWithTitle:@"Yopo"];
+    NSMenuItem *settings = [app.submenu addItemWithTitle:@"Slack Settings…" action:@selector(slackSettings:) keyEquivalent:@","];
+    settings.target = self;
+    [app.submenu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *quit = [app.submenu addItemWithTitle:@"Quit Yopo" action:@selector(cancel:) keyEquivalent:@"q"];
+    quit.target = self;
+    NSMenuItem *edit = [bar addItemWithTitle:@"Edit" action:nil keyEquivalent:@""];
+    edit.submenu = [[NSMenu alloc] initWithTitle:@"Edit"];
+    [edit.submenu addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@"v"];
+    [edit.submenu addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
+    NSApp.mainMenu = bar;
+
+    _window.delegate=self;
+    [self changed];
+    [_window center];
+    [_window makeFirstResponder:editor];
+    return self;
+}
+- (void)layout {
+    CGFloat w=NSWidth(root.bounds), h=NSHeight(root.bounds);
+    CGFloat left=MAX(324,round((w-68)*.435)), right=w-68-left, height=h-162;
+    safety.frame=NSMakeRect(w-254,15,230,20);
+    dot.frame=NSMakeRect(w-40-ceil(safety.intrinsicContentSize.width),20,7,7);
+    topLine.frame=NSMakeRect(0,46,w,1);
+    title.frame=NSMakeRect(23,66,w-46,35);
+    intro.frame=NSMakeRect(24,102,w-48,23);
+    source.frame=NSMakeRect(24,140,left,height);
+    result.frame=NSMakeRect(44+left,140,right,height);
+    example.frame=NSMakeRect(left-150,10,140,32);
+    clear.frame=NSMakeRect(left-82,10,70,32);
+    sourceLine.frame=NSMakeRect(1,51,left-2,1);
+    resultLine.frame=NSMakeRect(1,51,right-2,1);
+    footLine.frame=NSMakeRect(1,height-60,left-2,1);
+    resultFoot.frame=NSMakeRect(1,height-60,right-2,1);
+    count.frame=NSMakeRect(18,height-39,left-162,20);
+    analyze.frame=NSMakeRect(left-134,height-47,120,34);
+    placeholder.frame=NSMakeRect(20,69,left-36,22);
+    input.frame=NSMakeRect(2,52,left-4,height-112);
+    share.frame=NSMakeRect(right-173,10,164,32);
+    status.frame=NSMakeRect(128,17,right-147,20);
+    empty.frame=NSMakeRect(1,52,right-2,height-54);
+    CGFloat d=MIN(176,height-158), y=round((height-54-d-72)/2);
+    rings.frame=NSMakeRect(round((right-2-d)/2),y,d,d);
+    emptyTitle.frame=NSMakeRect(0,y+d+18,right-2,24);
+    emptyHint.frame=NSMakeRect(0,y+d+46,right-2,22);
+    tabs.frame=NSMakeRect(14,62,right-28,28);
+    picker.frame=NSMakeRect(14,99,right-28,28);
+    exportButton.frame=NSMakeRect(6,height-47,92,34);
+    inspect.frame=NSMakeRect(right-177,height-47,168,34);
+    CGFloat outputTop=tabs.hidden?52:picker.hidden?90:127;
+    output.frame=NSMakeRect(2,outputTop,right-4,height-outputTop-(resultFoot.hidden?4:60));
+    for (NSScrollView *scroll in @[input,output]) {
+        NSTextView *text=scroll.documentView;
+        text.minSize=NSMakeSize(0,scroll.contentSize.height);
+        [text setFrameSize:NSMakeSize(scroll.contentSize.width,MAX(NSHeight(text.frame),scroll.contentSize.height))];
+        [text sizeToFit];
+    }
+}
+- (void)windowDidResize:(NSNotification *)note { [self layout]; }
+- (void)changed {
+    analysis=nil;
+    entries=nil;
+    [picker removeAllItems];
+    [self highlightLine:0];
+    summary=nil;
+    reader.string=@"";
+    NSUInteger n=editor.string.length;
+    placeholder.hidden=n!=0;
+    example.hidden=n!=0;
+    clear.hidden=n==0;
+    count.stringValue=[NSString stringWithFormat:@"%lu %@",(unsigned long)n,n==1?@"character":@"characters"];
+    output.hidden=tabs.hidden=picker.hidden=exportButton.hidden=inspect.hidden=resultFoot.hidden=YES;
+    empty.hidden=NO;
+    status.textColor=rgb(Muted);
+    share.hidden=YES;
+    status.hidden=NO;
+    status.stringValue=@"Awaiting analysis";
+    safety.stringValue=@"Local · no commands run";
+    source.layer.borderColor=rgb(Lime).CGColor;
+    [self layout];
+}
+- (void)textDidChange:(NSNotification *)note { [self changed]; }
+- (void)clear:(id)sender {
+    editor.string=@"";
+    [self changed];
+    [_window makeFirstResponder:editor];
+}
+- (void)example:(id)sender {
+    if (editor.string.length) return;
+    editor.string=@"echo ZWNobyBoaQ== | base64 -D | sh";
+    [self changed];
+    [_window makeFirstResponder:editor];
+}
+- (NSString *)sample { return editor.string; }
+- (void)analyze:(id)sender { [NSApp stopModalWithCode:1]; }
+- (void)cancel:(id)sender { [NSApp stopModalWithCode:0]; }
+- (void)slackSettings:(id)sender {
+    if (NSApp.modalWindow == _window) [NSApp stopModalWithCode:4];
+}
+- (NSString *)slackReport {
+    // Only the static findings report can be shared, never the editor or decoded preview.
+    if (share.hidden || !summary) return nil;
+    return [@"Yopo · macOS command review\nStatic analysis only. Execution unknown.\n\n" stringByAppendingString:summary.string];
+}
+- (void)didSendReport {
+    share.hidden=YES;
+    status.hidden=NO;
+    status.textColor=rgb(Lime);
+    status.stringValue=@"Sent to Slack";
+}
+- (void)reportToSecOps:(id)sender {
+    if (!share.hidden && summary) [NSApp stopModalWithCode:3];
+}
+- (void)inspect:(id)sender {
+    if (!inspect.hidden && summary) [NSApp stopModalWithCode:2];
+}
+- (BOOL)windowShouldClose:(NSWindow *)sender { [self cancel:sender]; return NO; }
+- (void)display:(NSAttributedString *)body {
+    [reader.textStorage setAttributedString:body];
+    [self layout];
+    [reader scrollRangeToVisible:NSMakeRange(0,0)];
+}
+- (void)highlightLine:(NSUInteger)number {
+    NSString *sourceText=editor.string;
+    NSLayoutManager *layout=editor.layoutManager;
+    [layout removeTemporaryAttribute:NSBackgroundColorAttributeName forCharacterRange:NSMakeRange(0,sourceText.length)];
+    if (!number) return;
+    NSUInteger start=0;
+    for (NSUInteger row=1;row<number;row++) {
+        NSRange lf=[sourceText rangeOfString:@"\n" options:0 range:NSMakeRange(start,sourceText.length-start)];
+        if (lf.location==NSNotFound) return;
+        start=NSMaxRange(lf);
+    }
+    if (start>=sourceText.length) return;
+    NSRange range=[sourceText lineRangeForRange:NSMakeRange(start,0)];
+    [layout addTemporaryAttribute:NSBackgroundColorAttributeName value:rgb(0x344829) forCharacterRange:range];
+    [editor scrollRangeToVisible:range];
+}
+- (void)selectEntry:(id)sender {
+    [self highlightLine:0];
+    NSInteger index=picker.indexOfSelectedItem;
+    if (index<0 || (NSUInteger)index>=entries.count) return;
+    NSDictionary *entry=entries[index];
+    BOOL remote=[entry[@"remote"] boolValue];
+    NSNumber *line=entry[@"line"];
+    if (!remote) {
+        NSArray *span=entry[@"span"];
+        if ([span isKindOfClass:NSArray.class] && span.count==2) {
+            // Tree-sitter reports UTF-8 byte offsets. AppKit uses UTF-16 ranges.
+            NSData *bytes=[editor.string dataUsingEncoding:NSUTF8StringEncoding];
+            NSUInteger a=[span[0] unsignedIntegerValue], b=[span[1] unsignedIntegerValue];
+            if (a<b && b<=bytes.length) {
+                NSUInteger offset=[[NSString alloc] initWithBytes:bytes.bytes length:a encoding:NSUTF8StringEncoding].length;
+                NSUInteger length=[[NSString alloc] initWithBytes:(const char *)bytes.bytes+a length:b-a encoding:NSUTF8StringEncoding].length;
+                NSRange range=NSMakeRange(offset,length);
+                [editor.layoutManager addTemporaryAttribute:NSBackgroundColorAttributeName value:rgb(0x344829) forCharacterRange:range];
+                [editor scrollRangeToVisible:range];
+            }
+        } else [self highlightLine:line.unsignedIntegerValue];
+    }
+    NSString *location=remote?@"Downloaded script":@"Sample";
+    if (line) location=[location stringByAppendingFormat:@" · Line %@",line];
+    if (entry[@"context"]) location=[location stringByAppendingFormat:@" · %@",entry[@"context"]];
+    NSMutableAttributedString *body=[NSMutableAttributedString new];
+    void (^append)(NSString *,NSFont *,unsigned)=^(NSString *s,NSFont *face,unsigned color){
+        NSMutableParagraphStyle *p=[NSMutableParagraphStyle new];
+        p.lineSpacing=4;
+        p.paragraphSpacing=12;
+        [body appendAttributedString:[[NSAttributedString alloc] initWithString:[s stringByAppendingString:@"\n"]
+            attributes:@{NSFontAttributeName:face, NSForegroundColorAttributeName:rgb(color),NSParagraphStyleAttributeName:p}]];
+    };
+    append(location,font(12,NSFontWeightMedium),Muted);
+    append(entry[@"heading"],font(19,NSFontWeightSemibold),Ink);
+    if (tabs.selectedSegment==1){
+        NSString *severity=entry[@"severity"];
+        append(severity,font(13,NSFontWeightSemibold),[severity isEqual:@"High risk"]?Red:[severity isEqual:@"Suspicious"]?Amber:Muted);
+        append(entry[@"text"],font(14,NSFontWeightRegular),Ink);
+        append(@"Static evidence only. Execution is unknown.",font(12,NSFontWeightRegular),Muted);
+    } else {
+        append(tabs.selectedSegment==2?@"Untrusted preview · may contain secrets. Do not run.":@"Local evidence only · a match does not establish intent.",font(12,NSFontWeightRegular),Amber);
+        append(entry[@"text"],[NSFont monospacedSystemFontOfSize:13 weight:NSFontWeightRegular],Ink);
+    }
+    [self display:body];
+}
+- (void)addEntries:(NSDictionary *)data remote:(BOOL)remote {
+    if (![data isKindOfClass:NSDictionary.class]) return;
+    NSInteger tab=tabs.selectedSegment;
+    if (tab==2 && remote && data[@"source"]) {
+        [entries addObject:@{@"remote":@YES,@"heading":@"Downloaded script",@"text":data[@"source"]}];
+    }
+    if (tab==3 && data[@"sha256"]) {
+        [entries addObject:@{@"remote":@YES,@"heading":@"SHA-256",@"text":data[@"sha256"]}];
+    }
+    NSArray *items=data[tab==1?@"steps":tab==2?@"layers":@"indicators"];
+    for (NSDictionary *row in items) {
+        NSMutableDictionary *item=[@{@"remote":@(remote),@"line":row[@"line"]} mutableCopy];
+        if (row[@"span"]) item[@"span"]=row[@"span"];
+        if (tab==2) {
+            NSUInteger layer=[row[@"id"] unsignedIntegerValue];
+            item[@"heading"]=[NSString stringWithFormat:@"Layer %lu · %@",(unsigned long)layer,row[@"kind"]];
+            item[@"context"]=[NSString stringWithFormat:@"From layer %@, line %@",row[@"parent"],row[@"parentLine"]];
+            item[@"text"]=data[@"previews"][layer-1];
+        } else {
+            item[@"heading"]=tab==1?row[@"category"]:row[@"kind"];
+            item[@"text"]=tab==1?row[@"message"]:row[@"value"];
+            if (tab==1) item[@"severity"]=row[@"severity"];
+            if ([row[@"layer"] integerValue]) item[@"context"]=[NSString stringWithFormat:@"Layer %@, line %@",row[@"layer"],row[@"layerLine"]];
+        }
+        [entries addObject:item];
+    }
+}
+- (void)selectTab:(id)sender {
+    [self highlightLine:0];
+    [picker removeAllItems];
+    entries=[NSMutableArray new];
+    NSInteger tab=tabs.selectedSegment;
+    if (tab==0) {
+        picker.hidden=YES;
+        [self display:summary];
+        return;
+    }
+    [self addEntries:analysis remote:NO];
+    [self addEntries:analysis[@"inspection"] remote:YES];
+    for (NSDictionary *entry in entries) {
+        NSString *prefix=[entry[@"remote"] boolValue]?@"Downloaded · ":@"";
+        [picker addItemWithTitle:[NSString stringWithFormat:@"%ld of %lu   %@%@",
+            (long)picker.numberOfItems+1,(unsigned long)entries.count,prefix,entry[@"heading"]]];
+    }
+    picker.hidden=entries.count==0;
+    if (picker.hidden) {
+        NSString *emptyText=@[@"",@"No steps flagged in this sample.",@"No derived layers to display.",@"No supported indicators found."][tab];
+        [self display:[[NSAttributedString alloc] initWithString:emptyText attributes:@{
+            NSForegroundColorAttributeName:rgb(Muted),NSFontAttributeName:font(14,NSFontWeightRegular)}]];
+    } else {
+        [picker selectItemAtIndex:0];
+        [self selectEntry:nil];
+    }
+}
+- (void)exportReport:(id)sender {
+    if (!analysis) return;
+    NSMenu *formats=[[NSMenu alloc] initWithTitle:@"Export redacted report"];
+    for (NSString *format in @[@"JSON",@"Markdown"]) {
+        NSMenuItem *item=[formats addItemWithTitle:[@"Export " stringByAppendingString:format]
+            action:@selector(chooseFormat:) keyEquivalent:@""];
+        item.target=self;
+        item.tag=[format isEqual:@"JSON"]?5:6;
+    }
+    [formats popUpMenuPositioningItem:nil atLocation:NSMakePoint(0,NSHeight(exportButton.bounds)) inView:exportButton];
+}
+- (void)chooseFormat:(NSMenuItem *)sender { [NSApp stopModalWithCode:sender.tag]; }
+- (void)saveReport:(BOOL)json {
+    NSString *data=analysis[json?@"json":@"markdown"];
+    if (!data) return;
+    NSSavePanel *save=NSSavePanel.savePanel;
+    save.nameFieldStringValue=json?@"Yopo-report.json":@"Yopo-report.md";
+    save.message=@"The report excludes source text, previews and extracted indicator values. It includes the SHA-256 of any inspected script.";
+    if ([save runModal]!=NSModalResponseOK) return;
+    NSError *error=nil;
+    if (![data writeToURL:save.URL atomically:YES encoding:NSUTF8StringEncoding error:&error]) [NSApp presentError:error];
+}
+- (void)present:(NSString *)message details:(NSString *)extra inspect:(BOOL)canInspect code:(int)code {
+    analysis=extra?[NSJSONSerialization JSONObjectWithData:[extra dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil]:nil;
+    tabs.hidden=exportButton.hidden=!analysis;
+    tabs.selectedSegment=0;
+    picker.hidden=YES;
+    inspect.hidden=!canInspect;
+    resultFoot.hidden=!analysis && !canInspect;
+    empty.hidden=YES;
+    output.hidden=NO;
+    share.hidden=code!=10 && code!=11;
+    status.hidden=!share.hidden;
+    status.stringValue=code==2?@"Invalid input":@"Analysis complete";
+    safety.stringValue=[message containsString:@"Downloaded script ·"] ? @"Inspection · no commands run" : @"Local · no commands run";
+    unsigned tone=code==11?Red:code==0?Lime:Amber;
+    status.textColor=rgb(tone);
+    source.layer.borderColor=rgb(Border).CGColor;
+    NSMutableAttributedString *body=[NSMutableAttributedString new];
+    NSArray<NSString *> *lines=[message componentsSeparatedByString:@"\n"];
+    for (NSUInteger i=0;i<lines.count;i++) {
+        NSString *item=lines[i];
+        if (!item.length) continue;
+        NSMutableParagraphStyle *p=[NSMutableParagraphStyle new];
+        p.lineSpacing=3;
+        p.paragraphSpacing=i==0?5:16;
+        p.lineBreakMode=NSLineBreakByWordWrapping;
+        NSDictionary *attributes=@{NSFontAttributeName:font(i==0?24:14,i==0?NSFontWeightBold:NSFontWeightRegular),
+            NSForegroundColorAttributeName:rgb(i==0?tone:Ink),NSParagraphStyleAttributeName:p};
+        NSMutableAttributedString *row=[[NSMutableAttributedString alloc] initWithString:[item stringByAppendingString:@"\n"] attributes:attributes];
+        if ([item containsString:@" derived layer"] || [item hasPrefix:@"Coverage:"] || [item hasPrefix:@"Downloaded script ·"] || [item isEqualToString:@"SHA-256"]) {
+            [row addAttributes:@{NSForegroundColorAttributeName:rgb(Muted),NSFontAttributeName:font(13,NSFontWeightSemibold)}
+                          range:NSMakeRange(0,item.length)];
+        }
+        NSRange sep=[item rangeOfString:@" · "];
+        if ([item hasPrefix:@"Line "] && sep.location!=NSNotFound) {
+            [row addAttributes:@{NSForegroundColorAttributeName:rgb(Muted),
+                NSFontAttributeName:[NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightMedium]}
+                range:NSMakeRange(0,NSMaxRange(sep))];
+        }
+        [body appendAttributedString:row];
+    }
+    summary=body;
+    [self selectTab:nil];
+    NSAccessibilityPostNotification(reader,NSAccessibilityValueChangedNotification);
+}
+@end
+
+// Only the main thread enters this bridge. Slack sharing uses the displayed summary.
+static Workspace *workspace;
+int workspace_next(Receive receive, void *out) {
+    @autoreleasepool {
+        if (!workspace) {
+            startYopo();
+            workspace=[Workspace new];
+            [workspace.window makeKeyAndOrderFront:nil];
+            if (@available(macOS 14.0, *)) [NSApp activate];
+            else [NSApp activateIgnoringOtherApps:YES];
+        }
+        NSModalResponse response;
+        for (;;) {
+            response=[NSApp runModalForWindow:workspace.window];
+            if (response==5 || response==6) { [workspace saveReport:response==5]; continue; }
+            if (response==4) { slackAction(nil); continue; }
+            if (response!=3) break;
+            NSString *text=workspace.slackReport;
+            if (text && slackAction(text)) [workspace didSendReport];
+        }
+        if (response==1) {
+            sendText(workspace.sample,receive,out);
+            return 1;
+        }
+        if (response==2) return 2;
+        [workspace clear:nil];
+        [workspace.window orderOut:nil];
+        NSApp.mainMenu=nil;
+        workspace=nil;
+        return 0;
+    }
+}
+void workspace_report(const char *text,const char *details,bool inspect,int code) {
+    @autoreleasepool {
+        [workspace present:[NSString stringWithUTF8String:text]
+                   details:details?[NSString stringWithUTF8String:details]:nil inspect:inspect code:code];
+    }
+}

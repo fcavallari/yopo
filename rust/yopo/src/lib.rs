@@ -1,0 +1,715 @@
+pub use report::escaped as preview_text;
+mod applescript;
+mod explain;
+pub mod remote;
+mod report;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use explain::{command_name, normalized_name};
+use std::time::{Duration, Instant};
+use tree_sitter::{Node, ParseOptions, Parser};
+
+pub const LIMIT: usize = 256 * 1024;
+
+#[derive(Debug)]
+pub struct Finding {
+    pub id: &'static str,
+    pub line: usize,
+    position: report::Position,
+    order: usize,
+    level: i32,
+    message: &'static str,
+}
+#[derive(Default)]
+pub struct Report {
+    pub findings: Vec<Finding>,
+    invalid: bool,
+    evidence: report::Evidence,
+    targets: remote::Targets,
+}
+
+impl std::fmt::Debug for Report {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Report")
+            .field("findings", &self.findings)
+            .field("invalid", &self.invalid)
+            .finish_non_exhaustive()
+    }
+}
+impl Report {
+    pub fn code(&self) -> i32 {
+        if self.invalid {
+            2
+        } else {
+            self.findings
+                .iter()
+                .map(|f| f.level)
+                .max()
+                .unwrap_or_default()
+        }
+    }
+    fn verdict(&self) -> (&'static str, &'static str) {
+        match self.code() {
+            2 => (
+                "Not analyzed",
+                "Enter up to 256 KiB of nonempty text without null bytes.",
+            ),
+            11 => (
+                "High risk",
+                "Do not run this command. Contact your security team.",
+            ),
+            10 if self
+                .findings
+                .iter()
+                .all(|f| f.level == 0 || f.id == "partial") =>
+            {
+                (
+                    "Inconclusive",
+                    "Do not run this command until you understand the parts Yopo could not analyze.",
+                )
+            }
+            10 => (
+                "Suspicious",
+                "Verify the source and purpose before running this command.",
+            ),
+            _ => (
+                "No warning signs found",
+                "This check is limited and cannot guarantee safety.",
+            ),
+        }
+    }
+    pub fn render(&self) -> String {
+        let (title, action) = self.verdict();
+        let layers = self.evidence.layers.len();
+        let indicators = self.evidence.indicators.len();
+        let mut result = format!(
+            "{title}\n{action}\nCoverage: {}\n{layers} derived layer{} · {indicators} indicator{}",
+            self.coverage(),
+            if layers == 1 { "" } else { "s" },
+            if indicators == 1 { "" } else { "s" }
+        );
+        if self.evidence.truncated {
+            result.push_str("\nEvidence list truncated.");
+        }
+        for f in &self.findings {
+            let layer = if f.position.layer == 0 {
+                String::new()
+            } else {
+                format!("Layer {} · ", f.position.layer)
+            };
+            result.push_str(&format!("\n\nLine {} · {layer}{}", f.line, f.message));
+        }
+        result
+    }
+    fn add(&mut self, line: usize, level: i32, id: &'static str, message: &'static str) {
+        let position = self.evidence.position;
+        if self.findings.iter().any(|f| {
+            f.id == id
+                && f.level >= level
+                && (id == "partial" || (f.position == position && f.line == line))
+        }) {
+            return;
+        }
+        if self.findings.len() >= 64 {
+            self.evidence.truncated = true;
+            if self.findings.iter().any(|f| f.id == id && f.level >= level) {
+                return;
+            }
+        }
+        self.findings.push(Finding {
+            position,
+            order: self.findings.len(),
+            line,
+            level,
+            id,
+            message,
+        });
+    }
+    fn partial(&mut self, line: usize) {
+        self.add(
+            line,
+            10,
+            "partial",
+            "Some of the text is dynamic, invalid or unsupported.",
+        );
+    }
+}
+
+pub fn check(input: &str) -> Report {
+    if input.len() > LIMIT || input.trim().is_empty() || input.contains('\0') {
+        return Report {
+            invalid: true,
+            ..Default::default()
+        };
+    }
+    let mut scan = Scan {
+        report: Report::default(),
+        remaining: LIMIT,
+        deadline: Instant::now() + Duration::from_secs(2),
+        commands: 0,
+    };
+    scan.report.evidence.position.row = 1;
+    scan.layer(input, 0, None);
+    scan.report
+        .findings
+        .sort_by_key(|f| std::cmp::Reverse((f.level, f.id != "partial")));
+    scan.report
+}
+
+struct Scan {
+    report: Report,
+    remaining: usize,
+    deadline: Instant,
+    commands: usize,
+}
+
+#[derive(Default)]
+struct Layer {
+    download: bool,
+    decoded_stage: Option<usize>,
+    quarantine: Option<(usize, report::Position)>,
+}
+
+fn children(n: Node<'_>) -> impl Iterator<Item = Node<'_>> {
+    let mut cursor = n.walk();
+    n.named_children(&mut cursor)
+        .collect::<Vec<_>>()
+        .into_iter()
+}
+fn literal(s: &str) -> Option<&str> {
+    if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') && !s[1..s.len() - 1].contains('\'')
+    {
+        return Some(&s[1..s.len() - 1]);
+    }
+    let value = s
+        .strip_prefix('"')
+        .and_then(|t| t.strip_suffix('"'))
+        .unwrap_or(s);
+    (!value.contains(['$', '\\', '\u{60}', '"', '\'', '*', '?', '[', '{', '}'])).then_some(value)
+}
+fn shell(name: &str) -> bool {
+    matches!(name, "sh" | "bash" | "zsh" | "dash" | "ksh")
+}
+fn basename(s: &str) -> &str {
+    s.rsplit('/').next().unwrap_or(s).trim_start_matches('=')
+}
+fn listed(s: &str) -> bool {
+    matches!(
+        s,
+        "https://sh.rustup.rs"
+            | "https://sh.rustup.rs/"
+            | "https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh"
+    ) || s
+        .strip_prefix("https://raw.githubusercontent.com/nvm-sh/nvm/")
+        .and_then(|t| t.strip_suffix("/install.sh"))
+        .is_some_and(|v| {
+            !v.is_empty()
+                && v.split('.')
+                    .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric()))
+        })
+}
+
+impl Scan {
+    fn nested(&mut self, line: usize, kind: &'static str, text: &str, depth: usize) {
+        let parent = self.report.evidence.position;
+        if let Some(layer) = self.report.preview(line, kind, text) {
+            self.report.evidence.position = report::Position {
+                layer,
+                row: 1,
+                span: parent.span,
+            };
+            self.layer(text, depth + 1, Some(line));
+            self.report.evidence.position = parent;
+        } else {
+            self.report.partial(line);
+        }
+    }
+    fn layer(&mut self, s: &str, depth: usize, origin: Option<usize>) {
+        let line = origin.unwrap_or(1);
+        if depth > 3
+            || (depth > 0 && s.len() > self.remaining)
+            || Instant::now() > self.deadline
+            || s.trim().is_empty()
+        {
+            self.report.partial(line);
+            return;
+        }
+        if depth > 0 {
+            self.remaining -= s.len();
+        }
+        if let Some((i,_))=s.split('\n').enumerate().find(|(_,l)|l.chars().any(|c|matches!(c,'\u{ad}'|'\u{200b}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}') || (c.is_control() && c!='\t' && c!='\r'))){
+            self.report.evidence.position.row=i+1;
+            self.report.add(origin.unwrap_or(i+1),10,"invisible","The text contains invisible or control characters.");
+        }
+        self.report.evidence.position.row = 1;
+        let mut parser = Parser::new();
+        if parser
+            .set_language(&tree_sitter_bash::LANGUAGE.into())
+            .is_err()
+        {
+            self.report.partial(line);
+            return;
+        }
+        let mut expired = |_: &tree_sitter::ParseState| Instant::now() > self.deadline;
+        let Some(tree) = parser.parse_with_options(
+            &mut |i, _| &s.as_bytes()[i..],
+            None,
+            Some(ParseOptions::new().progress_callback(&mut expired)),
+        ) else {
+            self.report.partial(line);
+            return;
+        };
+        let root = tree.root_node();
+        let before = self.commands;
+        if root.has_error() {
+            self.report.partial(line);
+        }
+        let mut layer = Layer::default();
+        let mut stack = vec![(root, 0)];
+        while let Some((n, d)) = stack.pop() {
+            self.report.evidence.position.row = n.start_position().row + 1;
+            if depth == 0 {
+                self.report.evidence.position.span = Some((n.start_byte(), n.end_byte()));
+            }
+            let at = origin.unwrap_or(n.start_position().row + 1);
+            if d > 96 || Instant::now() > self.deadline {
+                self.report.partial(at);
+                break;
+            }
+            match n.kind() {
+                "command" => {
+                    self.commands += 1;
+                    self.command(n, s, at, depth, &mut layer);
+                }
+                "concatenation"
+                    if n.parent().is_some_and(|p| p.kind() == "command_name")
+                        && command_name(&s[n.byte_range()]).is_some() => {}
+                "program"
+                | "list"
+                | "pipeline"
+                | "comment"
+                | "command_name"
+                | "word"
+                | "string"
+                | "string_content"
+                | "raw_string"
+                | "number"
+                | "command_substitution" => (),
+                _ => self.report.partial(at),
+            }
+            let nodes = children(n).collect::<Vec<_>>();
+            stack.extend(nodes.into_iter().rev().map(|child| (child, d + 1)));
+        }
+        if self.commands == before {
+            self.report.partial(line);
+        }
+        if let Some((at, position)) = layer.quarantine {
+            self.report.evidence.position = position;
+            if layer.download {
+                self.report.add(
+                    at,
+                    11,
+                    "quarantine-removal-download",
+                    "The command combines a download with removal of quarantine attributes.",
+                );
+            } else {
+                self.report.add(
+                    at,
+                    10,
+                    "protection-weakened",
+                    "The command removes attributes that may include the macOS quarantine flag.",
+                );
+            }
+        }
+    }
+
+    fn command(&mut self, n: Node<'_>, s: &str, line: usize, depth: usize, layer: &mut Layer) {
+        let text = |node: Node<'_>| &s[node.byte_range()];
+        let Some(cmd) = n.child_by_field_name("name") else {
+            self.report.partial(line);
+            return;
+        };
+        let mut cursor = n.walk();
+        let mut words = std::iter::once(text(cmd))
+            .chain(n.children_by_field_name("argument", &mut cursor).map(text));
+        let mut resolved = String::new();
+        let mut disguised = false;
+        for word in words.by_ref() {
+            let Some(v) = command_name(word) else {
+                self.report.partial(line);
+                return;
+            };
+            disguised = literal(word).is_none() && word != v;
+            resolved = v;
+            let v = resolved.as_str();
+            let name = basename(v);
+            if v.contains('/')
+                && !["/usr/bin/", "/bin/", "/usr/sbin/", "/sbin/"]
+                    .iter()
+                    .any(|prefix| v.strip_prefix(prefix) == Some(name))
+            {
+                self.report.partial(line);
+            }
+            if name == "sudo" {
+                self.report
+                    .add(line, 0, "sudo", "The command requests elevated privileges.");
+            }
+            if !matches!(name, "sudo" | "env" | "command" | "exec" | "nohup") {
+                break;
+            }
+        }
+        let name = basename(&resolved);
+        let raw: Vec<_> = words.collect();
+        let args: Vec<_> = raw.iter().map(|a| literal(a).unwrap_or(a)).collect();
+        let args = args.as_slice();
+        if raw
+            .iter()
+            .any(|a| literal(a).is_none() && !a.contains("$("))
+        {
+            self.report.partial(line);
+        }
+        self.report.evidence.indicators(name, args, line);
+        if matches!(
+            name,
+            "cat"
+                | "cp"
+                | "mv"
+                | "tar"
+                | "zip"
+                | "ditto"
+                | "rsync"
+                | "sqlite3"
+                | "scp"
+                | "curl"
+                | "find"
+        ) {
+            for arg in args {
+                if [
+                    "Login Data",
+                    "Cookies",
+                    "logins.json",
+                    "key4.db",
+                    "Cookies.binarycookies",
+                ]
+                .iter()
+                .any(|file| arg.ends_with(&format!("/{file}")))
+                {
+                    self.report.add(line,10,"browser-data","A file argument resembles a browser credential or cookie store. Access is unconfirmed.");
+                }
+                if arg.ends_with("/wallet.dat")
+                    || arg.contains("/Electrum/wallets/")
+                    || arg.contains("/Exodus/exodus.wallet/")
+                {
+                    self.report.add(
+                        line,
+                        10,
+                        "wallet-data",
+                        "A file argument references a possible cryptocurrency wallet.",
+                    );
+                }
+            }
+        }
+        let has = |v: &str| args.contains(&v);
+        let next = n
+            .next_named_sibling()
+            .filter(|_| n.parent().is_some_and(|p| p.kind() == "pipeline"));
+        let destination = next
+            .and_then(|x| x.child_by_field_name("name"))
+            .and_then(|x| normalized_name(text(x)))
+            .filter(|v| shell(v));
+        let to_shell = destination.is_some();
+        let mut ancestor = n.parent();
+        let mut substitution = false;
+        while let Some(p) = ancestor {
+            if p.kind() == "command_substitution" {
+                substitution = true;
+            }
+            if p.kind() == "command" {
+                break;
+            }
+            ancestor = p.parent();
+        }
+        let shell_sub = substitution
+            && ancestor
+                .and_then(|x| x.child_by_field_name("name"))
+                .and_then(|x| normalized_name(text(x)))
+                .is_some_and(|v| shell(&v));
+        let run = to_shell || shell_sub;
+        match name {
+            "curl" | "wget" | "git" if name != "git" || has("clone") => {
+                layer.download = true;
+                self.report.targets.consider(name, args, depth);
+                let risky = self
+                    .report
+                    .explain_download(line, name, disguised, args, run);
+                if risky && run {
+                    if let Some(dest) = destination {
+                        self.report.preview(
+                            line,
+                            "Reconstructed flow · arguments omitted",
+                            &format!("{name} [source omitted] -> {dest}"),
+                        );
+                        if dest == "zsh" {
+                            self.report.add(
+                                line,
+                                0,
+                                "zsh-pipe",
+                                "The | zsh pipeline sends the output to the Zsh interpreter.",
+                            );
+                        }
+                    }
+                    return;
+                }
+                let known = !risky
+                    && name == "curl"
+                    && args.iter().filter(|a| listed(a)).count() == 1
+                    && args.iter().all(|a| {
+                        listed(a)
+                            || (a.starts_with('-') && a[1..].chars().all(|c| "fsSLq".contains(c)))
+                    });
+                if known {
+                    self.report.add(
+                        line,
+                        0,
+                        "download-listed",
+                        "Known installation source. Yopo hasn't checked the remote content.",
+                    );
+                } else if run && args.iter().any(|v| v.starts_with("http://")) {
+                    self.report.add(
+                        line,
+                        11,
+                        "download-run-insecure",
+                        "The command links an unencrypted HTTP download to a shell.",
+                    );
+                } else if run {
+                    self.report.add(line,10,"download-run-unlisted","The command links a download from an unfamiliar source to a shell. Yopo hasn't checked the remote content.");
+                } else {
+                    self.report.add(
+                        line,
+                        10,
+                        "download-unlisted",
+                        "The command downloads content from an unfamiliar source.",
+                    );
+                }
+            }
+            "launchctl" if has("load") || has("bootstrap") || has("enable") => {
+                self.report.add(line,10,"launch-service","The command requests that macOS load or enable a service. Check whether it can start automatically.");
+            }
+            "cp" | "mv" | "install"
+                if args
+                    .iter()
+                    .any(|a| a.contains("/LaunchAgents/") || a.contains("/LaunchDaemons/")) =>
+            {
+                self.report.add(
+                    line,
+                    10,
+                    "launch-path",
+                    "A file operation references a macOS startup folder.",
+                );
+            }
+            "chmod" if args.iter().any(|a| a.contains("+x")) => {
+                self.report.add(
+                    line,
+                    0,
+                    "executable",
+                    "The +x option requests permission to execute a file.",
+                );
+                self.report.partial(line);
+            }
+            "pbpaste" => {
+                self.report.add(
+                    line,
+                    10,
+                    "read-clipboard",
+                    "The command requests access to the clipboard.",
+                );
+            }
+            "osascript" => self.applescript(&raw, line, depth),
+            "zip" | "tar" | "ditto" => {
+                self.report.add(line,0,"archive","An archive or copy utility appears in the command. Check which files it references.");
+                self.report.partial(line);
+            }
+            "xattr"
+                if (has("com.apple.quarantine")
+                    && args.iter().any(|a| a.starts_with('-') && a.contains('d')))
+                    || args.iter().any(|a| a.starts_with('-') && a.contains('c')) =>
+            {
+                layer.quarantine = Some((line, self.report.evidence.position))
+            }
+            "security"
+                if args.iter().any(|a| {
+                    matches!(
+                        *a,
+                        "find-generic-password" | "find-internet-password" | "dump-keychain"
+                    )
+                }) =>
+            {
+                self.report.add(
+                    line,
+                    11,
+                    "keychain-access",
+                    "The command requests data from the macOS Keychain.",
+                )
+            }
+            "spctl" | "csrutil" | "socketfilterfw"
+                if has("disable")
+                    || has("--master-disable")
+                    || has("--global-disable")
+                    || has("off") =>
+            {
+                self.report.add(
+                    line,
+                    10,
+                    "protection-weakened",
+                    "The command includes an instruction to weaken system protections.",
+                )
+            }
+            "diskutil"
+                if args
+                    .iter()
+                    .any(|a| matches!(*a, "eraseDisk" | "zeroDisk" | "eraseVolume")) =>
+            {
+                self.report.add(
+                    line,
+                    11,
+                    "destructive",
+                    "The command requests erasure of a disk or volume.",
+                );
+            }
+            "rm" => {
+                let flag = |c| {
+                    args.iter()
+                        .any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains(c))
+                };
+                if (flag('r') || flag('R') || has("--recursive"))
+                    && (flag('f') || has("--force"))
+                    && args.iter().any(|a| {
+                        matches!(
+                            a.trim_matches('"').trim_end_matches('/'),
+                            "" | "~"
+                                | "$HOME"
+                                | "\u{24}{HOME}"
+                                | "/Users"
+                                | "/Library"
+                                | "/System"
+                                | "/*"
+                        )
+                    })
+                {
+                    self.report.add(
+                        line,
+                        11,
+                        "destructive",
+                        "The command requests forced recursive deletion of a sensitive directory.",
+                    );
+                } else {
+                    self.report.add(
+                        line,
+                        10,
+                        "delete",
+                        "The command includes an instruction to delete files.",
+                    );
+                }
+            }
+            "base64" | "rev" | "xxd" | "openssl"
+                if (run || name == "base64")
+                    && (name == "rev"
+                        || has("-d")
+                        || has("-D")
+                        || has("--decode")
+                        || has("-r")) =>
+            {
+                if run {
+                    self.report.add(
+                        line,
+                        11,
+                        "decode-run",
+                        "The command links a decoding step to a shell.",
+                    );
+                }
+                let encoded = n
+                    .prev_named_sibling()
+                    .filter(|p| {
+                        name == "base64"
+                            && n.parent().is_some_and(|par| par.kind() == "pipeline")
+                            && p.children_by_field_name("argument", &mut p.walk()).count() == 1
+                            && p.child_by_field_name("name")
+                                .is_some_and(|x| text(x) == "echo")
+                    })
+                    .and_then(|p| p.child_by_field_name("argument"))
+                    .and_then(|a| literal(text(a)));
+                if let Some(inner) = encoded
+                    .and_then(|a| STANDARD.decode(a).ok())
+                    .and_then(|b| String::from_utf8(b).ok())
+                {
+                    if run {
+                        layer.decoded_stage = Some(n.id());
+                        self.nested(line, "Decoded Base64", &inner, depth);
+                    } else {
+                        self.report.preview(line, "Decoded Base64", &inner);
+                    }
+                } else if run {
+                    self.report.partial(line);
+                }
+            }
+            v if shell(v) => {
+                if let Some(i) = args.iter().position(|a| *a == "-c") {
+                    if i != 0 || args.len() != 2 {
+                        self.report.partial(line);
+                    }
+                    match raw.get(i + 1) {
+                        Some(a) if literal(a).is_some() => self.nested(
+                            line,
+                            "Text passed to the shell",
+                            literal(a).unwrap(),
+                            depth,
+                        ),
+                        // The nested curl is analyzed independently by the AST walk.
+                        Some(
+                            &r#""$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)""#,
+                        ) => {}
+                        _ => self.report.partial(line),
+                    }
+                } else if let Some(prev) = n
+                    .prev_named_sibling()
+                    .filter(|_| n.parent().is_some_and(|p| p.kind() == "pipeline"))
+                {
+                    let source = prev
+                        .child_by_field_name("name")
+                        .and_then(|v| normalized_name(text(v)))
+                        .unwrap_or_default();
+                    if !matches!(source.as_str(), "curl" | "wget") {
+                        self.report.add(
+                            line,
+                            10,
+                            "pipe-shell",
+                            "A shell receives the output of another command as input.",
+                        );
+                        if layer.decoded_stage == Some(prev.id()) {
+                            // The decoder stage already analyzed its literal input.
+                        } else if source == "echo"
+                            && prev
+                                .children_by_field_name("argument", &mut prev.walk())
+                                .count()
+                                == 1
+                            && let Some(inner) = prev
+                                .child_by_field_name("argument")
+                                .and_then(|a| literal(text(a)))
+                        {
+                            self.nested(line, "Piped shell input", inner, depth);
+                        } else {
+                            self.report.partial(line);
+                        }
+                    }
+                    if !args.is_empty() {
+                        self.report.partial(line);
+                    }
+                } else {
+                    self.report.partial(line);
+                }
+            }
+            "echo" | "printf" | "ls" | "pwd" | "whoami" | "date" | "id" | "uname" | "base64"
+            | "cat" | "true" | "false" => (),
+            _ => self.report.partial(line),
+        }
+    }
+}
