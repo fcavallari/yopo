@@ -4,7 +4,7 @@
 
 Yopo is an open-source macOS app and command-line tool built in Rust. It helps you review shell commands and deobfuscate AppleScript before you run them. The initial analysis works offline and never executes the code you provide.
 
-**[Download Yopo 0.4.0 for Apple Silicon](https://github.com/fcavallari/yopo/releases/download/v0.4.0/Yopo-0.4.0-macos-arm64.zip)** · [Release notes and SHA-256 checksum](https://github.com/fcavallari/yopo/releases/tag/v0.4.0)
+**[Download Yopo 0.4.1 for Apple Silicon](https://github.com/fcavallari/yopo/releases/download/v0.4.1/Yopo-0.4.1-macos-arm64.zip)** · [Release notes and SHA-256 checksum](https://github.com/fcavallari/yopo/releases/tag/v0.4.1)
 
 Extract the ZIP and move `Yopo.app` to Applications. The app has an ad hoc signature and has not been notarized by Apple. macOS may block it from opening.
 
@@ -14,7 +14,7 @@ Choose **Shell command** or **AppleScript**, paste the text into Yopo, and revie
 
 By default, Yopo reads the clipboard only on request. The CLI accepts `--clipboard` for a single read.
 
-### Optional Clipboard Monitor in 0.4.0
+### Optional Clipboard Monitor
 
 The [Clipboard Monitor](rust/yopo/README.md#clipboard-monitor) is included in Yopo.app and requires macOS 15.4 or later. Monitoring starts off every time you launch Yopo.
 

@@ -16,7 +16,7 @@ Click **About Yopo** in the header or choose **Yopo → About Yopo** to see the 
 
 ## Download for Apple Silicon
 
-[Download Yopo 0.4.0 for macOS (ZIP)](https://github.com/fcavallari/yopo/releases/download/v0.4.0/Yopo-0.4.0-macos-arm64.zip) or [view the release notes and SHA-256 checksum](https://github.com/fcavallari/yopo/releases/tag/v0.4.0). Extract the ZIP and move **Yopo.app** to Applications.
+[Download Yopo 0.4.1 for macOS (ZIP)](https://github.com/fcavallari/yopo/releases/download/v0.4.1/Yopo-0.4.1-macos-arm64.zip) or [view the release notes and SHA-256 checksum](https://github.com/fcavallari/yopo/releases/tag/v0.4.1). Extract the ZIP and move **Yopo.app** to Applications.
 
 This experimental build has an ad hoc signature and has not been notarized by Apple. macOS may block it. See [Apple’s guidance on opening apps safely](https://support.apple.com/en-us/102445) or build from source below.
 
@@ -31,7 +31,7 @@ open target/release/Yopo.app
 
 You can also double-click `target/release/Yopo.app` in Finder to launch Yopo with its own Dock icon, without opening Terminal. The standalone CLI remains at `target/release/yopo-rs`.
 
-### Prepare the 0.4.0 distribution ZIP
+### Prepare the 0.4.1 distribution ZIP
 
 This build uses a local ad hoc signature and needs no paid Apple Developer account. Use Python 3 and install `cargo-audit`, then package the app.
 
@@ -40,7 +40,7 @@ cargo install cargo-audit --locked
 sh build-release.sh
 ~~~
 
-The script checks formatting, Clippy, tests, RustSec advisories and version consistency. It builds and signs the Apple Silicon app, verifies that App Sandbox is active at startup and prints the SHA-256 of `target/release/Yopo-0.4.0-macos-arm64.zip`. Publish the checksum with the ZIP so people can verify the file they downloaded.
+The script checks formatting, Clippy, tests, RustSec advisories and version consistency. It builds and signs the Apple Silicon app, verifies that App Sandbox is active at startup and prints the SHA-256 of `target/release/Yopo-0.4.1-macos-arm64.zip`. Publish the checksum with the ZIP so people can verify the file they downloaded.
 
 The ZIP is **not notarized**. macOS may block its first launch because it cannot verify the developer. After checking the published checksum and source, users who choose to run it can use **System Settings → Privacy & Security → Open Anyway** for this app, as described in [Apple's guidance](https://support.apple.com/en-us/102445). Do not disable Gatekeeper globally or remove quarantine attributes to open it.
 
@@ -76,7 +76,7 @@ Clipboard contents can include personal information. macOS may ask for permissio
 
 ## Clipboard Monitor
 
-The 0.4.0 download includes the Clipboard Monitor in **Yopo.app** on macOS 15.4 or later. The menu bar controls are available only in the app. Every launch starts with monitoring off, even if macOS remembers a permission.
+The 0.4.1 download includes the Clipboard Monitor in **Yopo.app** on macOS 15.4 or later. The menu bar controls are available only in the app. Every launch starts with monitoring off, even if macOS remembers a permission.
 
 1. Click **Clipboard Monitor · Off** or choose **Yopo → Clipboard Monitor → Start monitoring…**. Read the privacy notice. Cancel leaves monitoring off.
 2. If you see **Access needed**, check the clipboard permission for Yopo in System Settings. Continuous checks require **Always Allow**. If Yopo is missing, choose **Test access** and copy a harmless phrase within 30 seconds. This requests access for one new copy and discards the text. Use **Retry** after changing the setting. You can keep automatic access disabled and paste manually.
