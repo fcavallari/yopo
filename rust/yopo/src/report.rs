@@ -36,10 +36,10 @@ fn category(id: &str) -> &'static str {
         "zsh-pipe" => "Zsh input",
         "download-run-insecure" => "Insecure download",
         "redirects" => "Redirects",
-        "pipe-shell" | "remote-shell" | "apple-shell" => "Shell execution",
+        "pipe-shell" | "remote-shell" | "apple-shell" | "apple-shell-unknown" => "Shell execution",
         "launch-path" | "launch-service" => "Persistence",
         "browser-data" | "wallet-data" | "keychain-access" | "read-clipboard" => "Sensitive data",
-        "automation" => "AppleScript",
+        "automation" | "hidden-answer" | "run-script" => "AppleScript",
         "delete" | "destructive" => "File deletion",
         "executable" | "sudo" => "Permissions",
         "quarantine-removal-download" | "protection-weakened" => "System protection",
@@ -155,14 +155,23 @@ impl Report {
         })).collect();
         let mut steps = self.findings.iter().collect::<Vec<_>>();
         steps.sort_by_key(|f| f.order);
-        json!({"schemaVersion":1,"risk":self.verdict().0,"recommendation":self.verdict().1,
+        let mut data = json!({"schemaVersion":1,"risk":self.verdict().0,"recommendation":self.verdict().1,
             "coverage":self.coverage(),"execution":"unknown","truncated":self.evidence.truncated,
             "steps":steps.iter().map(|f|f.record()).collect::<Vec<_>>(),"layers":layers,
-            "indicatorCount":self.evidence.indicators.len()})
+            "indicatorCount":self.evidence.indicators.len()});
+        if self.decoded.is_some() {
+            data["language"] = json!("AppleScript");
+        }
+        data
     }
     pub fn markdown(&self) -> String {
         let mut text = format!(
-            "# Yopo · {}\n\n{}\n\nCoverage: {}  \nExecution: unknown\n\n## Findings\n",
+            "# Yopo{} · {}\n\n{}\n\nCoverage: {}  \nExecution: unknown\n\n## Findings\n",
+            if self.decoded.is_some() {
+                " · AppleScript"
+            } else {
+                ""
+            },
             self.verdict().0,
             self.verdict().1,
             self.coverage()
@@ -215,6 +224,9 @@ impl Report {
             if let Some(span) = layer.parent.span {
                 report["layers"][i]["span"] = json!(span);
             }
+        }
+        if let Some(decoded) = &self.decoded {
+            report["decoded"] = json!(decoded);
         }
         report["previews"] = json!(
             self.evidence

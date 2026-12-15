@@ -1,6 +1,18 @@
 # Yopo for macOS in Rust
 
-Yopo checks shell commands without running them. This standalone experimental binary uses Rust and the Tree-sitter Bash grammar for analysis, with an Objective-C bridge to AppKit for the window and clipboard. It uses system libraries at runtime and has been tested on Apple Silicon. The app and command-line interface use English only.
+**Codecatcher** is Yopo’s workspace for reviewing commands and AppleScript before you run them. Choose **Command** or **AppleScript** to switch modes without losing the sample.
+
+Yopo checks shell commands and reconstructs AppleScript without running either. This standalone experimental binary uses Rust and the Tree-sitter Bash grammar for analysis, with an Objective-C bridge to AppKit for the window and clipboard. It uses system libraries at runtime and has been tested on Apple Silicon. The app and command-line interface use English only.
+
+## Why Yopo?
+
+Yopo takes its name from a preparation made from the seeds of *Anadenanthera peregrina*. Some Indigenous communities in the Orinoco basin use it in [visionary rituals](https://pubmed.ncbi.nlm.nih.gov/17610173/). The idea of seeing beyond a first impression inspired the name. It also spells out *You Outfox Pesky Obfuscators*.
+
+The icon draws on a separate image, a dreamcatcher woven from circuit traces. That gave us **Codecatcher**. A line of AppleScript might look like a handful of numbers until you see the command those numbers spell out.
+
+*See through the illusion. Catch the code.*
+
+Open **Yopo → About Yopo** in the app built from source to see the story and the app version.
 
 ## Download for Apple Silicon
 
@@ -20,6 +32,14 @@ open target/release/Yopo.app
 You can also double-click `target/release/Yopo.app` in Finder to launch Yopo with its own Dock icon, without opening Terminal. The standalone CLI remains at `target/release/yopo-rs`.
 
 Paste text into **Sample** or click **Load example**. Click **Analyze** or press **⌘ Enter**. Enter alone inserts a newline. Never paste the sample into a Terminal prompt.
+
+### AppleScript mode (local source build)
+
+Select **AppleScript**, paste plain source text or choose **Load example**, then press **⌘ Enter**. Open **Decoded** to compare the reconstruction with the original. The preview omits comments and may contain secrets. **Layers** shows fully resolved shell arguments. The app never runs the script or offers downloads from embedded commands. This mode is available in the GUI built from source after v0.2.0.
+
+The static evaluator supports simple assignments, parentheses, concatenation, character IDs, ASCII characters, string ID lists, literal Base64 and hex text, shell quoting and positive or negative item indices in single-line lists. It flags masked prompts and some browser profile paths. It keeps unsupported statements visible and marks coverage partial. Loops, dynamic expressions and compiled scripts (.scpt or .scptd) are outside its scope. Reconstructed text stays out of JSON, Markdown and Slack reports.
+
+### Reviewing results
 
 **Result** shows the verdict, recommendation and findings by line. The sample stays visible next to the report. Editing it hides the previous result and disables the previous inspection. Click **Clear** to remove it from the window. Closing the window returns the last analysis code, or 130 if you never ran a check.
 

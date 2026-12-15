@@ -4,13 +4,13 @@ Yopo é um analisador defensivo e local para AppleScript/`osascript` ofuscado.
 A análise não executa amostras, subprocessos ou automações macOS. O analisador de AppleScript funciona offline. A inspeção opcional de instaladores
 e as consultas ao MalwareBazaar podem acessar a rede.
 
-O nome evoca a ideia de enxergar através da cortina da ofuscação, e também é
-um acrônimo: You Outfox Pesky Obfuscators. Yopo é um nome de origem ameríndia,
-usado sobretudo na Colômbia e na Venezuela (bacia do Orinoco), para a árvore
-*Anadenanthera peregrina* e o preparado tradicional feito de suas sementes. No
-Brasil, a mesma espécie é conhecida como angico, angico-vermelho ou paricá. As
-sementes contêm principalmente bufotenina (5-HO-DMT), com quantidades menores de
-DMT e 5-MeO-DMT, triptaminas que agem nos receptores de serotonina.
+## Por que Yopo?
+
+Yopo é o nome de um preparado feito com sementes da árvore *Anadenanthera peregrina*. Alguns povos indígenas da bacia do Orinoco o utilizam em [rituais ligados a experiências visionárias](https://pubmed.ncbi.nlm.nih.gov/17610173/). A ideia de enxergar além da primeira impressão inspirou o nome do projeto, que também forma o acrônimo *You Outfox Pesky Obfuscators*.
+
+O ícone do app para macOS veio de outra inspiração, o filtro dos sonhos. No nosso desenho, fios se cruzam e viram trilhas de circuito. Foi daí que surgiu **Codecatcher**. Antes de colar um comando no Terminal, você pode colocá-lo nessa trama e ver o que ele esconde. Letras soltas e números, por exemplo, podem formar uma instrução para baixar um arquivo.
+
+*See through the illusion. Catch the code.*
 
 ## Conferir um comando antes de colar no Terminal
 

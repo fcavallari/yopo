@@ -19,7 +19,7 @@ static void schedule(void (^action)(void)) {
 
 static void snapshot(NSString *name) {
     if (!getenv("YOPO_SNAPSHOTS")) return;
-    NSView *view=workspace.window.contentView;
+    NSView *view=([name isEqualToString:@"about"]?(NSWindow *)[workspace valueForKey:@"aboutPanel"]:workspace.window).contentView;
     [view displayIfNeeded];
     NSBitmapImageRep *image=[view bitmapImageRepForCachingDisplayInRect:view.bounds];
     [view cacheDisplayInRect:view.bounds toBitmapImageRep:image];
@@ -42,6 +42,7 @@ static BOOL fakeSlack(NSString *url, NSData *payload) {
 int main(void) {
     @autoreleasepool {
         alarm(25);
+        startYopo();
         NSString *fixture=[@"https://hooks.slack.com/" stringByAppendingString:@"services/TTEST/BTEST/fake"];
         assert(validWebhook(fixture));
         assert(!validWebhook([fixture stringByAppendingString:@"?x=1"]));
@@ -110,6 +111,23 @@ int main(void) {
         schedule(^{[NSApp stopModalWithCode:NSAlertSecondButtonReturn];});
         assert(sendReviewedReport(fixture,report,fakeSlack) && posts==1);
         schedule(^{
+            NSMenu *appMenu=NSApp.mainMenu.itemArray.firstObject.submenu;
+            NSInteger index=[appMenu indexOfItemWithTitle:@"About Yopo"];
+            [appMenu update];
+            assert(index>=0 && [appMenu itemAtIndex:index].enabled);
+            [appMenu performActionForItemAtIndex:index];
+            NSPanel *panel=[workspace valueForKey:@"aboutPanel"];
+            assert(panel.visible && [panel.title isEqualToString:@"About Yopo"]);
+            BOOL signature=NO;
+            for (NSView *view in panel.contentView.subviews) {
+                if ([view isKindOfClass:NSTextField.class] &&
+                    [[(NSTextField *)view stringValue] isEqual:@"See through the illusion. Catch the code."]) signature=YES;
+            }
+            assert(signature);
+            snapshot(@"about");
+            [panel performClose:nil];
+            assert(!panel.visible && [workspace.slackReport isEqual:report]);
+            assert([workspace.sample containsString:@"base64"]);
             snapshot(@"resultado");
             tabs.selectedSegment=1; [workspace selectTab:nil];
             assert(picker.numberOfItems==2);
@@ -150,6 +168,28 @@ int main(void) {
             assert(!workspace.slackReport);
             assert(!workspace.sample.length && [[workspace valueForKey:@"inspect"] isHidden]);
             snapshot(@"compacto");
+            NSSegmentedControl *language=[workspace valueForKey:@"language"];
+            language.selectedSegment=1;
+            [workspace changeLanguage:nil];
+            assert([[[workspace valueForKey:@"title"] stringValue] isEqualToString:@"Codecatcher"]);
+            [workspace example:nil];
+            assert([workspace.sample containsString:@"character id"]);
+            [workspace analyze:nil];
+        });
+        assert(workspace_next(captureExample,NULL)==7);
+        workspace_report("Suspicious\nLine 3 · Shell argument","{\"decoded\":\"set verb to \\\"echo\\\"\\nset wordsList to {\\\"Hello\\\", \\\"Yopo\\\"}\\ndo shell script \\\"echo Yopo\\\"\"}",false,10);
+        assert(tabs.segmentCount==5);
+        tabs.selectedSegment=4;
+        [workspace selectTab:nil];
+        assert([reader.string containsString:@"echo Yopo"] && ![workspace.slackReport containsString:@"echo Yopo"]);
+        snapshot(@"apple");
+        schedule(^{
+            NSSegmentedControl *language=[workspace valueForKey:@"language"];
+            language.selectedSegment=0;
+            [workspace changeLanguage:nil];
+            assert([[[workspace valueForKey:@"title"] stringValue] isEqualToString:@"Codecatcher"]);
+            assert(!workspace.slackReport && tabs.hidden && workspace.sample.length);
+            [workspace clear:nil];
             [workspace.window performClose:nil];
         });
         assert(workspace_next(capture,NULL)==0 && received==1);

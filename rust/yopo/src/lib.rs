@@ -23,6 +23,7 @@ pub struct Finding {
 pub struct Report {
     pub findings: Vec<Finding>,
     invalid: bool,
+    decoded: Option<String>,
     evidence: report::Evidence,
     targets: remote::Targets,
 }
@@ -55,7 +56,11 @@ impl Report {
             ),
             11 => (
                 "High risk",
-                "Do not run this command. Contact your security team.",
+                if self.decoded.is_some() {
+                    "Do not run this script. Contact your security team."
+                } else {
+                    "Do not run this command. Contact your security team."
+                },
             ),
             10 if self
                 .findings
@@ -64,12 +69,20 @@ impl Report {
             {
                 (
                     "Inconclusive",
-                    "Do not run this command until you understand the parts Yopo could not analyze.",
+                    if self.decoded.is_some() {
+                        "Review unresolved statements before running this script."
+                    } else {
+                        "Do not run this command until you understand the parts Yopo could not analyze."
+                    },
                 )
             }
             10 => (
                 "Suspicious",
-                "Verify the source and purpose before running this command.",
+                if self.decoded.is_some() {
+                    "Verify the source and purpose before running this script."
+                } else {
+                    "Verify the source and purpose before running this command."
+                },
             ),
             _ => (
                 "No warning signs found",
@@ -135,6 +148,14 @@ impl Report {
 }
 
 pub fn check(input: &str) -> Report {
+    analyze(input, false)
+}
+
+pub fn check_applescript(input: &str) -> Report {
+    analyze(input, true)
+}
+
+fn analyze(input: &str, apple: bool) -> Report {
     if input.len() > LIMIT || input.trim().is_empty() || input.contains('\0') {
         return Report {
             invalid: true,
@@ -148,11 +169,20 @@ pub fn check(input: &str) -> Report {
         commands: 0,
     };
     scan.report.evidence.position.row = 1;
-    scan.layer(input, 0, None);
+    if apple {
+        scan.script(input, None, 0)
+    } else {
+        scan.layer(input, 0, None);
+    }
     scan.report
         .findings
         .sort_by_key(|f| std::cmp::Reverse((f.level, f.id != "partial")));
     scan.report
+}
+
+fn invisible(c: char) -> bool {
+    matches!(c,'\u{ad}'|'\u{200b}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}')
+        || (c.is_control() && c != '\t' && c != '\r')
 }
 
 struct Scan {
@@ -236,9 +266,18 @@ impl Scan {
         if depth > 0 {
             self.remaining -= s.len();
         }
-        if let Some((i,_))=s.split('\n').enumerate().find(|(_,l)|l.chars().any(|c|matches!(c,'\u{ad}'|'\u{200b}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}') || (c.is_control() && c!='\t' && c!='\r'))){
-            self.report.evidence.position.row=i+1;
-            self.report.add(origin.unwrap_or(i+1),10,"invisible","The text contains invisible or control characters.");
+        if let Some((i, _)) = s
+            .split('\n')
+            .enumerate()
+            .find(|(_, l)| l.chars().any(invisible))
+        {
+            self.report.evidence.position.row = i + 1;
+            self.report.add(
+                origin.unwrap_or(i + 1),
+                10,
+                "invisible",
+                "The text contains invisible or control characters.",
+            );
         }
         self.report.evidence.position.row = 1;
         let mut parser = Parser::new();
