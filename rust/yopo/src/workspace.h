@@ -16,23 +16,11 @@ static NSFont *font(CGFloat size, NSFontWeight weight) {
 - (BOOL)isFlipped { return YES; }
 @end
 
-@interface Rings : NSView
+@interface CodecatcherMark : NSView
 @end
-@implementation Rings
+@implementation CodecatcherMark
 - (void)drawRect:(NSRect)dirty {
-    CGFloat size = self.bounds.size.width;
-    BOOL mark = size < 50;
-    [rgb(Lime) setStroke];
-    for (int pass=0; pass<(mark?1:2); pass++) {
-        CGFloat x=size/2 + (mark?0:(pass?1:-1)*size*.041);
-        CGFloat y=size/2 + (mark?0:(pass?1:-1)*size*.022);
-        for (int i=1;i<=(mark?3:14);i++) {
-            CGFloat r=mark?(5*i-1)*size/32:i*size*.0315;
-            NSBezierPath *ring=[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(x-r,y-r,r*2,r*2)];
-            ring.lineWidth=mark?1.9:size*.011;
-            [ring stroke];
-        }
-    }
+    drawCodecatcher(self.bounds);
 }
 @end
 
@@ -104,16 +92,17 @@ static NSScrollView *scrollText(NSView *parent, NSTextView *text) {
 }
 
 @interface Workspace : NSObject <NSWindowDelegate,NSTextViewDelegate> {
+    NSPanel *aboutPanel;
     Canvas *root,*source,*result,*empty;
     NSTextField *title,*intro,*safety,*status,*count,*placeholder,*emptyTitle,*emptyHint;
     NSView *dot,*topLine,*sourceLine,*resultLine,*footLine,*resultFoot;
-    Rings *rings;
+    CodecatcherMark *emblem;
     NSScrollView *input,*output;
     NSTextView *editor,*reader;
     Action *example,*clear,*analyze,*exportButton,*inspect,*share;
     NSDictionary *analysis;
     NSMutableArray<NSDictionary *> *entries;
-    NSSegmentedControl *tabs;
+    NSSegmentedControl *tabs,*language;
     NSPopUpButton *picker;
     NSAttributedString *summary;
 }
@@ -121,7 +110,17 @@ static NSScrollView *scrollText(NSView *parent, NSTextView *text) {
 - (void)present:(NSString *)message details:(NSString *)extra inspect:(BOOL)canInspect code:(int)code;
 @end
 
+static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NSFontWeight weight, unsigned color) {
+    NSTextField *field=label(page,text,size,weight,color);
+    field.alignment=NSTextAlignmentCenter;
+    field.lineBreakMode=NSLineBreakByWordWrapping;
+    field.maximumNumberOfLines=0;
+    field.frame=NSMakeRect(30,y,376,ceil([field.cell cellSizeForBounds:NSMakeRect(0,0,376,CGFLOAT_MAX)].height));
+}
+
 @implementation Workspace
+// AppKit validates menu actions while the editor owns the modal session.
+- (BOOL)worksWhenModal { return NSApp.modalWindow==_window; }
 - (Action *)button:(NSString *)text parent:(NSView *)parent action:(SEL)action {
     Action *b=[[Action alloc] initWithFrame:NSZeroRect];
     b.bordered=NO;
@@ -150,7 +149,7 @@ static NSScrollView *scrollText(NSView *parent, NSTextView *text) {
     _window.contentView=root;
     root.wantsLayer=YES;
     root.layer.backgroundColor=rgb(Ground).CGColor;
-    Rings *mark=[[Rings alloc] initWithFrame:NSMakeRect(24,11,24,24)];
+    CodecatcherMark *mark=[[CodecatcherMark alloc] initWithFrame:NSMakeRect(24,11,24,24)];
     [root addSubview:mark];
     label(root,@"yopo",18,NSFontWeightBold,Ink).frame=NSMakeRect(56,11,55,25);
     label(root,@"You Outfox Pesky Obfuscators",12,NSFontWeightRegular,Muted).frame=NSMakeRect(114,16,240,20);
@@ -160,8 +159,13 @@ static NSScrollView *scrollText(NSView *parent, NSTextView *text) {
     dot.layer.backgroundColor=rgb(Lime).CGColor;
     dot.layer.cornerRadius=3.5;
     topLine=line(root);
-    title=label(root,@"Command analysis",25,NSFontWeightBold,Ink);
-    intro=label(root,@"Check what a command might do before pasting it into Terminal.",14,NSFontWeightRegular,Muted);
+    title=label(root,@"Codecatcher",25,NSFontWeightBold,Ink);
+    intro=label(root,@"Catch malicious code before it runs.",14,NSFontWeightRegular,Muted);
+    language=[NSSegmentedControl segmentedControlWithLabels:@[@"Command",@"AppleScript"]
+        trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(changeLanguage:)];
+    language.selectedSegment=0;
+    language.accessibilityLabel=@"Input language";
+    [root addSubview:language];
     source=panel(root);
     result=panel(root);
     label(source,@"Sample",14,NSFontWeightSemibold,Ink).frame=NSMakeRect(18,16,100,22);
@@ -218,8 +222,8 @@ static NSScrollView *scrollText(NSView *parent, NSTextView *text) {
     input=scrollText(source,editor);
     empty=[Canvas new];
     [result addSubview:empty];
-    rings=[Rings new];
-    [empty addSubview:rings];
+    emblem=[CodecatcherMark new];
+    [empty addSubview:emblem];
     emptyTitle=label(empty,@"Nothing to unmask yet.",16,NSFontWeightSemibold,Ink);
     emptyHint=label(empty,@"Paste a command or load the example.",13,NSFontWeightRegular,Muted);
     emptyTitle.alignment=emptyHint.alignment=NSTextAlignmentCenter;
@@ -231,6 +235,9 @@ static NSScrollView *scrollText(NSView *parent, NSTextView *text) {
     NSMenu *bar = [NSMenu new];
     NSMenuItem *app = [bar addItemWithTitle:@"Yopo" action:nil keyEquivalent:@""];
     app.submenu = [[NSMenu alloc] initWithTitle:@"Yopo"];
+    NSMenuItem *about = [app.submenu addItemWithTitle:@"About Yopo" action:@selector(showAbout:) keyEquivalent:@""];
+    about.target = self;
+    [app.submenu addItem:[NSMenuItem separatorItem]];
     NSMenuItem *settings = [app.submenu addItemWithTitle:@"Slack Settings…" action:@selector(slackSettings:) keyEquivalent:@","];
     settings.target = self;
     [app.submenu addItem:[NSMenuItem separatorItem]];
@@ -248,13 +255,43 @@ static NSScrollView *scrollText(NSView *parent, NSTextView *text) {
     [_window makeFirstResponder:editor];
     return self;
 }
+- (void)closeAbout { [aboutPanel close]; }
+- (void)showAbout:(id)sender {
+    if (!aboutPanel) {
+        NSRect frame=NSMakeRect(0,0,436,374);
+        aboutPanel=[[NSPanel alloc] initWithContentRect:frame
+            styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable
+            backing:NSBackingStoreBuffered defer:NO];
+        aboutPanel.title=@"About Yopo";
+        aboutPanel.backgroundColor=rgb(Ground);
+        aboutPanel.appearance=_window.appearance;
+        aboutPanel.releasedWhenClosed=NO;
+        aboutPanel.restorable=NO;
+        // The editor runs in an AppKit modal session. Keep it intact underneath.
+        aboutPanel.worksWhenModal=YES;
+        Canvas *page=[[Canvas alloc] initWithFrame:frame];
+        aboutPanel.contentView=page;
+        page.wantsLayer=YES;
+        page.layer.backgroundColor=rgb(Ground).CGColor;
+        [page addSubview:[[CodecatcherMark alloc] initWithFrame:NSMakeRect(174,18,88,88)]];
+        NSString *version=[NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+        aboutLabel(page,@"yopo",114,28,NSFontWeightBold,Ink);
+        aboutLabel(page,@"You Outfox Pesky Obfuscators",151,13,NSFontWeightMedium,Muted);
+        aboutLabel(page,@"See through the illusion. Catch the code.",188,17,NSFontWeightSemibold,Lime);
+        aboutLabel(page,@"Yopo takes its name from a preparation used in visionary rituals in the Orinoco basin. A dreamcatcher woven from circuit traces inspired Codecatcher, a place to see what a command hides before you run it.",229,14,NSFontWeightRegular,Ink);
+        aboutLabel(page,version?[NSString stringWithFormat:@"Version %@",version]:@"Yopo for macOS",337,12,NSFontWeightRegular,Muted);
+        [aboutPanel center];
+    }
+    [aboutPanel makeKeyAndOrderFront:nil];
+}
 - (void)layout {
     CGFloat w=NSWidth(root.bounds), h=NSHeight(root.bounds);
     CGFloat left=MAX(324,round((w-68)*.435)), right=w-68-left, height=h-162;
     safety.frame=NSMakeRect(w-254,15,230,20);
     dot.frame=NSMakeRect(w-40-ceil(safety.intrinsicContentSize.width),20,7,7);
     topLine.frame=NSMakeRect(0,46,w,1);
-    title.frame=NSMakeRect(23,66,w-46,35);
+    title.frame=NSMakeRect(23,66,w-290,35);
+    language.frame=NSMakeRect(w-257,71,233,30);
     intro.frame=NSMakeRect(24,102,w-48,23);
     source.frame=NSMakeRect(24,140,left,height);
     result.frame=NSMakeRect(44+left,140,right,height);
@@ -272,7 +309,7 @@ static NSScrollView *scrollText(NSView *parent, NSTextView *text) {
     status.frame=NSMakeRect(128,17,right-147,20);
     empty.frame=NSMakeRect(1,52,right-2,height-54);
     CGFloat d=MIN(176,height-158), y=round((height-54-d-72)/2);
-    rings.frame=NSMakeRect(round((right-2-d)/2),y,d,d);
+    emblem.frame=NSMakeRect(round((right-2-d)/2),y,d,d);
     emptyTitle.frame=NSMakeRect(0,y+d+18,right-2,24);
     emptyHint.frame=NSMakeRect(0,y+d+46,right-2,22);
     tabs.frame=NSMakeRect(14,62,right-28,28);
@@ -317,14 +354,25 @@ static NSScrollView *scrollText(NSView *parent, NSTextView *text) {
     [self changed];
     [_window makeFirstResponder:editor];
 }
+- (void)changeLanguage:(id)sender {
+    BOOL apple=language.selectedSegment==1;
+    placeholder.stringValue=apple?@"Paste AppleScript here…":@"Paste a command here…";
+    emptyHint.stringValue=apple?@"Paste AppleScript or load the example.":@"Paste a command or load the example.";
+    editor.accessibilityLabel=apple?@"AppleScript to analyze":@"Command to analyze";
+    analyze.accessibilityLabel=apple?@"Analyze AppleScript":@"Analyze command";
+    [self changed];
+    [_window makeFirstResponder:editor];
+}
 - (void)example:(id)sender {
     if (editor.string.length) return;
-    editor.string=@"echo ZWNobyBoaQ== | base64 -D | sh";
+    editor.string=language.selectedSegment==1?
+        @"set verb to \"ec\" & character id 104 & \"o\"\nset wordsList to {\"Hello\", \"Yopo\"}\ndo shell script verb & \" \" & item 2 of wordsList":
+        @"echo ZWNobyBoaQ== | base64 -D | sh";
     [self changed];
     [_window makeFirstResponder:editor];
 }
 - (NSString *)sample { return editor.string; }
-- (void)analyze:(id)sender { [NSApp stopModalWithCode:1]; }
+- (void)analyze:(id)sender { [NSApp stopModalWithCode:(language.selectedSegment==1?7:1)]; }
 - (void)cancel:(id)sender { [NSApp stopModalWithCode:0]; }
 - (void)slackSettings:(id)sender {
     if (NSApp.modalWindow == _window) [NSApp stopModalWithCode:4];
@@ -332,6 +380,7 @@ static NSScrollView *scrollText(NSView *parent, NSTextView *text) {
 - (NSString *)slackReport {
     // Only the static findings report can be shared, never the editor or decoded preview.
     if (share.hidden || !summary) return nil;
+    if (analysis[@"decoded"]) return [@"Yopo · AppleScript review\nStatic analysis only. Execution unknown.\n\n" stringByAppendingString:summary.string];
     return [@"Yopo · macOS command review\nStatic analysis only. Execution unknown.\n\n" stringByAppendingString:summary.string];
 }
 - (void)didSendReport {
@@ -446,6 +495,19 @@ static NSScrollView *scrollText(NSView *parent, NSTextView *text) {
     [picker removeAllItems];
     entries=[NSMutableArray new];
     NSInteger tab=tabs.selectedSegment;
+    if (tab==4) {
+        picker.hidden=YES;
+        NSMutableAttributedString *body=[[NSMutableAttributedString alloc]
+            initWithString:@"Local preview · may contain secrets. Do not run.\nUnresolved expressions stay in the text.\n\n"
+            attributes:@{NSForegroundColorAttributeName:rgb(Amber),NSFontAttributeName:font(12,NSFontWeightRegular)}];
+        NSString *decoded=analysis[@"decoded"];
+        if (![decoded stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length)
+            decoded=@"No statements to reconstruct.";
+        [body appendAttributedString:[[NSAttributedString alloc] initWithString:decoded attributes:@{
+            NSForegroundColorAttributeName:rgb(Ink),NSFontAttributeName:[NSFont monospacedSystemFontOfSize:13 weight:NSFontWeightRegular]}]];
+        [self display:body];
+        return;
+    }
     if (tab==0) {
         picker.hidden=YES;
         [self display:summary];
@@ -492,6 +554,8 @@ static NSScrollView *scrollText(NSView *parent, NSTextView *text) {
 }
 - (void)present:(NSString *)message details:(NSString *)extra inspect:(BOOL)canInspect code:(int)code {
     analysis=extra?[NSJSONSerialization JSONObjectWithData:[extra dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil]:nil;
+    tabs.segmentCount=analysis[@"decoded"]?5:4;
+    if (analysis[@"decoded"]) [tabs setLabel:@"Decoded" forSegment:4];
     tabs.hidden=exportButton.hidden=!analysis;
     tabs.selectedSegment=0;
     picker.hidden=YES;
@@ -556,12 +620,13 @@ int workspace_next(Receive receive, void *out) {
             NSString *text=workspace.slackReport;
             if (text && slackAction(text)) [workspace didSendReport];
         }
-        if (response==1) {
+        if (response==1 || response==7) {
             sendText(workspace.sample,receive,out);
-            return 1;
+            return (int)response;
         }
         if (response==2) return 2;
         [workspace clear:nil];
+        [workspace closeAbout];
         [workspace.window orderOut:nil];
         NSApp.mainMenu=nil;
         workspace=nil;

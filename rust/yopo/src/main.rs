@@ -172,8 +172,13 @@ fn workspace() -> i32 {
         let mut bytes = Vec::<u8>::new();
         // AppKit copies the input during this call and never retains the pointer.
         match unsafe { workspace_next(receive, std::ptr::from_mut(&mut bytes).cast()) } {
-            1 => {
-                let report = check(std::str::from_utf8(&bytes).unwrap_or_default());
+            action @ (1 | 7) => {
+                let input = std::str::from_utf8(&bytes).unwrap_or_default();
+                let report = if action == 7 {
+                    yopo_rs::check_applescript(input)
+                } else {
+                    check(input)
+                };
                 code = report.code();
                 present(&report, None);
                 current = Some(report);
