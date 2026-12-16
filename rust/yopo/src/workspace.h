@@ -306,8 +306,9 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
     settings.target = self;
     selectionService=[app.submenu addItemWithTitle:@"Enable Select to Check" action:@selector(toggleSelection:) keyEquivalent:@""];
     selectionService.target=self;
+    // The shortcut belongs to the service. Binding it here would toggle the preference.
     selectionService.state=[NSUserDefaults.standardUserDefaults boolForKey:@"YopoSelectToCheck"] ? NSControlStateValueOn : NSControlStateValueOff;
-    selectionService.toolTip=@"Select text in another app and choose Services → Check Selection with Yopo. Only requested selections are checked.";
+    selectionService.toolTip=@"Select text in a supported app and press ⌥⌘Y to check it locally.";
     [app.submenu addItem:[NSMenuItem separatorItem]];
     NSMenuItem *quit = [app.submenu addItemWithTitle:@"Quit Yopo" action:@selector(cancel:) keyEquivalent:@"q"];
     quit.target = self;
@@ -568,7 +569,7 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
     if (enabled) {
         NSAlert *info=[NSAlert new];
         info.messageText=@"Select to Check is on";
-        info.informativeText=@"Select text in a supported app, then choose Services → Check Selection with Yopo. Only that text is checked locally. This does not monitor your selections or use the general clipboard.";
+        info.informativeText=@"Select text in a supported app and press ⌥⌘Y (Option–Command–Y). Only that selection is checked locally. Yopo does not monitor your selections or use the general clipboard.\n\nIf the app uses this shortcut, choose Services → Check Selection with Yopo.";
         [info runModal];
     }
 }

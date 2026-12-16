@@ -18,7 +18,7 @@ In this source build, open [Steps after inspection](rust/yopo/README.md#preview-
 
 To find commands on a website, analyze its URL and choose [Discover commands…](rust/yopo/README.md#discover-install-commands). This experimental feature can misread instructions. Treat every suggested command as untrusted.
 
-To check highlighted text, enable [Select to Check](rust/yopo/README.md#select-to-check) in the Yopo menu. In a compatible app, select the text and choose **Services → Check Selection with Yopo**. No copy or background selection monitoring is required.
+To check highlighted text, enable [Select to Check](rust/yopo/README.md#select-to-check) in the Yopo menu. In a compatible app, select text and press **⌥⌘Y** (Option–Command–Y). No copy or background selection monitoring is required.
 
 By default, Yopo reads the clipboard only on request. The CLI accepts `--clipboard` for a single read.
 

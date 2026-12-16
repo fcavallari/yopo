@@ -128,7 +128,9 @@ For offline replay of captured pages, place the HTML files in `target/discovery`
 
 ## Select to Check
 
-In the built Yopo.app, choose **Yopo → Enable Select to Check**. Select text in an app that supports macOS Services and choose **Services → Check Selection with Yopo** from its app menu or contextual menu. If the service is missing, install the built app in Applications and check the Services list in Keyboard Shortcuts. Use the same Yopo menu item to disable it.
+In the built Yopo.app, choose **Yopo → Enable Select to Check**. Select text in an app that supports macOS Services and press **⌥⌘Y** (Option–Command–Y). Yopo opens with the analysis. Use the same Yopo menu item to disable checking.
+
+The shortcut uses **Services → Check Selection with Yopo**. Yopo installs no global keyboard listener. An app’s own shortcuts can take precedence. If the shortcut is missing or already in use, try the Services menu and check **System Settings → Keyboard → Keyboard Shortcuts → Services** for a custom assignment. Install the built app in Applications and reopen the source app if it still has an older menu.
 
 This preference starts off and persists across launches. Only explicitly submitted plain text (one item up to 256 KiB) is analyzed. Yopo uses the service’s selection pasteboard without reading or changing the general clipboard. It asks before replacing a different draft. It recognizes common AppleScript openings and otherwise uses URL or command mode. Check the selected mode. Arbitrary prose can be accepted but Yopo only evaluates supported code patterns. No inspection or discovery request starts automatically.
 
@@ -204,6 +206,8 @@ target/monitor-test
 target/monitor-test --benchmark
 target/monitor-idle
 ~~~
+
+To test ⌥⌘Y, launch the new build in /Applications, enable Select to Check and clear the editor. Run `sh tests/test-selection-shortcut.sh` in a logged-in session with a US keyboard layout. Two native test apps post a keyboard event to their own queues without opening Services. Each checks that only the selected URL was sent, its document stayed intact and the installed Yopo became active. Verify Yopo displays **High risk** for nvm v0.40.3. The test leaves the sample in the editor.
 
 Before release, use an isolated macOS test account with synthetic clipboard data. Check the packaged app with Ask, Always Allow, denial and revocation. Exercise notification delivery and denial, a stale notification after relaunch, user switching, sleep, a crowded menu bar, light and dark appearance, and VoiceOver. Confirm that Stop remains available during manual inspection. Check idle CPU and memory growth across repeated bursts. The target is below 1% of one core at idle and below 1.5 seconds at p95 for the menu update.
 

@@ -138,6 +138,11 @@ int main(void) {
         schedule(^{
             NSMenuItem *service=[workspace valueForKey:@"selectionService"];
             assert(NSApp.servicesProvider==workspace && service);
+            NSArray *services=[NSBundle.mainBundle objectForInfoDictionaryKey:@"NSServices"];
+            NSDictionary *selectionInfo=services.firstObject;
+            assert([selectionInfo[@"NSMessage"] isEqual:@"checkSelection"]);
+            assert([selectionInfo[@"NSKeyEquivalent"][@"default"] isEqual:@"@~y"]);
+            assert(!service.keyEquivalent.length && [service.toolTip containsString:@"⌥⌘Y"]);
             NSPasteboard *selection=[NSPasteboard pasteboardWithUniqueName];
             [selection setString:@"https://brew.sh/" forType:NSPasteboardTypeString];
             NSString *error=nil;
