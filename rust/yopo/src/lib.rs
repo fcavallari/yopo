@@ -22,7 +22,7 @@ pub struct Finding {
     position: report::Position,
     order: usize,
     level: i32,
-    message: &'static str,
+    message: std::borrow::Cow<'static, str>,
 }
 #[derive(Default)]
 pub struct Report {
@@ -141,7 +141,13 @@ impl Report {
         }
         result
     }
-    fn add(&mut self, line: usize, level: i32, id: &'static str, message: &'static str) {
+    fn add(
+        &mut self,
+        line: usize,
+        level: i32,
+        id: &'static str,
+        message: impl Into<std::borrow::Cow<'static, str>>,
+    ) {
         let position = self.evidence.position;
         if self.findings.iter().any(|f| {
             f.id == id
@@ -162,7 +168,7 @@ impl Report {
             line,
             level,
             id,
-            message,
+            message: message.into(),
         });
     }
     fn partial(&mut self, line: usize) {

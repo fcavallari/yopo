@@ -146,10 +146,15 @@ fn workspace_payload(
             "{overall}\nOriginal command\n{text}\n\n{}",
             remote.summary
         ));
-        text = format!(
-            "{overall}\n{guide}\n\n{}\n\nOriginal command · offline assessment\n{text}",
-            remote.summary
-        );
+        // Keep the original high-risk warning ahead of any reassuring digest match.
+        text = if report.code() == 11 {
+            format!("{text}\n\n{guide}\n\n{}", remote.summary)
+        } else {
+            format!(
+                "{overall}\n{guide}\n\n{}\n\nOriginal command · offline assessment\n{text}",
+                remote.summary
+            )
+        };
         export["combinedRisk"] = serde_json::json!(overall);
         markdown = format!("# Yopo · {overall}\n\n## Original command\n\n{markdown}");
         code = remote.code;

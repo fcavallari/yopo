@@ -34,6 +34,7 @@ fn category(id: &str) -> &'static str {
         "invisible" | "download-run-obfuscated" | "masked-url" => "Obfuscation",
         "decode-run" => "Decode and run",
         "zsh-pipe" => "Zsh input",
+        "download-vulnerable-version" => "Known vulnerable version",
         "download-run-insecure" => "Insecure download",
         "redirects" => "Redirects",
         "pipe-shell" | "remote-shell" | "apple-shell" | "apple-shell-unknown" => "Shell execution",

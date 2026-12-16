@@ -30,26 +30,96 @@ pub(super) fn normalized_name(word: &str) -> Option<String> {
     command_name(word).map(|s| basename(&s).to_owned())
 }
 
-fn curl_flags(args: &[&str]) -> (bool, bool) {
-    let (mut insecure, mut redirects) = (false, false);
+// https://github.com/nvm-sh/nvm/security/advisories/GHSA-m832-vhw2-3vrr
+// Only canonical version numbers can enter a shareable finding. Never echo the URL.
+fn affected_nvm(url: &str) -> Option<[u32; 3]> {
+    let path = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?
+        .strip_prefix("raw.githubusercontent.com/nvm-sh/nvm/")?;
+    let tag = path
+        .strip_prefix("refs/tags/")
+        .unwrap_or(path)
+        .strip_suffix("/install.sh")?
+        .strip_prefix('v')?;
+    let mut parts = tag.split('.');
+    let mut version = [0; 3];
+    for number in &mut version {
+        let part = parts.next()?;
+        if (part.len() > 1 && part.starts_with('0')) || !part.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        *number = part.parse().ok()?;
+    }
+    (parts.next().is_none() && ([0, 2, 0]..=[0, 41, 0]).contains(&version)).then_some(version)
+}
+
+#[derive(Default)]
+struct DownloadOptions {
+    insecure: bool,
+    redirects: bool,
+    vulnerable_nvm: Option<[u32; 3]>,
+}
+
+fn download_options(name: &str, args: &[&str]) -> DownloadOptions {
+    let mut options = DownloadOptions::default();
+    if !matches!(name, "curl" | "wget") {
+        return options;
+    }
+    let curl = name == "curl";
+    let mut positional = false;
     let mut iter = args.iter().copied();
     while let Some(arg) = iter.next() {
-        match arg {
-            "--" => break,
-            "--insecure" => insecure = true,
-            "--no-insecure" => insecure = false,
-            "--location" | "--location-trusted" => redirects = true,
-            "--no-location" => redirects = false,
-            "--output" | "--header" | "--user-agent" | "--data" | "--url" | "--user" => {
+        let target = match arg {
+            _ if positional => arg,
+            "--" => {
+                positional = true;
+                continue;
+            }
+            "--url" if curl => iter.next().unwrap_or_default(),
+            _ if curl && arg.starts_with("--url=") => &arg[6..],
+            "--insecure" if curl => {
+                options.insecure = true;
+                continue;
+            }
+            "--no-insecure" if curl => {
+                options.insecure = false;
+                continue;
+            }
+            "--location" | "--location-trusted" if curl => {
+                options.redirects = true;
+                continue;
+            }
+            "--no-location" if curl => {
+                options.redirects = false;
+                continue;
+            }
+            "--header" | "--user-agent" | "--user" | "--referer" => {
                 iter.next();
+                continue;
+            }
+            "--output" | "--data" | "--data-raw" | "--data-binary" | "--form" | "--proxy"
+            | "--upload-file" | "--config"
+                if curl =>
+            {
+                iter.next();
+                continue;
+            }
+            "--output-document" | "--output-file" | "--post-data" | "--post-file"
+            | "--input-file"
+                if !curl =>
+            {
+                iter.next();
+                continue;
             }
             a if a.starts_with('-') && !a.starts_with("--") => {
+                let takes_value = if curl { "oHAduexKFTbcrXwD" } else { "OoUiP" };
                 let mut flags = a[1..].chars();
                 while let Some(c) = flags.next() {
                     match c {
-                        'k' => insecure = true,
-                        'L' => redirects = true,
-                        'o' | 'H' | 'A' | 'd' | 'u' | 'e' | 'x' | 'K' | 'F' => {
+                        'k' if curl => options.insecure = true,
+                        'L' if curl => options.redirects = true,
+                        _ if takes_value.contains(c) => {
                             if flags.as_str().is_empty() {
                                 iter.next();
                             }
@@ -58,11 +128,15 @@ fn curl_flags(args: &[&str]) -> (bool, bool) {
                         _ => (),
                     }
                 }
+                continue;
             }
-            _ => (),
+            _ => arg,
+        };
+        if options.vulnerable_nvm.is_none() {
+            options.vulnerable_nvm = affected_nvm(target);
         }
     }
-    (insecure, redirects)
+    options
 }
 
 impl Report {
@@ -74,11 +148,16 @@ impl Report {
         args: &[&str],
         run: bool,
     ) -> bool {
-        let (insecure, redirects) = if name == "curl" {
-            curl_flags(args)
-        } else {
-            (false, false)
-        };
+        let DownloadOptions {
+            insecure,
+            redirects,
+            vulnerable_nvm,
+        } = download_options(name, args);
+        if let Some([major, minor, patch]) = vulnerable_nvm {
+            self.add(line, 11, "download-vulnerable-version", format!(
+                "nvm v{major}.{minor}.{patch} installer · GHSA-m832-vhw2-3vrr. A fresh Git install from an untrusted directory can load unintended local code. Do not run this installer. Use nvm v0.42.0 or later."
+            ));
+        }
         if disguised {
             self.add(
                 line,

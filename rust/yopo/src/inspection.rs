@@ -368,6 +368,45 @@ mod tests {
     }
 
     #[test]
+    fn known_vulnerability_survives_inspection_and_matching_bytes() {
+        let url = "https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh";
+        let command = check(&format!("curl -fsSL {url} | bash"));
+        assert_eq!(command.target(), Some(url));
+        assert!(approve_with(&command, true, |_| false).is_none());
+        let body = "echo synthetic";
+        let reference = catalog(url, body);
+        for response in [Some(body), Some("echo changed"), None] {
+            let result = approve_with(&command, true, |target| target == url)
+                .unwrap()
+                .run_at(
+                    |_| response.map(|v| v.as_bytes().to_vec()),
+                    &reference,
+                    Some(150),
+                );
+            let (message, view, code) = crate::workspace_payload(&command, Some(&result));
+            assert_eq!((code, result.risk), (11, "High risk"));
+            let advisory = "GHSA-m832-vhw2-3vrr";
+            if response == Some(body) {
+                assert!(
+                    message.find(advisory).unwrap()
+                        < message.find("Matches reviewed copy").unwrap()
+                );
+            }
+            let export: Value = serde_json::from_str(view["json"].as_str().unwrap()).unwrap();
+            assert_eq!(export["combinedRisk"], "High risk");
+            for text in [
+                &message,
+                view["json"].as_str().unwrap(),
+                view["markdown"].as_str().unwrap(),
+                view["shareText"].as_str().unwrap(),
+            ] {
+                assert!(text.contains(advisory));
+                assert!(!text.contains("githubusercontent"));
+            }
+        }
+    }
+
+    #[test]
     fn same_command_different_responses() {
         for row in INSTALLERS.lines() {
             let (url, command) = row.split_once('|').unwrap();

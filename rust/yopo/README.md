@@ -126,6 +126,12 @@ The build script signs the binary locally with App Sandbox and the network clien
 - Yopo validates resolved addresses, pins a public IPv4 address and verifies the original host certificate. It does not forward command options, cookies or authentication, use a proxy or follow redirects.
 - Yopo accepts only an HTTP 200 response of up to 256 KiB. It requires UTF-8 text without null bytes, computes SHA-256 and analyzes the response in memory. The second check never triggers another download. The exit code preserves the higher risk rating. The findings apply only to the response received.
 
+### Known vulnerable installer versions
+
+Before any network request, Yopo flags literal curl and wget downloads of nvm install.sh from raw.githubusercontent.com/nvm-sh/nvm at tags v0.2.0 through v0.41.0, including v0.40.3. [GHSA-m832-vhw2-3vrr](https://github.com/nvm-sh/nvm/security/advisories/GHSA-m832-vhw2-3vrr) affects fresh Git installations from untrusted directories. Use the v0.42.0 installer or later. The warning stays high risk (exit 11) even if a reviewed digest matches. It identifies an affected version without claiming the script was modified.
+
+The rule ships with Yopo and covers this advisory only. An unknown version, a different distribution URL or a dynamically constructed target may produce no advisory. Continue to review other findings and unchecked downloads.
+
 ### Preview an installer
 
 Open **Steps → Installer preview** after inspection. Use the picker to see possible downloads, saves, archive extraction, shell execution, elevated permissions, startup file edits and sensitive data access. A listed source still gets a preview. Branches may be conditional and dynamic targets may be unknown. The preview is limited to 64 actions. Additional findings can still raise risk. The local preview can reveal private information and is excluded from Slack and exported reports.
