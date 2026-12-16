@@ -16,6 +16,10 @@ A URL alone leaves out any shell commands and download options around it. To rev
 
 In this source build, open [Steps after inspection](rust/yopo/README.md#preview-an-installer) to review likely installer actions and risks. Yopo compares Homebrew HEAD, rustup and nvm v0.42.0 with bundled snapshots. It flags changed bytes and keeps matches unverified while human approval is pending.
 
+To find commands on a website, analyze its URL and choose [Discover commands…](rust/yopo/README.md#discover-install-commands). This experimental feature can misread instructions. Treat every suggested command as untrusted.
+
+To check highlighted text, enable [Select to Check](rust/yopo/README.md#select-to-check) in the Yopo menu. In a compatible app, select the text and choose **Services → Check Selection with Yopo**. No copy or background selection monitoring is required.
+
 By default, Yopo reads the clipboard only on request. The CLI accepts `--clipboard` for a single read.
 
 ### Optional Clipboard Monitor

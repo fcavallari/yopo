@@ -116,9 +116,25 @@ Choose **Export…** and select JSON or Markdown. The app requests access to the
 
 Each invocation reads the clipboard once and returns the analysis exit code. JSON schema version 1 records risk, coverage, findings, layer ancestry and indicator counts. Exports omit raw commands, previews, paths, URLs and extracted indicator values. If you inspected a download, the app includes its analysis and computed SHA-256. The JSON inspection object describes the download separately and `combinedRisk` records the overall rating.
 
+## Discover install commands
+
+In this source build, drop or paste a website URL under **URL or command**. Try [Homebrew](https://brew.sh/), [rustup](https://rustup.rs/) or the [nvm repository](https://github.com/nvm-sh/nvm). Click **Analyze**, then **Discover commands…** and confirm the page address. Select a candidate to see the full extracted text, offline assessment and eligible installer destination. Use **Back to URL** to leave the picker or **Check command** to replace the address and analyze locally. **Inspect source…** requires separate confirmation.
+
+**Experimental · Treat every suggestion as untrusted.** A compromised site may recommend a harmful command. Extraction may miss, misread or include hidden instructions. Yopo checks static HTML only. It never runs page JavaScript, loads subresources or automatically downloads an installer. It uses the same HTTPS and address restrictions as script inspection with a separate 2 MiB page limit. A page request discloses your IP and requested path to its server.
+
+Yopo looks for curl and wget examples in preformatted or code blocks and shows up to 12 distinct single-line ASCII snippets of up to 4 KiB. It removes an initial shell prompt and surrounding whitespace. Dynamic sites and complex markup may produce no results. Candidate text stays in the local picker. Page discovery has no Slack or export action.
+
+For offline replay of captured pages, place the HTML files in `target/discovery` as `brew.html`, `rust.html` and `nvm.html`. Run `cargo test --locked --offline --bin yopo-rs discovery:: -- --include-ignored`. Regular tests use small embedded fixtures.
+
+## Select to Check
+
+In the built Yopo.app, choose **Yopo → Enable Select to Check**. Select text in an app that supports macOS Services and choose **Services → Check Selection with Yopo** from its app menu or contextual menu. If the service is missing, install the built app in Applications and check the Services list in Keyboard Shortcuts. Use the same Yopo menu item to disable it.
+
+This preference starts off and persists across launches. Only explicitly submitted plain text (one item up to 256 KiB) is analyzed. Yopo uses the service’s selection pasteboard without reading or changing the general clipboard. It asks before replacing a different draft. It recognizes common AppleScript openings and otherwise uses URL or command mode. Check the selected mode. Arbitrary prose can be accepted but Yopo only evaluates supported code patterns. No inspection or discovery request starts automatically.
+
 ## Inspect a source
 
-Drag an installer link from your browser into the empty **URL or command** editor, or paste a direct address such as `https://sh.rustup.rs`. Choose **Analyze**. The offline check covers the address and known version warnings only. A page linking to a script is insufficient. To check surrounding shell commands and flags, analyze the full command separately.
+Drag an installer link from your browser into the empty **URL or command** editor, or paste a direct address such as `https://sh.rustup.rs`. Choose **Analyze**. The offline check covers the address and known version warnings only. For a website, use **Discover commands…** first. To check surrounding shell commands and flags, analyze the full command separately.
 
 The CLI accepts the same plain URL via `--clipboard`. An unchecked URL is inconclusive (exit 10). A known vulnerable version is high risk (exit 11). A completed inspection replaces the pending result and preserves any version warning.
 

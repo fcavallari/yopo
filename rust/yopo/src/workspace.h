@@ -128,6 +128,9 @@ static NSScrollView *scrollText(NSView *parent, NSTextView *text) {
     NSTextView *reader;
     ClipboardMonitor *monitor;
     Action *monitorButton,*aboutButton,*example,*clear,*analyze,*exportButton,*inspect,*share;
+    Action *discover;
+    BOOL fromDiscovery;
+    NSMenuItem *selectionService;
     NSDictionary *analysis;
     NSMutableArray<NSDictionary *> *entries;
     NSSegmentedControl *tabs,*language;
@@ -165,7 +168,8 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
 }
 - (void)setInspectionBusy:(BOOL)busy {
     self.inspecting=busy;
-    inspect.enabled=share.enabled=!busy;
+    discover.enabled=inspect.enabled=share.enabled=!busy;
+    if (!discover.hidden) discover.title=busy?@"Checking…":@"Discover commands…";
     inspect.title=busy?@"Inspecting…":@"Inspect source…";
 }
 - (Action *)button:(NSString *)text parent:(NSView *)parent action:(SEL)action {
@@ -257,6 +261,9 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
     exportButton=[self button:@"Export…" parent:result action:@selector(exportReport:)];
     exportButton.toolTip=@"Save a redacted JSON or Markdown report";
     inspect=[self button:@"Inspect source…" parent:result action:@selector(inspect:)];
+    discover=[self button:@"Discover commands…" parent:source action:@selector(discoverCommands:)];
+    discover.warning=YES;
+    discover.toolTip=@"Discover install commands in static HTML. Experimental results are untrusted.";
     placeholder=label(source,@"Drop or paste a URL or command…",13,NSFontWeightRegular,Muted);
     placeholder.font=[NSFont monospacedSystemFontOfSize:13 weight:NSFontWeightRegular];
     editor=[[SourceEditor alloc] initWithFrame:NSMakeRect(0,0,300,300)];
@@ -297,6 +304,10 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
     [app.submenu addItem:[NSMenuItem separatorItem]];
     NSMenuItem *settings = [app.submenu addItemWithTitle:@"Slack Settings…" action:@selector(slackSettings:) keyEquivalent:@","];
     settings.target = self;
+    selectionService=[app.submenu addItemWithTitle:@"Enable Select to Check" action:@selector(toggleSelection:) keyEquivalent:@""];
+    selectionService.target=self;
+    selectionService.state=[NSUserDefaults.standardUserDefaults boolForKey:@"YopoSelectToCheck"] ? NSControlStateValueOn : NSControlStateValueOff;
+    selectionService.toolTip=@"Select text in another app and choose Services → Check Selection with Yopo. Only requested selections are checked.";
     [app.submenu addItem:[NSMenuItem separatorItem]];
     NSMenuItem *quit = [app.submenu addItemWithTitle:@"Quit Yopo" action:@selector(cancel:) keyEquivalent:@"q"];
     quit.target = self;
@@ -449,6 +460,7 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
     resultLine.frame=NSMakeRect(1,51,right-2,1);
     footLine.frame=NSMakeRect(1,height-60,left-2,1);
     resultFoot.frame=NSMakeRect(1,height-60,right-2,1);
+    discover.frame=NSMakeRect(5,height-47,left-143,34);
     count.frame=NSMakeRect(18,height-39,left-162,20);
     analyze.frame=NSMakeRect(left-134,height-47,120,34);
     placeholder.frame=NSMakeRect(20,112,left-36,22);
@@ -461,10 +473,10 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
     emptyTitle.frame=NSMakeRect(0,y+d+18,right-2,24);
     emptyHint.frame=NSMakeRect(0,y+d+46,right-2,22);
     tabs.frame=NSMakeRect(14,62,right-28,28);
-    picker.frame=NSMakeRect(14,99,right-28,28);
+    picker.frame=NSMakeRect(14,tabs.hidden?62:99,right-28,28);
     exportButton.frame=NSMakeRect(6,height-47,92,34);
     inspect.frame=NSMakeRect(right-177,height-47,168,34);
-    CGFloat outputTop=tabs.hidden?52:picker.hidden?90:127;
+    CGFloat outputTop=tabs.hidden?(picker.hidden?52:94):picker.hidden?90:127;
     output.frame=NSMakeRect(2,outputTop,right-4,height-outputTop-(resultFoot.hidden?4:60));
     for (NSScrollView *scroll in @[input,output]) {
         NSTextView *text=scroll.documentView;
@@ -476,6 +488,12 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
 - (void)windowDidResize:(NSNotification *)note { [self layout]; }
 - (void)changed {
     self.revision++;
+    analyze.title=@"Analyze    ⌘↵";
+    analyze.accessibilityLabel=language.selectedSegment==1?@"Analyze AppleScript":@"Analyze URL or command";
+    analyze.toolTip=@"Analyze (⌘ Enter)";
+    fromDiscovery=NO;
+    discover.hidden=YES;
+    count.hidden=NO;
     analysis=nil;
     entries=nil;
     [picker removeAllItems];
@@ -519,7 +537,6 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
     placeholder.stringValue=apple?@"Paste AppleScript source here…":@"Drop or paste a URL or command…";
     emptyHint.stringValue=apple?@"Paste AppleScript or load the example.":@"Start with just the HTTPS link.";
     editor.accessibilityLabel=apple?@"AppleScript to analyze":@"URL or command to analyze";
-    analyze.accessibilityLabel=apple?@"Analyze AppleScript":@"Analyze URL or command";
     [self changed];
     [_window makeFirstResponder:editor];
 }
@@ -532,8 +549,86 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
     [_window makeFirstResponder:editor];
 }
 - (NSString *)sample { return editor.string; }
-- (void)analyze:(id)sender { [self requestAction:language.selectedSegment==1?7:1]; }
+- (void)analyze:(id)sender {
+    NSArray *items=analysis[@"candidates"];
+    if (items.count) {
+        NSInteger index=picker.indexOfSelectedItem;
+        if (index<0 || (NSUInteger)index>=items.count) return;
+        editor.string=items[index][@"command"];
+        [self changed];
+        fromDiscovery=YES;
+    }
+    [self requestAction:language.selectedSegment==1?7:1];
+}
 - (void)cancel:(id)sender { [self requestAction:0]; }
+- (void)toggleSelection:(NSMenuItem *)sender {
+    BOOL enabled=sender.state!=NSControlStateValueOn;
+    sender.state=enabled?NSControlStateValueOn:NSControlStateValueOff;
+    [NSUserDefaults.standardUserDefaults setBool:enabled forKey:@"YopoSelectToCheck"];
+    if (enabled) {
+        NSAlert *info=[NSAlert new];
+        info.messageText=@"Select to Check is on";
+        info.informativeText=@"Select text in a supported app, then choose Services → Check Selection with Yopo. Only that text is checked locally. This does not monitor your selections or use the general clipboard.";
+        [info runModal];
+    }
+}
+- (void)checkSelection:(NSPasteboard *)board userData:(NSString *)data error:(NSString **)error {
+    if (selectionService.state!=NSControlStateValueOn) {
+        if (error) *error=@"Open Yopo and choose Yopo → Enable Select to Check first.";
+        return;
+    }
+    if (NSApp.modalWindow || self.inspecting || self.pendingAction || board.pasteboardItems.count!=1) {
+        if (error) *error=@"Finish the current check and select one text item.";
+        return;
+    }
+    NSString *text=[board stringForType:NSPasteboardTypeString];
+    if (!text.length || [text lengthOfBytesUsingEncoding:NSUTF8StringEncoding]>262144 ||
+        ![text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length ||
+        [text rangeOfString:@"\0"].location!=NSNotFound) {
+        if (error) *error=@"Select plain text up to 256 KiB.";
+        return;
+    }
+    [self openEditor];
+    if (editor.string.length && ![editor.string isEqual:text]) {
+        uint64_t revision=self.revision;
+        NSAlert *prompt=[NSAlert new];
+        prompt.messageText=@"Replace the current Yopo input?";
+        prompt.informativeText=@"The selected text will be checked locally.";
+        [prompt addButtonWithTitle:@"Cancel"];
+        [prompt addButtonWithTitle:@"Replace and check"];
+        if ([prompt runModal]!=NSAlertSecondButtonReturn || revision!=self.revision) return;
+    }
+    language.selectedSegment=0;
+    [self changeLanguage:nil];
+    editor.string=text;
+    [self changed];
+    [self requestAction:9];
+}
+- (void)discoverCommands:(id)sender {
+    if (self.inspecting || discover.hidden) return;
+    if ([analysis[@"candidates"] count]) {
+        [self changed];
+        [self requestAction:1];
+    } else [self requestAction:8];
+}
+- (void)showCandidate {
+    NSArray *items=analysis[@"candidates"];
+    NSString *warning=@"Experimental · Untrusted results\n\nA website can suggest harmful commands. Only single-line examples are shown. Yopo may miss or misread instructions. Check the full text and destination. Nothing has run.\n\n";
+    NSString *details=[analysis[@"failed"] boolValue] ?
+        @"Could not read a static UTF-8 HTML page up to 2 MiB. Redirects are blocked." :
+        @"No supported single-line commands found. Try a direct installer URL. JavaScript is disabled.";
+    if (items.count) {
+        NSInteger index=picker.indexOfSelectedItem;
+        if (index<0 || (NSUInteger)index>=items.count) return;
+        NSDictionary *item=items[index];
+        NSString *target=[item[@"target"] isKindOfClass:NSString.class]?item[@"target"]:@"No single supported HTTPS target";
+        details=[NSString stringWithFormat:@"Command %ld of %lu · %@\n\n%@\n\nInstaller destination\n%@\n\nCheck command replaces the URL and analyzes locally. Downloads require separate confirmation.",
+            (long)index+1,(unsigned long)items.count,item[@"risk"],item[@"command"],target];
+    }
+    NSMutableAttributedString *text=[[NSMutableAttributedString alloc] initWithString:warning attributes:@{NSForegroundColorAttributeName:rgb(Amber),NSFontAttributeName:font(14,NSFontWeightMedium)}];
+    [text appendAttributedString:[[NSAttributedString alloc] initWithString:details attributes:@{NSForegroundColorAttributeName:rgb(Ink),NSFontAttributeName:[NSFont monospacedSystemFontOfSize:13 weight:NSFontWeightRegular]}]];
+    [self display:text];
+}
 - (void)slackSettings:(id)sender {
     slackAction(nil);
 }
@@ -585,6 +680,7 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
     [editor scrollRangeToVisible:range];
 }
 - (void)selectEntry:(id)sender {
+    if (analysis[@"candidates"]) { [self showCandidate]; return; }
     [self highlightLine:0];
     NSInteger index=picker.indexOfSelectedItem;
     if (index<0 || (NSUInteger)index>=entries.count) return;
@@ -732,7 +828,41 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
 - (void)present:(NSString *)message details:(NSString *)extra inspect:(BOOL)canInspect code:(int)code {
     self.revision++;
     self.reportCode=code;
-    analysis=extra?[NSJSONSerialization JSONObjectWithData:[extra dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil]:nil;
+    NSDictionary *payload=extra?[NSJSONSerialization JSONObjectWithData:[extra dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil]:nil;
+    if (self.pendingAction==9 && payload[@"decoded"]) {
+        language.selectedSegment=1;
+        [self changeLanguage:nil];
+    }
+    analysis=payload;
+    NSArray *items=analysis[@"candidates"];
+    discover.hidden=!items && !(canInspect && [analysis[@"language"] isEqual:@"URL"]);
+    count.hidden=!discover.hidden;
+    discover.title=items.count?@"Back to URL":@"Discover commands…";
+    discover.toolTip=items.count?@"Return to the website address without downloading it":@"Discover install commands in static HTML. Experimental results are untrusted.";
+    if (items.count) {
+        analyze.title=@"Check command";
+        analyze.accessibilityLabel=@"Check selected command locally";
+        analyze.toolTip=@"Analyze the selected command locally (⌘ Enter)";
+    }
+    if (items) {
+        summary=nil;
+        entries=nil;
+        [picker removeAllItems];
+        for (NSDictionary *item in items) {
+            NSString *cmd=item[@"command"];
+            NSString *snippet=[[cmd componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet] firstObject];
+            [picker addItemWithTitle:[NSString stringWithFormat:@"%ld · %@",(long)picker.numberOfItems+1,
+                [snippet substringToIndex:MIN(85,snippet.length)]]];
+        }
+        picker.hidden=!items.count;
+        tabs.hidden=exportButton.hidden=inspect.hidden=resultFoot.hidden=empty.hidden=share.hidden=YES;
+        output.hidden=status.hidden=NO;
+        status.textColor=rgb(Amber);
+        status.stringValue=@"Discover install commands";
+        safety.stringValue=@"Discovery · no commands run";
+        [self showCandidate];
+        return;
+    }
     tabs.segmentCount=analysis[@"decoded"]?5:4;
     if (analysis[@"decoded"]) [tabs setLabel:@"Decoded" forSegment:4];
     tabs.hidden=exportButton.hidden=!analysis;
@@ -749,9 +879,15 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
     BOOL pendingURL=[analysis[@"language"] isEqual:@"URL"] && !analysis[@"inspection"] && code==10;
     share.hidden=pendingURL || (code!=10 && code!=11) || (needsSafeText && (![safe isKindOfClass:NSString.class] || !safe.length));
     status.hidden=!share.hidden;
+    if (fromDiscovery) {
+        NSRange newline=[message rangeOfString:@"\n"];
+        NSUInteger index=NSMaxRange(newline);
+        if (newline.location!=NSNotFound)
+            message=[message stringByReplacingCharactersInRange:NSMakeRange(index,0) withString:@"Untrusted website command · Experimental discovery\n"];
+    }
     status.stringValue=code==2?@"Invalid input":@"Analysis complete";
     safety.stringValue=[message containsString:@"Downloaded script ·"] ? @"Inspection · no commands run" : @"Local · no commands run";
-    unsigned tone=code==11?Red:code==0?Lime:Amber;
+    unsigned tone=code==11?Red:(code==0 && !fromDiscovery)?Lime:Amber;
     status.textColor=rgb(tone);
     source.layer.borderColor=rgb(Border).CGColor;
     NSMutableAttributedString *body=[NSMutableAttributedString new];
@@ -814,6 +950,7 @@ int workspace_next(Receive receive, void *out) {
             startYopo();
             workspace=[Workspace new];
             NSApp.delegate=workspace;
+            NSApp.servicesProvider=workspace;
             workspace.reportCode=130;
             [workspace.window makeKeyAndOrderFront:nil];
             if (@available(macOS 14.0, *)) [NSApp activate];
@@ -822,12 +959,13 @@ int workspace_next(Receive receive, void *out) {
         workspace.pendingAction=0;
         [NSApp run];
         int response=workspace.pendingAction;
-        if (response==1 || response==7) {
+        if (response==1 || response==7 || response==9) {
             sendText(workspace.sample,receive,out);
             return (int)response;
         }
-        if (response==2) return 2;
+        if (response==2 || response==8) return response;
         [workspace endMonitoring];
+        NSApp.servicesProvider=nil;
         NSApp.delegate=nil;
         exitCode=workspace.reportCode;
         [workspace clear:nil];

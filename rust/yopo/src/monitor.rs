@@ -18,6 +18,10 @@ enum Language {
 
 // Choose a single analyzer from the first recognizable statement. In particular,
 // an osascript command still belongs to the shell, including its quoted script.
+pub fn selection_is_applescript(input: &str) -> bool {
+    matches!(language(input), Some(Language::AppleScript))
+}
+
 fn language(input: &str) -> Option<Language> {
     for line in input.lines().map(str::trim) {
         if line.starts_with("#!") {

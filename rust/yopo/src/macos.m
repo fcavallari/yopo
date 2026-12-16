@@ -72,7 +72,7 @@ bool sandbox_active(void) {
     return enabled;
 }
 
-bool confirm_inspection(const char *url) {
+static bool confirm_download(const char *url, bool page) {
     @autoreleasepool {
         if (!NSApp) {
             startYopo();
@@ -82,12 +82,19 @@ bool confirm_inspection(const char *url) {
         NSAlert *prompt = [NSAlert new];
         prompt.messageText = @"Download a copy for static analysis?";
         prompt.informativeText = @"The server may log your IP address and any identifiers in the URL. Yopo will make one HTTPS request in the sandbox. It won't follow redirects, save the file or run its contents.";
+        if (page) {
+            prompt.messageText = @"Discover install commands?";
+            prompt.informativeText = @"Experimental · Untrusted results. This page may contain misleading commands. Yopo will fetch one static HTML page without running code or following links. The server may log your IP and URL. Any installer download needs separate confirmation.";
+        }
         prompt.accessoryView = readOnlyText([NSString stringWithUTF8String:url]);
         [prompt addButtonWithTitle:@"Cancel"];
         [prompt addButtonWithTitle:@"Confirm download"];
         return [prompt runModal] == NSAlertSecondButtonReturn;
     }
 }
+
+bool confirm_inspection(const char *url) { return confirm_download(url,false); }
+bool confirm_discovery(const char *url) { return confirm_download(url,true); }
 
 typedef struct { unsigned char *bytes; size_t capacity, size; } Buffer;
 static size_t collect(char *data, size_t size, size_t count, void *opaque) {

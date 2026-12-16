@@ -8,6 +8,7 @@ use yopo_rs::{LIMIT, Report, remote::host};
 unsafe extern "C" {
     pub fn sandbox_active() -> bool;
     fn confirm_inspection(url: *const c_char) -> bool;
+    fn confirm_discovery(url: *const c_char) -> bool;
     fn fetch_text(
         url: *const c_char,
         resolve: *const c_char,
@@ -59,13 +60,17 @@ fn resolve(domain: &str) -> Option<Ipv4Addr> {
 }
 
 fn download(url: &str) -> Option<Vec<u8>> {
+    fetch_bounded(url, LIMIT)
+}
+
+fn fetch_bounded(url: &str, limit: usize) -> Option<Vec<u8>> {
     let domain = host(url)?;
     let ip = resolve(domain)?;
     let entry = CString::new(format!("{domain}:443:{ip}")).ok()?;
     let url = CString::new(url).ok()?;
-    let mut buf = vec![0; LIMIT];
-    let size = unsafe { fetch_text(url.as_ptr(), entry.as_ptr(), buf.as_mut_ptr(), LIMIT) };
-    if size == 0 || size > LIMIT {
+    let mut buf = vec![0; limit];
+    let size = unsafe { fetch_text(url.as_ptr(), entry.as_ptr(), buf.as_mut_ptr(), limit) };
+    if size == 0 || size > limit {
         return None;
     }
     buf.truncate(size);
@@ -242,7 +247,22 @@ fn approve_with(
     })
 }
 
+pub fn approve_page(report: &Report) -> Option<Approved> {
+    if !report.is_url() {
+        return None;
+    }
+    approve_with(report, unsafe { sandbox_active() }, |url| {
+        let url = CString::new(url).expect("validated ASCII URL");
+        unsafe { confirm_discovery(url.as_ptr()) }
+    })
+}
+
 impl Approved {
+    pub fn discover(self) -> Value {
+        let page = fetch_bounded(&self.url, crate::discovery::PAGE_LIMIT);
+        crate::discovery::results(page.as_deref())
+    }
+
     pub fn run(self) -> Inspection {
         self.run_with(download)
     }

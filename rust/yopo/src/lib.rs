@@ -5,7 +5,7 @@ mod applescript;
 mod explain;
 mod monitor;
 pub mod reference;
-pub use monitor::monitor_classify;
+pub use monitor::{monitor_classify, selection_is_applescript};
 pub mod remote;
 mod report;
 use base64::{Engine, engine::general_purpose::STANDARD};

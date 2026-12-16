@@ -19,12 +19,18 @@ impl Targets {
             self.single = None;
             return;
         }
+        // Accept rustup's literal HTTPS restrictions. No options are forwarded.
+        let args = match (name, args) {
+            ("curl", ["--proto", "=https", "--tlsv1.2", rest @ ..]) => rest,
+            _ => args,
+        };
         let mut urls = args.iter().filter(|arg| !arg.starts_with('-'));
         if let Some(&url) = urls.next()
             && urls.next().is_none()
             && host(url).is_some()
             && args.iter().all(|a| {
                 *a == url
+                    || matches!((name, *a), ("curl", "-o-") | ("wget", "-qO-" | "-O-"))
                     || matches!(
                         *a,
                         "--compressed"

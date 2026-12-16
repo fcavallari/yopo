@@ -1,3 +1,4 @@
+mod discovery;
 mod inspection;
 use std::ffi::{CString, OsString, c_char};
 use yopo_rs::{LIMIT, check};
@@ -179,7 +180,7 @@ fn present(report: &yopo_rs::Report, inspection: Option<(u64, &inspection::Inspe
         inspected.is_none() && report.target().is_some() && unsafe { inspection::sandbox_active() };
     if report.is_url() && inspected.is_none() && report.target().is_some() {
         text.push_str(if available {
-            "\n\nChoose Inspect source… to review the destination before downloading."
+            "\n\nFor a website, choose Discover commands… (experimental, untrusted). For a direct installer link, choose Inspect source…"
         } else {
             "\n\nInspection requires a sandboxed build of Yopo."
         });
@@ -201,15 +202,36 @@ fn workspace() -> i32 {
         let mut bytes = Vec::<u8>::new();
         // AppKit copies the input during this call and never retains the pointer.
         match unsafe { workspace_next(receive, std::ptr::from_mut(&mut bytes).cast()) } {
-            action @ (1 | 7) => {
+            action @ (1 | 7 | 9) => {
                 let input = std::str::from_utf8(&bytes).unwrap_or_default();
-                let report = if action == 7 {
-                    yopo_rs::check_applescript(input)
-                } else {
-                    check(input)
-                };
+                let report =
+                    if action == 7 || (action == 9 && yopo_rs::selection_is_applescript(input)) {
+                        yopo_rs::check_applescript(input)
+                    } else {
+                        check(input)
+                    };
                 present(&report, None);
                 current = Some(std::sync::Arc::new(report));
+            }
+            8 => {
+                let Some(report) = current.as_ref() else {
+                    continue;
+                };
+                let Some(page) = inspection::approve_page(report) else {
+                    continue;
+                };
+                let revision = unsafe { workspace_begin_inspection() };
+                std::thread::spawn(move || {
+                    let result = CString::new(page.discover().to_string()).unwrap();
+                    unsafe {
+                        workspace_finish_inspection(
+                            revision,
+                            c"Discover install commands".as_ptr(),
+                            result.as_ptr(),
+                            10,
+                        )
+                    };
+                });
             }
             2 => {
                 if let Some(report) = current.as_ref() {
@@ -292,6 +314,21 @@ mod tests {
                 }),
                 10
             );
+        }
+    }
+
+    #[test]
+    fn selections_route_locally() {
+        assert!(yopo_rs::selection_is_applescript(
+            "tell application \"Finder\" to activate"
+        ));
+        for input in [
+            "https://brew.sh/",
+            "plain text",
+            "curl https://sh.rustup.rs | sh",
+            "osascript -e 'display dialog \"hi\"'",
+        ] {
+            assert!(!yopo_rs::selection_is_applescript(input));
         }
     }
 

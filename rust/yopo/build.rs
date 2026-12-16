@@ -18,6 +18,20 @@ fn main() {
     }
     println!("cargo:rustc-link-lib=framework=UserNotifications");
     println!("cargo:rustc-link-lib=framework=UniformTypeIdentifiers");
+    println!("cargo:rerun-if-changed=src/static_html.c");
+    println!("cargo:rustc-link-lib=xml2");
+    let sdk = std::process::Command::new("xcrun")
+        .arg("--show-sdk-path")
+        .output()
+        .expect("macOS SDK");
+    assert!(sdk.status.success());
+    cc::Build::new()
+        .include(format!(
+            "{}/usr/include/libxml2",
+            String::from_utf8(sdk.stdout).unwrap().trim()
+        ))
+        .file("src/static_html.c")
+        .compile("static_html");
     cc::Build::new()
         .file("src/macos.m")
         .flag("-fobjc-arc")
