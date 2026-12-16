@@ -6,6 +6,13 @@ pub(super) struct Targets {
 }
 
 impl Targets {
+    pub(super) fn direct(url: &str) -> Self {
+        Self {
+            count: 1,
+            single: Some(url.to_owned()),
+        }
+    }
+
     pub(super) fn consider(&mut self, name: &str, args: &[&str], depth: usize) {
         self.count += 1;
         if self.count != 1 || depth != 0 || !matches!(name, "curl" | "wget") {

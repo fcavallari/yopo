@@ -70,6 +70,31 @@ static NSView *line(NSView *parent) {
     [parent addSubview:v];
     return v;
 }
+// Ask AppKit for a browser's URL representation rather than its link title.
+// Accepting a drop only fills the editor. Rust validates on explicit Analyze.
+@interface SourceEditor : NSTextView
+@property BOOL acceptsLinks;
+@end
+@implementation SourceEditor
+- (NSArray<NSPasteboardType> *)acceptableDragTypes {
+    return [super.acceptableDragTypes arrayByAddingObject:NSPasteboardTypeURL];
+}
+- (NSArray<NSPasteboardType> *)readablePasteboardTypes {
+    NSArray *types=super.readablePasteboardTypes;
+    if (!self.acceptsLinks) return types;
+    return [@[NSPasteboardTypeURL] arrayByAddingObjectsFromArray:types];
+}
+- (BOOL)readSelectionFromPasteboard:(NSPasteboard *)board type:(NSPasteboardType)type {
+    if (![type isEqual:NSPasteboardTypeURL]) return [super readSelectionFromPasteboard:board type:type];
+    if (!self.acceptsLinks || self.string.length || board.pasteboardItems.count!=1) return NO;
+    NSString *url=[board stringForType:NSPasteboardTypeURL];
+    if (![url hasPrefix:@"https://"] || url.length>512 ||
+        [url rangeOfCharacterFromSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].location!=NSNotFound) return NO;
+    [self insertText:url replacementRange:NSMakeRange(0,0)];
+    return YES;
+}
+@end
+
 static NSScrollView *scrollText(NSView *parent, NSTextView *text) {
     NSScrollView *scroll=[[NSScrollView alloc] initWithFrame:NSMakeRect(0,0,300,300)];
     scroll.hasVerticalScroller=YES;
@@ -99,7 +124,8 @@ static NSScrollView *scrollText(NSView *parent, NSTextView *text) {
     NSView *dot,*topLine,*sourceLine,*resultLine,*footLine,*resultFoot;
     CodecatcherMark *emblem;
     NSScrollView *input,*output;
-    NSTextView *editor,*reader;
+    SourceEditor *editor;
+    NSTextView *reader;
     ClipboardMonitor *monitor;
     Action *monitorButton,*aboutButton,*example,*clear,*analyze,*exportButton,*inspect,*share;
     NSDictionary *analysis;
@@ -187,7 +213,7 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
     source=panel(root);
     result=panel(root);
     label(source,@"Input type",14,NSFontWeightSemibold,Ink).frame=NSMakeRect(18,16,110,22);
-    language=[NSSegmentedControl segmentedControlWithLabels:@[@"Shell command",@"AppleScript"]
+    language=[NSSegmentedControl segmentedControlWithLabels:@[@"URL or command",@"AppleScript"]
         trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(changeLanguage:)];
     activeInput=-1;
     language.selectedSegment=0;
@@ -196,7 +222,7 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
     language.segmentDistribution=NSSegmentDistributionFillEqually;
     if (@available(macOS 11.0, *)) language.controlSize=NSControlSizeLarge;
     language.selectedSegmentBezelColor=rgb(0x38632a);
-    [language setToolTip:@"Check a command you would paste into Terminal (⌘1)" forSegment:0];
+    [language setToolTip:@"Drop an HTTPS link or check a shell command (⌘1)" forSegment:0];
     [language setToolTip:@"Reconstruct AppleScript source text (⌘2)" forSegment:1];
     [source addSubview:language];
     label(result,@"Result",14,NSFontWeightSemibold,Ink).frame=NSMakeRect(18,16,108,22);
@@ -217,7 +243,7 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
     analyze.keyEquivalent=@"\r";
     analyze.keyEquivalentModifierMask=NSEventModifierFlagCommand;
     analyze.toolTip=@"Analyze (⌘ Enter)";
-    analyze.accessibilityLabel=@"Analyze command";
+    analyze.accessibilityLabel=@"Analyze URL or command";
     tabs=[NSSegmentedControl segmentedControlWithLabels:@[@"Overview",@"Steps",@"Layers",@"Indicators"]
         trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(selectTab:)];
     tabs.segmentDistribution=NSSegmentDistributionFillEqually;
@@ -231,9 +257,9 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
     exportButton=[self button:@"Export…" parent:result action:@selector(exportReport:)];
     exportButton.toolTip=@"Save a redacted JSON or Markdown report";
     inspect=[self button:@"Inspect source…" parent:result action:@selector(inspect:)];
-    placeholder=label(source,@"Paste a command here…",13,NSFontWeightRegular,Muted);
+    placeholder=label(source,@"Drop or paste a URL or command…",13,NSFontWeightRegular,Muted);
     placeholder.font=[NSFont monospacedSystemFontOfSize:13 weight:NSFontWeightRegular];
-    editor=[[NSTextView alloc] initWithFrame:NSMakeRect(0,0,300,300)];
+    editor=[[SourceEditor alloc] initWithFrame:NSMakeRect(0,0,300,300)];
     editor.richText = NO;
     editor.importsGraphics = NO;
     editor.allowsUndo = NO;
@@ -248,14 +274,14 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
     editor.automaticTextCompletionEnabled = NO;
     if (@available(macOS 15.0, *)) editor.writingToolsBehavior = NSWritingToolsBehaviorNone;
     editor.delegate=self;
-    [editor setAccessibilityLabel:@"Command to analyze"];
+    [editor setAccessibilityLabel:@"URL or command to analyze"];
     input=scrollText(source,editor);
     empty=[Canvas new];
     [result addSubview:empty];
     emblem=[CodecatcherMark new];
     [empty addSubview:emblem];
     emptyTitle=label(empty,@"Nothing to unmask yet.",16,NSFontWeightSemibold,Ink);
-    emptyHint=label(empty,@"Paste a command or load the example.",13,NSFontWeightRegular,Muted);
+    emptyHint=label(empty,@"Start with just the HTTPS link.",13,NSFontWeightRegular,Muted);
     emptyTitle.alignment=emptyHint.alignment=NSTextAlignmentCenter;
     reader=[[NSTextView alloc] initWithFrame:NSMakeRect(0,0,300,300)];
     reader.editable=NO;
@@ -489,10 +515,11 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
     for (NSInteger i=0;i<2;i++)
         [language setImage:i==language.selectedSegment?[NSImage imageNamed:NSImageNameMenuOnStateTemplate]:nil forSegment:i];
     BOOL apple=language.selectedSegment==1;
-    placeholder.stringValue=apple?@"Paste AppleScript source here…":@"Paste a Terminal command here…";
-    emptyHint.stringValue=apple?@"Paste AppleScript or load the example.":@"Paste a command or load the example.";
-    editor.accessibilityLabel=apple?@"AppleScript to analyze":@"Command to analyze";
-    analyze.accessibilityLabel=apple?@"Analyze AppleScript":@"Analyze command";
+    editor.acceptsLinks=!apple;
+    placeholder.stringValue=apple?@"Paste AppleScript source here…":@"Drop or paste a URL or command…";
+    emptyHint.stringValue=apple?@"Paste AppleScript or load the example.":@"Start with just the HTTPS link.";
+    editor.accessibilityLabel=apple?@"AppleScript to analyze":@"URL or command to analyze";
+    analyze.accessibilityLabel=apple?@"Analyze AppleScript":@"Analyze URL or command";
     [self changed];
     [_window makeFirstResponder:editor];
 }
@@ -514,6 +541,7 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
     // Only the static findings report can be shared, never the editor or decoded preview.
     if (share.hidden || !summary) return nil;
     NSString *text=analysis[@"shareText"] ?: summary.string;
+    if ([analysis[@"language"] isEqual:@"URL"]) return [@"Yopo · URL review\nStatic analysis only. Execution unknown.\n\n" stringByAppendingString:text];
     if (analysis[@"decoded"]) return [@"Yopo · AppleScript review\nStatic analysis only. Execution unknown.\n\n" stringByAppendingString:text];
     return [@"Yopo · macOS command review\nStatic analysis only. Execution unknown.\n\n" stringByAppendingString:text];
 }
@@ -718,7 +746,8 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
     // Inspection overviews may contain local evidence. Require a separate safe summary.
     NSString *safe=analysis[@"shareText"];
     BOOL needsSafeText=analysis[@"inspection"] || safe;
-    share.hidden=(code!=10 && code!=11) || (needsSafeText && (![safe isKindOfClass:NSString.class] || !safe.length));
+    BOOL pendingURL=[analysis[@"language"] isEqual:@"URL"] && !analysis[@"inspection"] && code==10;
+    share.hidden=pendingURL || (code!=10 && code!=11) || (needsSafeText && (![safe isKindOfClass:NSString.class] || !safe.length));
     status.hidden=!share.hidden;
     status.stringValue=code==2?@"Invalid input":@"Analysis complete";
     safety.stringValue=[message containsString:@"Downloaded script ·"] ? @"Inspection · no commands run" : @"Local · no commands run";

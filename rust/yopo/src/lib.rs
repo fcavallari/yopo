@@ -31,6 +31,7 @@ pub struct Report {
     decoded: Option<String>,
     evidence: report::Evidence,
     targets: remote::Targets,
+    direct_url: bool,
     observations: actions::Observations,
 }
 
@@ -51,6 +52,10 @@ enum Verdict {
 }
 
 impl Report {
+    pub fn is_url(&self) -> bool {
+        self.direct_url
+    }
+
     pub fn code(&self) -> i32 {
         if self.invalid {
             2
@@ -73,7 +78,7 @@ impl Report {
             10 if self
                 .findings
                 .iter()
-                .all(|f| f.level == 0 || f.id == "partial") =>
+                .all(|f| f.level == 0 || matches!(f.id, "partial" | "url-unchecked")) =>
             {
                 Verdict::Inconclusive
             }
@@ -83,6 +88,19 @@ impl Report {
     }
 
     fn verdict(&self) -> (&'static str, &'static str) {
+        if self.direct_url {
+            return match self.classification() {
+                Verdict::Invalid => (
+                    "Unsupported URL",
+                    "Enter one public HTTPS URL with a simple path. Omit credentials, ports, queries and fragments.",
+                ),
+                Verdict::HighRisk => ("High risk", "Do not run the installer at this URL."),
+                _ => (
+                    "Inconclusive",
+                    "This offline check covers only the URL. It cannot verify the script.",
+                ),
+            };
+        }
         match self.classification() {
             Verdict::Invalid => (
                 "Not analyzed",
@@ -182,6 +200,44 @@ impl Report {
 }
 
 pub fn check(input: &str) -> Report {
+    // Only a whole, standalone address can bypass shell analysis. A command
+    // following an address must still receive the normal risk checks.
+    if input.len() <= LIMIT {
+        let url = input.trim_matches([' ', '\t', '\r', '\n']);
+        if url.starts_with("https://") || url.starts_with("http://") {
+            if remote::host(url).is_some() {
+                let mut report = Report {
+                    direct_url: true,
+                    targets: remote::Targets::direct(url),
+                    ..Default::default()
+                };
+                let start = input.len() - input.trim_start_matches([' ', '\t', '\r', '\n']).len();
+                let line = 1 + input[..start].matches('\n').count();
+                report.evidence.position.row = line;
+                report.evidence.position.span = Some((start, start + url.len()));
+                report.evidence.indicators("url", &[url], line);
+                report.version_warning(line, explain::affected_nvm(url));
+                report.add(
+                    line,
+                    10,
+                    "url-unchecked",
+                    if listed(url) {
+                        "Recognized installer URL. Inspection requires confirmation."
+                    } else {
+                        "Unlisted URL. Check the destination before confirming inspection."
+                    },
+                );
+                return report;
+            }
+            if !url.contains(|c: char| c.is_whitespace() || ";&|$<>()`".contains(c)) {
+                return Report {
+                    direct_url: true,
+                    invalid: true,
+                    ..Default::default()
+                };
+            }
+        }
+    }
     analyze(input, Input::Shell)
 }
 

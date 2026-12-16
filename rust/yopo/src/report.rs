@@ -30,6 +30,7 @@ pub(super) struct Evidence {
 
 fn category(id: &str) -> &'static str {
     match id {
+        "url-unchecked" => "Installer URL",
         "partial" => "Analysis limit",
         "invisible" | "download-run-obfuscated" | "masked-url" => "Obfuscation",
         "decode-run" => "Decode and run",
@@ -52,7 +53,7 @@ impl Finding {
     fn record(&self) -> Value {
         json!({"id":self.id,"category":category(self.id),"line":self.line,
             "layer":self.position.layer,"layerLine":self.position.row,
-            "severity":match self.level{11=>"High risk",10 if self.id!="partial"=>"Suspicious",_=>"Note"},
+            "severity":match self.level{11=>"High risk",10 if !matches!(self.id,"partial"|"url-unchecked")=>"Suspicious",_=>"Note"},
             "message":self.message})
     }
 }
@@ -140,10 +141,11 @@ impl Report {
             "Not analyzed"
         } else if self.findings.iter().any(|f| f.id == "partial") || self.evidence.truncated {
             "Partial"
-        } else if self
-            .findings
-            .iter()
-            .any(|f| f.id.starts_with("download-") || f.id == "remote-shell")
+        } else if self.is_url()
+            || self
+                .findings
+                .iter()
+                .any(|f| f.id.starts_with("download-") || f.id == "remote-shell")
         {
             "Limited"
         } else {
@@ -162,6 +164,8 @@ impl Report {
             "indicatorCount":self.evidence.indicators.len()});
         if self.decoded.is_some() {
             data["language"] = json!("AppleScript");
+        } else if self.is_url() {
+            data["language"] = json!("URL");
         }
         data
     }
@@ -170,6 +174,8 @@ impl Report {
             "# Yopo{} · {}\n\n{}\n\nCoverage: {}  \nExecution: unknown\n\n## Findings\n",
             if self.decoded.is_some() {
                 " · AppleScript"
+            } else if self.is_url() {
+                " · URL"
             } else {
                 ""
             },

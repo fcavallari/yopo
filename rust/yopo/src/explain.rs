@@ -32,7 +32,7 @@ pub(super) fn normalized_name(word: &str) -> Option<String> {
 
 // https://github.com/nvm-sh/nvm/security/advisories/GHSA-m832-vhw2-3vrr
 // Only canonical version numbers can enter a shareable finding. Never echo the URL.
-fn affected_nvm(url: &str) -> Option<[u32; 3]> {
+pub(super) fn affected_nvm(url: &str) -> Option<[u32; 3]> {
     let path = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))?
@@ -140,6 +140,14 @@ fn download_options(name: &str, args: &[&str]) -> DownloadOptions {
 }
 
 impl Report {
+    pub(super) fn version_warning(&mut self, line: usize, version: Option<[u32; 3]>) {
+        if let Some([major, minor, patch]) = version {
+            self.add(line, 11, "download-vulnerable-version", format!(
+                "nvm v{major}.{minor}.{patch} installer · GHSA-m832-vhw2-3vrr. A fresh Git install from an untrusted directory can load unintended local code. Do not run this installer. Use nvm v0.42.0 or later."
+            ));
+        }
+    }
+
     pub(super) fn explain_download(
         &mut self,
         line: usize,
@@ -153,11 +161,7 @@ impl Report {
             redirects,
             vulnerable_nvm,
         } = download_options(name, args);
-        if let Some([major, minor, patch]) = vulnerable_nvm {
-            self.add(line, 11, "download-vulnerable-version", format!(
-                "nvm v{major}.{minor}.{patch} installer · GHSA-m832-vhw2-3vrr. A fresh Git install from an untrusted directory can load unintended local code. Do not run this installer. Use nvm v0.42.0 or later."
-            ));
-        }
+        self.version_warning(line, vulnerable_nvm);
         if disguised {
             self.add(
                 line,

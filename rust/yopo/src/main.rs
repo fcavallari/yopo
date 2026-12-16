@@ -54,7 +54,7 @@ fn run(mode: Mode, read: impl FnOnce(&mut Vec<u8>) -> bool) -> i32 {
     match mode {
         Mode::Usage | Mode::Help => {
             eprintln!(
-                "yopo-rs               Open a window to paste and analyze a command.\nyopo-rs --clipboard   Read the clipboard once.\n  --details           Show decoded text, which may contain secrets.\n  --json, --markdown  Write a redacted report to stdout.\n  --inspect           Prompt before downloading over HTTPS in the sandbox.\nThe initial check runs offline. Yopo never executes the command."
+                "yopo-rs               Open a window to drop an HTTPS link or analyze a command.\nyopo-rs --clipboard   Read one URL or command from the clipboard.\n  --details           Show decoded text, which may contain secrets.\n  --json, --markdown  Write a redacted report to stdout.\n  --inspect           Prompt before downloading over HTTPS in the sandbox.\nThe initial check runs offline. Yopo never executes the command."
             );
             if matches!(mode, Mode::Help) {
                 eprintln!(
@@ -71,7 +71,7 @@ fn run(mode: Mode, read: impl FnOnce(&mut Vec<u8>) -> bool) -> i32 {
         Mode::Clipboard(_) | Mode::Inspect | Mode::Json | Mode::Markdown => {
             if !read(&mut bytes) {
                 eprintln!(
-                    "Could not read text from the clipboard. Run yopo-rs without arguments to paste manually."
+                    "Could not read text from the clipboard. Run yopo-rs without arguments to drop a link or paste text."
                 );
                 return 2;
             }
@@ -135,6 +135,11 @@ fn workspace_payload(
     let mut markdown = report.markdown();
     let mut view = report.local_view();
     if let Some(remote) = inspected {
+        let original = if report.is_url() {
+            "Original URL"
+        } else {
+            "Original command"
+        };
         let overall = remote.risk;
         let guide = if remote.view.is_null() {
             view["retry"] = serde_json::json!(true);
@@ -143,7 +148,7 @@ fn workspace_payload(
             "Open Steps for the installer preview and potential effects."
         };
         view["shareText"] = serde_json::json!(format!(
-            "{overall}\nOriginal command\n{text}\n\n{}",
+            "{overall}\n{original}\n{text}\n\n{}",
             remote.summary
         ));
         // Keep the original high-risk warning ahead of any reassuring digest match.
@@ -151,12 +156,12 @@ fn workspace_payload(
             format!("{text}\n\n{guide}\n\n{}", remote.summary)
         } else {
             format!(
-                "{overall}\n{guide}\n\n{}\n\nOriginal command · offline assessment\n{text}",
+                "{overall}\n{guide}\n\n{}\n\n{original} · offline assessment\n{text}",
                 remote.summary
             )
         };
         export["combinedRisk"] = serde_json::json!(overall);
-        markdown = format!("# Yopo · {overall}\n\n## Original command\n\n{markdown}");
+        markdown = format!("# Yopo · {overall}\n\n## {original}\n\n{markdown}");
         code = remote.code;
         export["inspection"] = remote.export.clone();
         view["inspection"] = remote.view.clone();
@@ -169,14 +174,22 @@ fn workspace_payload(
 
 fn present(report: &yopo_rs::Report, inspection: Option<(u64, &inspection::Inspection)>) {
     let inspected = inspection.map(|(_, result)| result);
-    let (text, view, code) = workspace_payload(report, inspected);
+    let (mut text, view, code) = workspace_payload(report, inspected);
+    let available =
+        inspected.is_none() && report.target().is_some() && unsafe { inspection::sandbox_active() };
+    if report.is_url() && inspected.is_none() && report.target().is_some() {
+        text.push_str(if available {
+            "\n\nChoose Inspect source… to review the destination before downloading."
+        } else {
+            "\n\nInspection requires a sandboxed build of Yopo."
+        });
+    }
     let text = CString::new(text).expect("static report text");
     let payload = CString::new(view.to_string()).expect("escaped JSON");
     unsafe {
         if let Some((revision, _)) = inspection {
             workspace_finish_inspection(revision, text.as_ptr(), payload.as_ptr(), code);
         } else {
-            let available = report.target().is_some() && inspection::sandbox_active();
             workspace_report(text.as_ptr(), payload.as_ptr(), available, code);
         }
     }
@@ -278,6 +291,25 @@ mod tests {
                     true
                 }),
                 10
+            );
+        }
+    }
+
+    #[test]
+    fn clipboard_accepts_a_plain_installer_link() {
+        for (url, expected) in [
+            ("https://sh.rustup.rs", 10),
+            (
+                "https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh",
+                11,
+            ),
+        ] {
+            assert_eq!(
+                run(Mode::Clipboard(false), |out| {
+                    out.extend_from_slice(url.as_bytes());
+                    true
+                }),
+                expected
             );
         }
     }

@@ -231,7 +231,13 @@ fn approve_with(
     }
     Some(Approved {
         url: url.to_owned(),
-        original_code: report.code(),
+        // A completed inspection supersedes the URL-only pending state.
+        // Preserve advisories and all findings from actual shell commands.
+        original_code: if report.is_url() && report.code() == 10 {
+            0
+        } else {
+            report.code()
+        },
         original_risk: report.risk(),
     })
 }
@@ -365,6 +371,52 @@ mod tests {
             yopo_rs::check_installer(old).actions()[1].key(),
             yopo_rs::check_installer(&new).actions()[1].key()
         );
+    }
+
+    #[test]
+    fn url_only_inspection_is_explicit_and_preserves_advisories() {
+        for (url, expected) in [
+            ("https://sh.rustup.rs", 0),
+            (
+                "https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh",
+                11,
+            ),
+        ] {
+            let report = check(url);
+            assert!(approve_with(&report, false, |_| panic!()).is_none());
+            assert!(approve_with(&report, true, |_| false).is_none());
+            let body = "echo fixture";
+            let mut calls = 0;
+            let result = approve_with(&report, true, |target| target == url)
+                .unwrap()
+                .run_at(
+                    |target| {
+                        calls += 1;
+                        assert_eq!(target, url);
+                        Some(body.as_bytes().to_vec())
+                    },
+                    &catalog(url, body),
+                    Some(110),
+                );
+            assert_eq!(calls, 1);
+            let (overview, view, code) = crate::workspace_payload(&report, Some(&result));
+            assert_eq!(code, expected);
+            assert!(overview.contains("Matches reviewed copy"));
+            assert!(view["inspection"]["actions"].is_array());
+            for text in [
+                &overview,
+                view["json"].as_str().unwrap(),
+                view["markdown"].as_str().unwrap(),
+                view["shareText"].as_str().unwrap(),
+            ] {
+                assert!(!text.contains(url) && !text.contains("Original command"));
+                assert_eq!(text.contains("GHSA-m832-vhw2-3vrr"), expected == 11);
+            }
+            let failed = approve_with(&report, true, |_| true)
+                .unwrap()
+                .run_with(|_| None);
+            assert_eq!(failed.code, expected.max(10));
+        }
     }
 
     #[test]

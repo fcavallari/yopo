@@ -1,6 +1,6 @@
 # Yopo for macOS in Rust
 
-**Codecatcher** is Yopo’s workspace for reviewing commands and AppleScript before you run them. Under **Input type**, select **Shell command** (⌘1) for Terminal commands or **AppleScript** (⌘2) for script source. Switching modes keeps the text and clears the previous report.
+**Codecatcher** is Yopo’s workspace for reviewing installer links, commands and AppleScript before you run them. Under **Input type**, select **URL or command** (⌘1) for HTTPS links or Terminal commands or **AppleScript** (⌘2) for script source. Switching modes keeps the text and clears the previous report.
 
 Yopo checks shell commands and reconstructs AppleScript without running either. This standalone experimental binary uses Rust and the Tree-sitter Bash grammar for analysis, with an Objective-C bridge to AppKit for the window and clipboard. It uses system libraries at runtime and has been tested on Apple Silicon. The app and command-line interface use English only.
 
@@ -118,17 +118,21 @@ Each invocation reads the clipboard once and returns the analysis exit code. JSO
 
 ## Inspect a source
 
+Drag an installer link from your browser into the empty **URL or command** editor, or paste a direct address such as `https://sh.rustup.rs`. Choose **Analyze**. The offline check covers the address and known version warnings only. A page linking to a script is insufficient. To check surrounding shell commands and flags, analyze the full command separately.
+
+The CLI accepts the same plain URL via `--clipboard`. An unchecked URL is inconclusive (exit 10). A known vulnerable version is high risk (exit 11). A completed inspection replaces the pending result and preserves any version warning.
+
 For eligible URLs, click **Inspect source…** or use `./target/release/yopo-rs --clipboard --inspect`. Each CLI invocation reads the clipboard again. Check the full URL in the dialog. Only **Confirm download** authorizes DNS resolution and the request. The server can log your IP and identify you through the URL path. Cancel if it contains a sensitive identifier.
 
 The build script signs the binary locally with App Sandbox and the network client entitlement. Check `--help` for availability. A Cargo build without these entitlements works offline only. The locally signed process runs entirely in the sandbox. Yopo never executes the sample.
 
-- Inspection accepts a single literal HTTPS URL of up to 512 bytes in a supported curl or wget command. It requires a lowercase ASCII hostname and simple path. It rejects credentials, queries, fragments, explicit ports and masked addresses.
+- Inspection accepts a single literal HTTPS URL of up to 512 bytes on its own or in a supported curl or wget command. It requires a lowercase ASCII hostname and simple path. It rejects credentials, queries, fragments, explicit ports and masked addresses.
 - Yopo validates resolved addresses, pins a public IPv4 address and verifies the original host certificate. It does not forward command options, cookies or authentication, use a proxy or follow redirects.
 - Yopo accepts only an HTTP 200 response of up to 256 KiB. It requires UTF-8 text without null bytes, computes SHA-256 and analyzes the response in memory. The second check never triggers another download. The exit code preserves the higher risk rating. The findings apply only to the response received.
 
 ### Known vulnerable installer versions
 
-Before any network request, Yopo flags literal curl and wget downloads of nvm install.sh from raw.githubusercontent.com/nvm-sh/nvm at tags v0.2.0 through v0.41.0, including v0.40.3. [GHSA-m832-vhw2-3vrr](https://github.com/nvm-sh/nvm/security/advisories/GHSA-m832-vhw2-3vrr) affects fresh Git installations from untrusted directories. Use the v0.42.0 installer or later. The warning stays high risk (exit 11) even if a reviewed digest matches. It identifies an affected version without claiming the script was modified.
+Before any network request, Yopo flags direct links and literal curl and wget downloads of nvm install.sh from raw.githubusercontent.com/nvm-sh/nvm at tags v0.2.0 through v0.41.0, including v0.40.3. [GHSA-m832-vhw2-3vrr](https://github.com/nvm-sh/nvm/security/advisories/GHSA-m832-vhw2-3vrr) affects fresh Git installations from untrusted directories. Use the v0.42.0 installer or later. The warning stays high risk (exit 11) even if a reviewed digest matches. It identifies an affected version without claiming the script was modified.
 
 The rule ships with Yopo and covers this advisory only. An unknown version, a different distribution URL or a dynamically constructed target may produce no advisory. Continue to review other findings and unchecked downloads.
 
