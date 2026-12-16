@@ -1,6 +1,8 @@
 # Installer reference catalog
 
-The 2026-12-16 catalog is empty. No installer has a production match until maintainers approve a record. Recognition still allows a preview. Test references stay in synthetic fixtures only.
+The 2026-12-16 build bundles pending SHA-256 observations for Homebrew HEAD, rustup 1.29.3 (both root URL spellings) and nvm v0.42.0. All four URLs returned the saved bytes when rechecked on December 16. The observations expire on January 15, 2027 UTC. The vulnerable nvm v0.40.3 is excluded.
+
+Until two people sign off, identical bytes remain **Unverified** and different bytes trigger **Review changes**. Either outcome keeps exit code 10 or higher. All three scripts have partial analysis. No action comparison is available. A difference can be a legitimate update.
 
 ## Review before release
 
@@ -11,7 +13,9 @@ The 2026-12-16 catalog is empty. No installer has a production match until maint
 
 ## Version 1 fields
 
-The root contains `version` (1), `published_at`, `revoked` (global SHA-256 strings) and `records`. All times are UTC Unix seconds. Each record contains these fields.
+The root contains `version` (1), `published_at`, `revoked` (global SHA-256 strings) and approved `records`. The optional `pending` array stores only `url`, `source`, `revision`, `sha256`, `observed_at` and `expires_at`. Its 30-day maximum starts at capture. Remove a pending observation when promoting or replacing it. Overlapping current entries for one URL prevent a match.
+
+All times are UTC Unix seconds. Each approved record contains these fields.
 
 - `url`, `source` (immutable HTTPS reference link), `revision` and `sha256` (64 hexadecimal digits).
 - `reviewer` and `approver` identify distinct people. These identifiers and the revision use 1–128 ASCII letters, digits or characters from `._-@`.
@@ -29,3 +33,5 @@ Installed builds use the catalog they shipped with and the local clock. They can
 From the crate directory, use a reviewed local file with `cargo run --offline --locked --example inventory < reviewed-installer.sh`. Compare the output with the independent review. It prints raw action keys to the terminal, which can include secrets. Use only public, reviewed material. The tool never updates the catalog. For partial coverage, use `actions_version` 0 and an empty list. This disables behavioral comparison while preserving the digest check.
 
 Run `cargo test --locked bundled_catalog_is_well_formed` after editing. Before claiming coverage, check that the chosen records are still in their review window and each target has independent approval.
+
+With the local December review bundle under `references/review/2026-12-16`, run `cargo test --locked --offline --bin yopo-rs replay_pending_installer_urls -- --ignored --nocapture`. This replays the URL-only flow at catalog publication time using saved bytes and a one-byte change. It also checks the excluded nvm version. The review bundle stays outside the build.

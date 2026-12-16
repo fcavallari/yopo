@@ -116,3 +116,14 @@ fn guard_comes_only_from_the_condition() {
     let unrelated = check("if true; then echo arm64; curl https://pkg.invalid/a; fi");
     assert!(!unrelated.actions()[0].row().to_string().contains("ARM64"));
 }
+
+#[test]
+fn installer_version_probes_are_not_downloads() {
+    for probe in ["curl -V", "wget -V", "curl --version", "wget --version"] {
+        let report = yopo_rs::check_installer(&format!("{probe} | grep TLS"));
+        assert!(report.actions().is_empty());
+        assert!(!report.render().contains("unfamiliar source"));
+        let other = yopo_rs::check_installer(&format!("{probe} https://example.invalid/pkg"));
+        assert!(!other.actions().is_empty());
+    }
+}

@@ -1,6 +1,40 @@
 {
   "version": 1,
-  "published_at": 1797379200,
+  "published_at": 1797440249,
   "revoked": [],
-  "records": []
+  "records": [],
+  "pending": [
+    {
+      "url": "https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh",
+      "source": "https://raw.githubusercontent.com/Homebrew/install/d8ffea0653ca1f246393a66aeea69383e61ebdeb/install.sh",
+      "revision": "d8ffea0653ca1f246393a66aeea69383e61ebdeb",
+      "sha256": "1a3e980f037257256f665a6dd3a67091d6f760e62459ea73c1bbd2e454c6530b",
+      "observed_at": 1797430859,
+      "expires_at": 1800022859
+    },
+    {
+      "url": "https://sh.rustup.rs",
+      "source": "https://raw.githubusercontent.com/rust-lang/rustup/edbc831cec44dc2858a4a4dce768c74361d027dc/rustup-init.sh",
+      "revision": "edbc831cec44dc2858a4a4dce768c74361d027dc",
+      "sha256": "d890e2fef6fa991b19cde2e608199bc1dca4e37f41f884edf8849ff693048de6",
+      "observed_at": 1797430859,
+      "expires_at": 1800022859
+    },
+    {
+      "url": "https://sh.rustup.rs/",
+      "source": "https://raw.githubusercontent.com/rust-lang/rustup/edbc831cec44dc2858a4a4dce768c74361d027dc/rustup-init.sh",
+      "revision": "edbc831cec44dc2858a4a4dce768c74361d027dc",
+      "sha256": "d890e2fef6fa991b19cde2e608199bc1dca4e37f41f884edf8849ff693048de6",
+      "observed_at": 1797430859,
+      "expires_at": 1800022859
+    },
+    {
+      "url": "https://raw.githubusercontent.com/nvm-sh/nvm/v0.42.0/install.sh",
+      "source": "https://raw.githubusercontent.com/nvm-sh/nvm/2c3c81460220c3164d991cfcd68f130dc85e25e2/install.sh",
+      "revision": "2c3c81460220c3164d991cfcd68f130dc85e25e2",
+      "sha256": "0c41bdc6d7fb9aa87d07a6e2dbac8584bc0ef76d59a2bfab625a83fe36917b80",
+      "observed_at": 1797430860,
+      "expires_at": 1800022860
+    }
+  ]
 }

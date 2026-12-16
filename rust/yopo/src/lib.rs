@@ -578,6 +578,17 @@ impl Scan {
                 .and_then(|x| normalized_name(text(x)))
                 .is_some_and(|v| shell(&v));
         let run = to_shell || shell_sub;
+        // rustup probes TLS backends with version-only commands. Keep checking
+        // invocations with additional arguments or output sent to a shell.
+        if self.installer
+            && !run
+            && !elevated
+            && !disguised
+            && matches!(name, "curl" | "wget")
+            && matches!(args, ["-V" | "--version"])
+        {
+            return;
+        }
         if self.installer {
             self.report.observations.observe(actions::Command {
                 node: n,

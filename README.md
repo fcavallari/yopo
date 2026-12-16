@@ -14,7 +14,7 @@ In this source build, drag a direct HTTPS installer link from your browser into 
 
 A URL alone leaves out any shell commands and download options around it. To review those too, paste the full command into Yopo. For AppleScript, switch to **AppleScript**.
 
-In this source build, open [Steps after inspection](rust/yopo/README.md#preview-an-installer) to review likely installer actions and risks. Production references are pending independent review. Yopo shows these installers as unverified.
+In this source build, open [Steps after inspection](rust/yopo/README.md#preview-an-installer) to review likely installer actions and risks. Yopo compares Homebrew HEAD, rustup and nvm v0.42.0 with bundled snapshots. It flags changed bytes and keeps matches unverified while human approval is pending.
 
 By default, Yopo reads the clipboard only on request. The CLI accepts `--clipboard` for a single read.
 

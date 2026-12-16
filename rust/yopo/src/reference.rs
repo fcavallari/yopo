@@ -40,6 +40,20 @@ struct Catalog {
     published_at: u64,
     revoked: Vec<String>,
     records: Vec<Record>,
+    #[serde(default)]
+    pending: Vec<Pending>,
+}
+
+// Observations have no approval or action fields and cannot produce a reviewed match.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Pending {
+    url: String,
+    source: String,
+    revision: String,
+    sha256: String,
+    observed_at: u64,
+    expires_at: u64,
 }
 
 #[derive(Deserialize)]
@@ -67,15 +81,27 @@ fn label(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-@".contains(&b))
 }
 
+fn valid_window(start: u64, published: u64, end: u64) -> bool {
+    start <= published && start < end && end <= MAX_TIME && end - start <= WINDOW
+}
+
+impl Pending {
+    fn valid(&self, published: u64) -> bool {
+        crate::listed(&self.url)
+            && crate::remote::host(&self.url).is_some()
+            && crate::remote::host(&self.source).is_some()
+            && valid_hash(&self.sha256)
+            && label(&self.revision)
+            && valid_window(self.observed_at, published, self.expires_at)
+    }
+}
+
 impl Record {
     fn valid(&self, published: u64) -> bool {
         crate::remote::host(&self.url).is_some()
             && crate::remote::host(&self.source).is_some()
             && valid_hash(&self.sha256)
-            && self.reviewed_at <= published
-            && self.expires_at <= MAX_TIME
-            && self.expires_at > self.reviewed_at
-            && self.expires_at - self.reviewed_at <= WINDOW
+            && valid_window(self.reviewed_at, published, self.expires_at)
             && label(&self.revision)
             && label(&self.reviewer)
             && label(&self.approver)
@@ -149,6 +175,44 @@ pub fn assess(catalog: &str, url: &str, digest: &str, now: Option<u64>) -> Asses
         if selected.replace(record).is_some() {
             return Assessment::unknown("Conflicting references");
         }
+    }
+    let mut pending = None;
+    for observation in catalog.pending.into_iter().filter(|r| r.url == url) {
+        if !observation.valid(catalog.published_at) {
+            return Assessment::unknown("Invalid pending snapshot");
+        }
+        if now >= observation.expires_at {
+            continue;
+        }
+        if selected.is_some() || pending.replace(observation).is_some() {
+            return Assessment::unknown("Conflicting references");
+        }
+    }
+    if let Some(snapshot) = pending {
+        if revoked(&snapshot.sha256) {
+            return Assessment::unknown("Snapshot withdrawn");
+        }
+        let (status, reason) = if snapshot.sha256.eq_ignore_ascii_case(digest) {
+            (
+                Status::Unverified,
+                "Bytes match a snapshot awaiting approval",
+            )
+        } else {
+            (
+                Status::Changed,
+                "Unverified · Bytes differ from the pending snapshot. Review changes",
+            )
+        };
+        return Assessment {
+            status,
+            reason,
+            identity: Some(format!(
+                "{} · observed {} UTC · pending approval",
+                snapshot.revision,
+                utc_date(snapshot.observed_at)
+            )),
+            actions: None,
+        };
     }
     let Some(record) = selected else {
         return Assessment::unknown("No current reference for this exact URL");
@@ -281,11 +345,81 @@ mod tests {
     }
 
     #[test]
+    fn observations_cannot_grant_or_override_approval() {
+        let url = "https://sh.rustup.rs";
+        let mut data = fixture();
+        data["records"][0]["url"] = json!(url);
+        let snapshot = json!({"url":url,"source":"https://example.invalid/revision",
+            "revision":"abc","sha256":A,"observed_at":100,"expires_at":200});
+        data["pending"] = json!([snapshot]);
+        let evaluate = |v: &Value, hash| assess(&v.to_string(), url, hash, Some(110));
+        assert_eq!(evaluate(&data, A).reason, "Conflicting references");
+        data["records"] = json!([]);
+        assert_eq!(evaluate(&data, A).status, Status::Unverified);
+        assert_eq!(evaluate(&data, B).status, Status::Changed);
+        data["revoked"] = json!([A]);
+        assert_eq!(evaluate(&data, A).status, Status::Revoked);
+        assert_eq!(evaluate(&data, B).reason, "Snapshot withdrawn");
+        data["revoked"] = json!([]);
+        data["pending"] = json!([snapshot, snapshot]);
+        assert_eq!(evaluate(&data, A).reason, "Conflicting references");
+        data["pending"] = json!([snapshot]);
+        for (key, value) in [
+            ("observed_at", json!(101)),
+            ("expires_at", json!(101 + WINDOW)),
+            ("sha256", json!("bad")),
+            ("approver", json!("someone")),
+        ] {
+            let mut invalid = data.clone();
+            invalid["pending"][0][key] = value;
+            assert_eq!(evaluate(&invalid, B).status, Status::Unverified);
+            assert!(evaluate(&invalid, A).identity.is_none());
+        }
+    }
+
+    #[test]
     fn bundled_catalog_is_well_formed() {
         let data: Catalog = serde_json::from_str(CATALOG).unwrap();
         assert_eq!(data.version, 1);
         assert!(data.published_at <= MAX_TIME);
         assert!(data.revoked.iter().all(|h| valid_hash(h)));
+        let now = Some(data.published_at);
+        for url in include_str!("../tests/fixtures/installers/commands.tsv")
+            .lines()
+            .map(|row| row.split_once('|').unwrap().0)
+            .chain(["https://sh.rustup.rs/"])
+        {
+            assert_eq!(
+                assess(CATALOG, url, A, now).status,
+                Status::Changed,
+                "{url}"
+            );
+        }
+        assert!(
+            assess(
+                CATALOG,
+                "https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh",
+                A,
+                now
+            )
+            .identity
+            .is_none()
+        );
+        for snapshot in &data.pending {
+            assert!(snapshot.valid(data.published_at));
+            let result = assess(CATALOG, &snapshot.url, &snapshot.sha256, now);
+            assert_eq!(result.status, Status::Unverified);
+            assert!(result.identity.is_some() && result.actions.is_none());
+            assert_eq!(
+                assess(CATALOG, &snapshot.url, A, now).status,
+                Status::Changed
+            );
+            assert!(
+                assess(CATALOG, &snapshot.url, A, Some(snapshot.expires_at))
+                    .identity
+                    .is_none()
+            );
+        }
         for record in &data.records {
             assert!(crate::listed(&record.url));
             assert!(record.valid(data.published_at));

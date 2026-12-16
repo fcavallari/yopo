@@ -120,7 +120,7 @@ fn preview(report: &Report, reference: Option<&reference::Assessment>, partial: 
         None => "Behavior comparison unavailable.".to_owned(),
     };
     if let Some(id) = reference.and_then(|r| r.identity.as_ref()) {
-        details.push_str(&format!("\nReviewed reference · {id}"));
+        details.push_str(&format!("\nReference · {id}"));
     }
     if partial {
         details.push_str("\nPartial coverage. Some actions or destinations could not be resolved.");
@@ -274,7 +274,7 @@ impl Approved {
                     result.risk = self.original_risk;
                     result
                         .summary
-                        .push_str("\n\nThe original command still carries the higher risk rating.");
+                        .push_str("\n\nThe original input still carries the higher risk rating.");
                 }
                 result.code = result.code.max(self.original_code);
                 result
@@ -455,6 +455,73 @@ mod tests {
                 assert!(text.contains(advisory));
                 assert!(!text.contains("githubusercontent"));
             }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the local December 2026 review bundle"]
+    fn replay_pending_installer_urls() {
+        let root = std::path::Path::new("references/review/2026-12-16");
+        let catalog: Value = serde_json::from_str(reference::CATALOG).unwrap();
+        let now = catalog["published_at"].as_u64();
+        for (url, file) in [
+            (
+                "https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh",
+                "brew/install.sh.txt",
+            ),
+            ("https://sh.rustup.rs", "rust/rustup-init.sh.txt"),
+            ("https://sh.rustup.rs/", "rust/rustup-init.sh.txt"),
+            (
+                "https://raw.githubusercontent.com/nvm-sh/nvm/v0.42.0/install.sh",
+                "nvm-0.42.0/install.sh.txt",
+            ),
+            (
+                "https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh",
+                "nvm-0.40.3/install.sh.txt",
+            ),
+        ] {
+            let mut bytes = std::fs::read(root.join(file)).unwrap();
+            let report = check(url);
+            assert!(report.is_url());
+            let run = |body: &[u8]| {
+                approve_with(&report, true, |u| u == url).unwrap().run_at(
+                    |u| {
+                        assert_eq!(u, url);
+                        Some(body.to_vec())
+                    },
+                    reference::CATALOG,
+                    now,
+                )
+            };
+            let result = run(&bytes);
+            let (overview, view, code) = crate::workspace_payload(&report, Some(&result));
+            eprintln!("{file} · {}\n{}", result.risk, result.summary);
+            assert!(code >= 10 && overview.contains("Unverified"));
+            assert!(!overview.contains("Matches reviewed copy"));
+            assert!(overview.contains("Downstream files remain unchecked"));
+            let steps = view["inspection"]["actions"].as_array().unwrap();
+            assert!(
+                steps[0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Behavior comparison unavailable")
+            );
+            if file.starts_with("nvm-0.40.3/") {
+                assert_eq!(code, 11);
+                assert!(overview.contains("GHSA-m832-vhw2-3vrr"));
+                assert!(overview.contains("No current reference"));
+                continue;
+            }
+            assert!(overview.contains("Bytes match a snapshot awaiting approval"));
+            assert!(overview.contains("Partial coverage"));
+            bytes.push(b'\n');
+            let drift = run(&bytes);
+            assert!(
+                drift.code >= 10
+                    && drift
+                        .summary
+                        .contains("Bytes differ from the pending snapshot")
+            );
         }
     }
 

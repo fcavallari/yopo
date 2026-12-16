@@ -140,7 +140,7 @@ The rule ships with Yopo and covers this advisory only. An unknown version, a di
 
 Open **Steps → Installer preview** after inspection. Use the picker to see possible downloads, saves, archive extraction, shell execution, elevated permissions, startup file edits and sensitive data access. A listed source still gets a preview. Branches may be conditional and dynamic targets may be unknown. The preview is limited to 64 actions. Additional findings can still raise risk. The local preview can reveal private information and is excluded from Slack and exported reports.
 
-For Homebrew HEAD, rustup and versioned nvm targets, Yopo compares the received bytes with the [bundled catalog](references/README.md). This development build has **no approved production references**. These targets return unverified until reviewed entries ship. A missing or expired reference and a digest change each require review (exit 10 unless risk is higher). A match means the exact response equals a reviewed copy. A high-risk finding still takes precedence (exit 11). Later downloads and future responses remain unchecked.
+For Homebrew HEAD, rustup and versioned nvm targets, Yopo compares the received bytes with the [bundled catalog](references/README.md). This build includes pending snapshots for Homebrew HEAD, both rustup root URLs and nvm v0.42.0. Yopo flags changed bytes and labels identical bytes **Unverified** until human approval. The vulnerable nvm v0.40.3 is excluded. A missing or expired reference and a digest change each require review (exit 10 unless risk is higher). Only an approved reference can produce **Matches reviewed copy**. A high-risk finding still takes precedence (exit 11). Later downloads and future responses remain unchecked.
 
 ## Report to #secops
 
