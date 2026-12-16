@@ -116,9 +116,12 @@ fn run(mode: Mode, read: impl FnOnce(&mut Vec<u8>) -> bool) -> i32 {
         }
         matches!(mode, Mode::Inspect)
     };
-    if request && let Some(inspected) = inspection::inspect(&report) {
-        eprintln!("\n{}", inspected.summary);
-        return inspected.code;
+    if request {
+        if let Some(inspected) = inspection::inspect(&report) {
+            eprintln!("\n{}\n{}", inspected.risk, inspected.summary);
+            return inspected.code;
+        }
+        eprintln!("Inspection canceled. Remote content is unchecked.");
     }
     report.code()
 }
@@ -132,22 +135,19 @@ fn workspace_payload(
     let mut markdown = report.markdown();
     let mut view = report.local_view();
     if let Some(remote) = inspected {
-        let overall = if remote.code > report.code() {
-            if remote.code == 11 {
-                "High risk"
-            } else if remote.view.is_null() {
-                "Inconclusive"
-            } else {
-                remote.export["report"]["risk"]
-                    .as_str()
-                    .unwrap_or("Suspicious")
-            }
+        let overall = remote.risk;
+        let guide = if remote.view.is_null() {
+            view["retry"] = serde_json::json!(true);
+            "Content unchecked. Inspect again to retry."
         } else {
-            export["risk"].as_str().unwrap_or("Inconclusive")
-        }
-        .to_owned();
+            "Open Steps for the installer preview and potential effects."
+        };
+        view["shareText"] = serde_json::json!(format!(
+            "{overall}\nOriginal command\n{text}\n\n{}",
+            remote.summary
+        ));
         text = format!(
-            "{overall}\nCombined assessment · command and inspection\n\nOriginal command\n{text}\n\n{}",
+            "{overall}\n{guide}\n\n{}\n\nOriginal command · offline assessment\n{text}",
             remote.summary
         );
         export["combinedRisk"] = serde_json::json!(overall);
@@ -178,7 +178,7 @@ fn present(report: &yopo_rs::Report, inspection: Option<(u64, &inspection::Inspe
 }
 
 fn workspace() -> i32 {
-    let mut current: Option<yopo_rs::Report> = None;
+    let mut current: Option<std::sync::Arc<yopo_rs::Report>> = None;
     loop {
         let mut bytes = Vec::<u8>::new();
         // AppKit copies the input during this call and never retains the pointer.
@@ -191,14 +191,22 @@ fn workspace() -> i32 {
                     check(input)
                 };
                 present(&report, None);
-                current = Some(report);
+                current = Some(std::sync::Arc::new(report));
             }
             2 => {
-                if let Some(report) = current.as_ref()
-                    && let Some(request) = inspection::approve(report)
-                {
+                if let Some(report) = current.as_ref() {
+                    let Some(request) = inspection::approve(report) else {
+                        let (text, view, code) = workspace_payload(report, None);
+                        let message = CString::new(format!(
+                            "Inspection canceled. Remote content is unchecked.\n{text}"
+                        ))
+                        .unwrap();
+                        let payload = CString::new(view.to_string()).unwrap();
+                        unsafe { workspace_report(message.as_ptr(), payload.as_ptr(), true, code) };
+                        continue;
+                    };
                     let revision = unsafe { workspace_begin_inspection() };
-                    let report = current.take().unwrap();
+                    let report = std::sync::Arc::clone(report);
                     std::thread::spawn(move || {
                         let result = request.run();
                         present(&report, Some((revision, &result)));
@@ -248,6 +256,27 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn explicit_inspection_unavailable_does_not_report_success() {
+        // An ineligible target must never open a prompt, including in a signed test build.
+        assert_eq!(
+            run(Mode::Inspect, |data| {
+                data.extend_from_slice(b"echo ok");
+                true
+            }),
+            10
+        );
+        if !unsafe { inspection::sandbox_active() } {
+            assert_eq!(
+                run(Mode::Inspect, |data| {
+                    data.extend_from_slice(b"curl https://sh.rustup.rs | sh");
+                    true
+                }),
+                10
+            );
+        }
+    }
+
     #[test]
     fn clipboard_is_explicit() {
         assert_eq!(run(mode(&["--help".into()]), |_| panic!()), 0);

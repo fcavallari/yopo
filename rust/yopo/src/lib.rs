@@ -1,7 +1,10 @@
 pub use report::escaped as preview_text;
+mod actions;
+pub use actions::Action;
 mod applescript;
 mod explain;
 mod monitor;
+pub mod reference;
 pub use monitor::monitor_classify;
 pub mod remote;
 mod report;
@@ -28,6 +31,7 @@ pub struct Report {
     decoded: Option<String>,
     evidence: report::Evidence,
     targets: remote::Targets,
+    observations: actions::Observations,
 }
 
 impl std::fmt::Debug for Report {
@@ -58,6 +62,10 @@ impl Report {
                 .unwrap_or_default()
         }
     }
+    pub fn risk(&self) -> &'static str {
+        self.verdict().0
+    }
+
     fn classification(&self) -> Verdict {
         match self.code() {
             2 => Verdict::Invalid,
@@ -168,14 +176,25 @@ impl Report {
 }
 
 pub fn check(input: &str) -> Report {
-    analyze(input, false)
+    analyze(input, Input::Shell)
 }
 
 pub fn check_applescript(input: &str) -> Report {
-    analyze(input, true)
+    analyze(input, Input::AppleScript)
 }
 
-fn analyze(input: &str, apple: bool) -> Report {
+/// Collect local installer evidence only during explicit script inspection.
+pub fn check_installer(input: &str) -> Report {
+    analyze(input, Input::Installer)
+}
+
+enum Input {
+    Shell,
+    AppleScript,
+    Installer,
+}
+
+fn analyze(input: &str, input_kind: Input) -> Report {
     if input.len() > LIMIT || input.trim().is_empty() || input.contains('\0') {
         return Report {
             invalid: true,
@@ -183,13 +202,14 @@ fn analyze(input: &str, apple: bool) -> Report {
         };
     }
     let mut scan = Scan {
+        installer: matches!(input_kind, Input::Installer),
         report: Report::default(),
         remaining: LIMIT,
         deadline: Instant::now() + Duration::from_secs(2),
         commands: 0,
     };
     scan.report.evidence.position.row = 1;
-    if apple {
+    if matches!(input_kind, Input::AppleScript) {
         scan.script(input, None, 0)
     } else {
         scan.layer(input, 0, None);
@@ -206,6 +226,7 @@ fn invisible(c: char) -> bool {
 }
 
 struct Scan {
+    installer: bool,
     report: Report,
     remaining: usize,
     deadline: Instant,
@@ -242,7 +263,7 @@ fn shell(name: &str) -> bool {
 fn basename(s: &str) -> &str {
     s.rsplit('/').next().unwrap_or(s).trim_start_matches('=')
 }
-fn listed(s: &str) -> bool {
+pub fn listed(s: &str) -> bool {
     matches!(
         s,
         "https://sh.rustup.rs"
@@ -391,6 +412,7 @@ impl Scan {
         let mut words = std::iter::once(text(cmd))
             .chain(n.children_by_field_name("argument", &mut cursor).map(text));
         let mut resolved = String::new();
+        let mut elevated = false;
         let mut disguised = false;
         for word in words.by_ref() {
             let Some(v) = command_name(word) else {
@@ -409,6 +431,7 @@ impl Scan {
                 self.report.partial(line);
             }
             if name == "sudo" {
+                elevated = true;
                 self.report
                     .add(line, 0, "sudo", "The command requests elevated privileges.");
             }
@@ -493,6 +516,18 @@ impl Scan {
                 .and_then(|x| normalized_name(text(x)))
                 .is_some_and(|v| shell(&v));
         let run = to_shell || shell_sub;
+        if self.installer {
+            self.report.observations.observe(actions::Command {
+                node: n,
+                source: s,
+                line,
+                position: self.report.evidence.position,
+                executable: &resolved,
+                args,
+                elevated,
+                run,
+            });
+        }
         match name {
             "curl" | "wget" | "git" if name != "git" || has("clone") => {
                 layer.download = true;
@@ -530,7 +565,11 @@ impl Scan {
                         line,
                         0,
                         "download-listed",
-                        "Known installation source. Yopo hasn't checked the remote content.",
+                        if run {
+                            "Known installation source. The response may run in a shell. Yopo hasn't checked the remote content."
+                        } else {
+                            "Known installation source. The command requests a download. Yopo hasn't checked the remote content."
+                        },
                     );
                 } else if run && args.iter().any(|v| v.starts_with("http://")) {
                     self.report.add(

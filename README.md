@@ -12,6 +12,8 @@ Extract the ZIP and move `Yopo.app` to Applications. The app has an ad hoc signa
 
 Choose **Shell command** or **AppleScript**, paste the text into Yopo, and review the findings. If you choose to inspect a remote script over HTTPS, Yopo requires App Sandbox and asks you to confirm the destination before downloading it.
 
+In this source build, open [Steps after inspection](rust/yopo/README.md#preview-an-installer) to review likely installer actions and risks. Production references are pending independent review. Yopo shows these installers as unverified.
+
 By default, Yopo reads the clipboard only on request. The CLI accepts `--clipboard` for a single read.
 
 ### Optional Clipboard Monitor

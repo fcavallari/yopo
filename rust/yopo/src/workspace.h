@@ -513,8 +513,9 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
 - (NSString *)slackReport {
     // Only the static findings report can be shared, never the editor or decoded preview.
     if (share.hidden || !summary) return nil;
-    if (analysis[@"decoded"]) return [@"Yopo · AppleScript review\nStatic analysis only. Execution unknown.\n\n" stringByAppendingString:summary.string];
-    return [@"Yopo · macOS command review\nStatic analysis only. Execution unknown.\n\n" stringByAppendingString:summary.string];
+    NSString *text=analysis[@"shareText"] ?: summary.string;
+    if (analysis[@"decoded"]) return [@"Yopo · AppleScript review\nStatic analysis only. Execution unknown.\n\n" stringByAppendingString:text];
+    return [@"Yopo · macOS command review\nStatic analysis only. Execution unknown.\n\n" stringByAppendingString:text];
 }
 - (void)didSendReport {
     share.hidden=YES;
@@ -651,8 +652,18 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
         [self display:summary];
         return;
     }
+    // Installer evidence belongs to the downloaded script, never the editor.
+    NSDictionary *inspection=analysis[@"inspection"];
+    if (tab==1 && [inspection isKindOfClass:NSDictionary.class]) {
+        for (NSDictionary *action in inspection[@"actions"]) {
+            NSMutableDictionary *entry=[action mutableCopy];
+            entry[@"remote"]=@YES;
+            if (![entry[@"line"] unsignedIntegerValue]) [entry removeObjectForKey:@"line"];
+            [entries addObject:entry];
+        }
+    }
     [self addEntries:analysis remote:NO];
-    [self addEntries:analysis[@"inspection"] remote:YES];
+    [self addEntries:inspection remote:YES];
     for (NSDictionary *entry in entries) {
         NSString *prefix=[entry[@"remote"] boolValue]?@"Downloaded · ":@"";
         [picker addItemWithTitle:[NSString stringWithFormat:@"%ld of %lu   %@%@",
@@ -699,11 +710,15 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
     tabs.hidden=exportButton.hidden=!analysis;
     tabs.selectedSegment=0;
     picker.hidden=YES;
+    canInspect=canInspect || [analysis[@"retry"] boolValue];
     inspect.hidden=!canInspect;
     resultFoot.hidden=!analysis && !canInspect;
     empty.hidden=YES;
     output.hidden=NO;
-    share.hidden=code!=10 && code!=11;
+    // Inspection overviews may contain local evidence. Require a separate safe summary.
+    NSString *safe=analysis[@"shareText"];
+    BOOL needsSafeText=analysis[@"inspection"] || safe;
+    share.hidden=(code!=10 && code!=11) || (needsSafeText && (![safe isKindOfClass:NSString.class] || !safe.length));
     status.hidden=!share.hidden;
     status.stringValue=code==2?@"Invalid input":@"Analysis complete";
     safety.stringValue=[message containsString:@"Downloaded script ·"] ? @"Inspection · no commands run" : @"Local · no commands run";
@@ -740,7 +755,7 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
 }
 @end
 
-// Only the main thread enters this bridge. Slack sharing uses the displayed summary.
+// Only the main thread enters this bridge.
 static Workspace *workspace;
 static int exitCode;
 int workspace_exit_code(void) { return exitCode; }

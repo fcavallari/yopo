@@ -126,6 +126,12 @@ The build script signs the binary locally with App Sandbox and the network clien
 - Yopo validates resolved addresses, pins a public IPv4 address and verifies the original host certificate. It does not forward command options, cookies or authentication, use a proxy or follow redirects.
 - Yopo accepts only an HTTP 200 response of up to 256 KiB. It requires UTF-8 text without null bytes, computes SHA-256 and analyzes the response in memory. The second check never triggers another download. The exit code preserves the higher risk rating. The findings apply only to the response received.
 
+### Preview an installer
+
+Open **Steps → Installer preview** after inspection. Use the picker to see possible downloads, saves, archive extraction, shell execution, elevated permissions, startup file edits and sensitive data access. A listed source still gets a preview. Branches may be conditional and dynamic targets may be unknown. The preview is limited to 64 actions. Additional findings can still raise risk. The local preview can reveal private information and is excluded from Slack and exported reports.
+
+For Homebrew HEAD, rustup and versioned nvm targets, Yopo compares the received bytes with the [bundled catalog](references/README.md). This development build has **no approved production references**. These targets return unverified until reviewed entries ship. A missing or expired reference and a digest change each require review (exit 10 unless risk is higher). A match means the exact response equals a reviewed copy. A high-risk finding still takes precedence (exit 11). Later downloads and future responses remain unchecked.
+
 ## Report to #secops
 
 Slack reporting is optional and available in the signed macOS app. The CLI never posts reports. No webhook is bundled with the app.

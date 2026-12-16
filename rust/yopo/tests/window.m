@@ -37,9 +37,44 @@ static BOOL fakeSlack(NSString *url, NSData *payload) {
     NSString *text=json[@"text"];
     assert([text containsString:@"High risk"] && [text containsString:@"Line 1"]);
     assert(![text containsString:@"echo hi"] && ![text containsString:@"ZWNoby"] && ![text containsString:url]);
+    assert(![text containsString:@"CANARY"]);
     assert([json[@"mrkdwn"] isEqual:@NO] && [json[@"unfurl_links"] isEqual:@NO]);
     posts++;
     return YES;
+}
+
+static void checkInstallerPreview(NSString *fixture) {
+    NSSegmentedControl *tabs=[workspace valueForKey:@"tabs"];
+    NSPopUpButton *picker=[workspace valueForKey:@"picker"];
+    NSTextView *reader=[workspace valueForKey:@"reader"];
+    NSTextView *field=[workspace valueForKey:@"editor"];
+    NSButton *inspect=[workspace valueForKey:@"inspect"];
+    NSDictionary *preview=@{
+        @"steps":@[@{@"category":@"Local command",@"message":@"Download",@"line":@1,@"severity":@"Information"}],
+        @"inspection":@{@"actions":@[
+            @{@"heading":@"Installer preview",@"text":@"One unchecked file",@"line":@0,@"severity":@"Information"},
+            @{@"heading":@"Save archive",@"text":@"CANARY file",@"line":@1,@"severity":@"High risk"}]},
+        @"shareText":@"High risk\nLine 1 · Review the installer."
+    };
+    NSData *data=[NSJSONSerialization dataWithJSONObject:preview options:0 error:nil];
+    NSString *payload=[[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    workspace_report("High risk\nCANARY overview",payload.UTF8String,false,11);
+    assert([reader.string containsString:@"CANARY overview"] && inspect.hidden);
+    tabs.selectedSegment=1; [workspace selectTab:nil];
+    assert(picker.numberOfItems==3 && [reader.string containsString:@"Installer preview"]);
+    assert(![reader.string containsString:@"Line 0"]);
+    [picker selectItemAtIndex:1]; [workspace selectEntry:nil];
+    assert([reader.string containsString:@"Downloaded script · Line 1"] && [reader.string containsString:@"CANARY file"]);
+    assert(![field.layoutManager temporaryAttribute:NSBackgroundColorAttributeName atCharacterIndex:0 effectiveRange:NULL]);
+    assert([workspace.slackReport containsString:@"Review the installer"] && ![workspace.slackReport containsString:@"CANARY"]);
+    schedule(^{[NSApp stopModalWithCode:NSAlertSecondButtonReturn];});
+    assert(sendReviewedReport(fixture,workspace.slackReport,fakeSlack));
+    [picker selectItemAtIndex:2]; [workspace selectEntry:nil];
+    assert([reader.string containsString:@"Local command"]);
+    workspace_report("Inconclusive\nUnchecked","{\"inspection\":null,\"retry\":true}",false,10);
+    assert(!inspect.hidden && !workspace.slackReport);
+    tabs.selectedSegment=1; [workspace selectTab:nil];
+    assert(!picker.numberOfItems && ![reader.string containsString:@"CANARY"]);
 }
 
 int main(void) {
@@ -182,6 +217,7 @@ int main(void) {
             [appMenu performActionForItemAtIndex:index];
         });
         assert(workspace_next(captureExample,NULL)==1);
+        checkInstallerPreview(fixture);
         workspace_report("Suspicious\nSample source for inspection","{\"indicators\":[{\"line\":1,\"layer\":0,\"kind\":\"Host\",\"value\":\"get[.]invalid\"}]}",true,10);
         tabs.selectedSegment=3; [workspace selectTab:nil];
         assert([reader.string containsString:@"get[.]invalid"] && ![workspace.slackReport containsString:@"get[.]invalid"]);
@@ -232,7 +268,7 @@ int main(void) {
         assert(workspace_next(captureExample,NULL)==7);
         workspace_report("Suspicious\nLine 3 · Shell argument","{\"decoded\":\"set verb to \\\"echo\\\"\\nset wordsList to {\\\"Hello\\\", \\\"Yopo\\\"}\\ndo shell script \\\"echo Yopo\\\"\"}",false,10);
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
-            workspace_finish_inspection(revision,"High risk\nStale report",NULL,11);
+            workspace_finish_inspection(revision,"High risk\nStale report","{\"retry\":true,\"shareText\":\"CANARY\"}",11);
         });
         assert(tabs.segmentCount==5);
         tabs.selectedSegment=4;
@@ -242,6 +278,7 @@ int main(void) {
         schedule(^{
             NSSegmentedControl *language=[workspace valueForKey:@"language"];
             assert(!workspace.inspecting && workspace.reportCode==10);
+            assert([[workspace valueForKey:@"inspect"] isHidden] && ![workspace.slackReport containsString:@"CANARY"]);
             assert([[workspace valueForKey:@"share"] isEnabled] && [reader.string containsString:@"echo Yopo"]);
             [language sendAction:language.action to:language.target];
             assert(!tabs.hidden && workspace.slackReport);
