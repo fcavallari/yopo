@@ -4,17 +4,17 @@
 
 Yopo is an open-source macOS app and command-line tool built in Rust. It helps you review shell commands and deobfuscate AppleScript before you run them. The initial analysis works offline and never executes the code you provide.
 
-**[Download Yopo 0.4.1 for Apple Silicon](https://github.com/fcavallari/yopo/releases/download/v0.4.1/Yopo-0.4.1-macos-arm64.zip)** · [Release notes and SHA-256 checksum](https://github.com/fcavallari/yopo/releases/tag/v0.4.1)
+**[Download Yopo 0.5.0 for Apple Silicon](https://github.com/fcavallari/yopo/releases/download/v0.5.0/Yopo-0.5.0-macos-arm64.zip)** · [Release notes and SHA-256 checksum](https://github.com/fcavallari/yopo/releases/tag/v0.5.0)
 
 Extract the ZIP and move `Yopo.app` to Applications. The app has an ad hoc signature and has not been notarized by Apple. macOS may block it from opening.
 
 ## Check an installer before you run it
 
-In this source build, drag a direct HTTPS installer link from your browser into the empty **URL or command** editor, or paste just the URL. Choose **Analyze** for an offline check. To review the script, choose **Inspect source…**, verify the address, then choose **Confirm download**. Yopo requires App Sandbox and never runs the script.
+Drag a direct HTTPS installer link from your browser into the empty **URL or command** editor, or paste just the URL. Choose **Analyze** for an offline check. To review the script, choose **Inspect source…**, verify the address, then choose **Confirm download**. Yopo requires App Sandbox and never runs the script.
 
 A URL alone leaves out any shell commands and download options around it. To review those too, paste the full command into Yopo. For AppleScript, switch to **AppleScript**.
 
-In this source build, open [Steps after inspection](rust/yopo/README.md#preview-an-installer) to review likely installer actions and risks. Yopo compares Homebrew HEAD, rustup and nvm v0.42.0 with bundled snapshots. It flags changed bytes and keeps matches unverified while human approval is pending.
+Open [Steps after inspection](rust/yopo/README.md#preview-an-installer) to review likely installer actions and risks. Yopo compares Homebrew HEAD, rustup and nvm v0.42.0 with bundled snapshots. It flags changed bytes and keeps matches unverified while human approval is pending.
 
 To find commands on a website, analyze its URL and choose [Discover commands…](rust/yopo/README.md#discover-install-commands). This experimental feature can misread instructions. Treat every suggested command as untrusted.
 
