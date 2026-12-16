@@ -22,7 +22,7 @@ bool read_clipboard(Receive receive, void *out, bool fixture) {
 #import "monitor.h"
 static YopoNotifications *monitorNotifications;
 
-static void startYopo(void) {
+static void prepareYopo(void) {
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
     // Finder uses the bundled ICNS. A standalone executable has no resource directory.
@@ -33,7 +33,6 @@ static void startYopo(void) {
                 return YES;
             }];
     }
-    [NSApp finishLaunching];
 }
 
 static BOOL slackAction(NSString *text);
@@ -75,7 +74,8 @@ bool sandbox_active(void) {
 static bool confirm_download(const char *url, bool page) {
     @autoreleasepool {
         if (!NSApp) {
-            startYopo();
+            prepareYopo();
+            [NSApp finishLaunching];
             if (@available(macOS 14.0, *)) [NSApp activate];
             else [NSApp activateIgnoringOtherApps:YES];
         }

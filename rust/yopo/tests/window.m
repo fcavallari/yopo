@@ -80,7 +80,36 @@ static void checkInstallerPreview(NSString *fixture) {
 int main(void) {
     @autoreleasepool {
         alarm(40);
-        startYopo();
+        if (getenv("YOPO_TEST_SERVICE_LAUNCH")) {
+            // Services can arrive as AppKit finishes launching, before the first run loop.
+            NSNotificationCenter *center=NSNotificationCenter.defaultCenter;
+            id token=[center addObserverForName:NSApplicationDidFinishLaunchingNotification
+                object:nil queue:nil usingBlock:^(NSNotification *note){
+                if (!workspace || NSApp.servicesProvider!=workspace) {
+                    fprintf(stderr,"Selection provider missing during launch\n");
+                    exit(2);
+                }
+                NSMenuItem *service=[workspace valueForKey:@"selectionService"];
+                service.state=NSControlStateValueOn;
+                NSPasteboard *board=[NSPasteboard pasteboardWithUniqueName];
+                [board setString:sample forType:NSPasteboardTypeString];
+                NSString *error=nil;
+                [workspace checkSelection:board userData:nil error:&error];
+                [board releaseGlobally];
+                assert(!error);
+            }];
+            __block BOOL launched=NO;
+            schedule(^{ if (!launched) exit(3); });
+            assert(workspace_next(capture,NULL)==9 && received==1);
+            launched=YES;
+            workspace_report("High risk\nTest selection","{}",false,11);
+            assert([[[workspace valueForKey:@"safety"] stringValue] containsString:@"Selection checked"]);
+            [center removeObserver:token];
+            puts("Launch selection passed");
+            return 0;
+        }
+        prepareYopo();
+        [NSApp finishLaunching];
         NSPasteboard *privateBoard=[NSPasteboard pasteboardWithUniqueName];
         NSString *fixture=[@"https://hooks.slack.com/" stringByAppendingString:@"services/TTEST/BTEST/fake"];
         assert(validWebhook(fixture));
@@ -155,6 +184,21 @@ int main(void) {
             [workspace checkSelection:selection userData:nil error:&error];
             assert(!error && [workspace.sample isEqual:sample]);
             [workspace clear:nil];
+            NSPasteboard *emptySelection=[NSPasteboard pasteboardWithUniqueName];
+            [emptySelection setString:@" \n" forType:NSPasteboardTypeString];
+            [workspace checkSelection:emptySelection userData:nil error:&error];
+            NSTextView *report=[workspace valueForKey:@"reader"];
+            assert(error && [report.string containsString:@"Selection not checked"]);
+            assert(!workspace.sample.length && !workspace.slackReport && !workspace.pendingAction);
+            [emptySelection clearContents];
+            [emptySelection setString:@"file:///tmp/local" forType:NSPasteboardTypeURL];
+            error=nil;
+            [workspace checkSelection:emptySelection userData:nil error:&error];
+            assert(error && !workspace.pendingAction && !workspace.sample.length);
+            [emptySelection releaseGlobally];
+            [selection clearContents];
+            [selection setString:@"https://brew.sh/" forType:NSPasteboardTypeURL];
+            error=nil;
             [workspace checkSelection:selection userData:nil error:&error];
             assert(!error && [workspace.sample isEqual:@"https://brew.sh/"]);
             [selection releaseGlobally];
@@ -190,6 +234,7 @@ int main(void) {
         assert([[[workspace valueForKey:@"reader"] string] containsString:@"Untrusted website command"]);
         assert(![[workspace valueForKey:@"inspect"] isHidden]);
         workspace_report("Inconclusive\nUnrecognized text.",NULL,false,10);
+        [workspace openEditor];
         schedule(^{
             [workspace clear:nil];
             [workspace example:nil];
@@ -197,7 +242,11 @@ int main(void) {
             NSEvent *shortcut=[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
                 modifierFlags:NSEventModifierFlagCommand timestamp:0 windowNumber:workspace.window.windowNumber
                 context:nil characters:@"\r" charactersIgnoringModifiers:@"\r" isARepeat:NO keyCode:36];
-            assert([workspace.window performKeyEquivalent:shortcut]);
+            if (![workspace.window performKeyEquivalent:shortcut]) {
+                fprintf(stderr,"Keyboard test needs focus (active=%d key=%d modal=%d)\n",NSApp.active,workspace.window.keyWindow,NSApp.modalWindow!=nil);
+                exit(3);
+            }
+
         });
         assert(workspace_next(captureExample,NULL)==1);
         NSDictionary *view=@{

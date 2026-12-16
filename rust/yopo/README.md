@@ -132,7 +132,7 @@ In the built Yopo.app, choose **Yopo → Enable Select to Check**. Select text i
 
 The shortcut uses **Services → Check Selection with Yopo**. Yopo installs no global keyboard listener. An app’s own shortcuts can take precedence. If the shortcut is missing or already in use, try the Services menu and check **System Settings → Keyboard → Keyboard Shortcuts → Services** for a custom assignment. Install the built app in Applications and reopen the source app if it still has an older menu.
 
-This preference starts off and persists across launches. Only explicitly submitted plain text (one item up to 256 KiB) is analyzed. Yopo uses the service’s selection pasteboard without reading or changing the general clipboard. It asks before replacing a different draft. It recognizes common AppleScript openings and otherwise uses URL or command mode. Check the selected mode. Arbitrary prose can be accepted but Yopo only evaluates supported code patterns. No inspection or discovery request starts automatically.
+This preference starts off and persists across launches. Yopo analyzes one explicitly selected plain-text item up to 256 KiB. If only a URL representation is available, Yopo accepts an HTTPS link up to 512 characters. **Selection checked · offline** confirms a fresh handoff. If Yopo receives empty or unsupported input with a blank editor, it displays **Selection not checked** with retry instructions. If the editor opens with neither message, reselect the text in the original app and try **Services → Check Selection with Yopo** to check whether the app handles the shortcut itself. Yopo uses the service’s selection pasteboard without reading or changing the general clipboard. It asks before replacing a different draft. It recognizes common AppleScript openings and otherwise uses URL or command mode. Check the selected mode. Arbitrary prose can be accepted but Yopo only evaluates supported code patterns. No inspection or discovery request starts automatically.
 
 ## Inspect a source
 
@@ -191,10 +191,11 @@ The following optional tests require a graphical session. The first uses a priva
 ~~~sh
 cargo test --locked private_pasteboard -- --ignored
 sh tests/build-window.sh
+YOPO_TEST_SERVICE_LAUNCH=1 ./target/window-test
 ./target/window-test
 ~~~
 
-The window test uses a simulated Slack transport. To also test Keychain access, run `YOPO_TEST_KEYCHAIN=1 ./target/window-test`. It creates and deletes a synthetic entry under a random account without reading the configured webhook.
+The launch test sends a private selection during AppKit startup. The window test checks unsupported input, URL-only selections and draft protection, and uses a simulated Slack transport. To also test Keychain access, run `YOPO_TEST_KEYCHAIN=1 ./target/window-test`. It creates and deletes a synthetic entry under a random account without reading the configured webhook.
 
 ### Clipboard Monitor tests
 
@@ -208,6 +209,8 @@ target/monitor-idle
 ~~~
 
 To test ⌥⌘Y, launch the new build in /Applications, enable Select to Check and clear the editor. Run `sh tests/test-selection-shortcut.sh` in a logged-in session with a US keyboard layout. Two native test apps post a keyboard event to their own queues without opening Services. Each checks that only the selected URL was sent, its document stayed intact and the installed Yopo became active. Verify Yopo displays **High risk** for nvm v0.40.3. The test leaves the sample in the editor.
+
+For a physical shortcut test, use the nvm v0.40.3 URL as plain text in TextEdit and in a local Chrome text field. Quit Yopo before the first test and clear its editor before the second. Select the URL and press **⌥⌘Y** once in each app. Check for the exact URL, **Selection checked · offline**, **High risk** and `GHSA-m832-vhw2-3vrr`. No download is needed.
 
 Before release, use an isolated macOS test account with synthetic clipboard data. Check the packaged app with Ask, Always Allow, denial and revocation. Exercise notification delivery and denial, a stale notification after relaunch, user switching, sleep, a crowded menu bar, light and dark appearance, and VoiceOver. Confirm that Stop remains available during manual inspection. Check idle CPU and memory growth across repeated bursts. The target is below 1% of one core at idle and below 1.5 seconds at p95 for the menu update.
 

@@ -573,24 +573,42 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
         [info runModal];
     }
 }
+- (void)selectionFailed:(NSString *)reason error:(NSString **)error {
+    if (error) *error=reason;
+    // The sender may not display the Services error. Keep existing work intact.
+    if (editor.string.length || NSApp.modalWindow || self.inspecting || self.pendingAction) return;
+    [self present:[@"Selection not checked\n" stringByAppendingString:reason] details:nil inspect:NO code:2];
+    [self openEditor];
+}
 - (void)checkSelection:(NSPasteboard *)board userData:(NSString *)data error:(NSString **)error {
     if (selectionService.state!=NSControlStateValueOn) {
-        if (error) *error=@"Open Yopo and choose Yopo → Enable Select to Check first.";
+        [self selectionFailed:@"Open Yopo and choose Yopo → Enable Select to Check first." error:error];
         return;
     }
-    if (NSApp.modalWindow || self.inspecting || self.pendingAction || board.pasteboardItems.count!=1) {
+    if (NSApp.modalWindow || self.inspecting || self.pendingAction) {
         if (error) *error=@"Finish the current check and select one text item.";
         return;
     }
+    if (board.pasteboardItems.count!=1) {
+        [self selectionFailed:@"Select one text item, then press ⌥⌘Y again." error:error];
+        return;
+    }
+    // Prefer the selected text over link metadata. Never read the general clipboard.
     NSString *text=[board stringForType:NSPasteboardTypeString];
+    if (!text) {
+        NSString *link=[board stringForType:NSPasteboardTypeURL];
+        if ([link hasPrefix:@"https://"] && link.length<=512 &&
+            [link rangeOfCharacterFromSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].location==NSNotFound)
+            text=link;
+    }
     if (!text.length || [text lengthOfBytesUsingEncoding:NSUTF8StringEncoding]>262144 ||
         ![text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length ||
         [text rangeOfString:@"\0"].location!=NSNotFound) {
-        if (error) *error=@"Select plain text up to 256 KiB.";
+        [self selectionFailed:@"Select nonempty plain text up to 256 KiB or an HTTPS link, then press ⌥⌘Y again." error:error];
         return;
     }
-    [self openEditor];
     if (editor.string.length && ![editor.string isEqual:text]) {
+        [self openEditor];
         uint64_t revision=self.revision;
         NSAlert *prompt=[NSAlert new];
         prompt.messageText=@"Replace the current Yopo input?";
@@ -603,6 +621,7 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
     [self changeLanguage:nil];
     editor.string=text;
     [self changed];
+    [self openEditor];
     [self requestAction:9];
 }
 - (void)discoverCommands:(id)sender {
@@ -887,7 +906,8 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
             message=[message stringByReplacingCharactersInRange:NSMakeRange(index,0) withString:@"Untrusted website command · Experimental discovery\n"];
     }
     status.stringValue=code==2?@"Invalid input":@"Analysis complete";
-    safety.stringValue=[message containsString:@"Downloaded script ·"] ? @"Inspection · no commands run" : @"Local · no commands run";
+    safety.stringValue=[message containsString:@"Downloaded script ·"] ? @"Inspection · no commands run" :
+        (self.pendingAction==9 && code!=2 ? @"Selection checked · offline" : @"Local · no commands run");
     unsigned tone=code==11?Red:(code==0 && !fromDiscovery)?Lime:Amber;
     status.textColor=rgb(tone);
     source.layer.borderColor=rgb(Border).CGColor;
@@ -948,17 +968,21 @@ int workspace_next(Receive receive, void *out) {
             [NSApplication sharedApplication];
             if ([NSBundle.mainBundle.bundlePath.pathExtension isEqualToString:@"app"])
                 monitorNotifications=[YopoNotifications new];
-            startYopo();
+            prepareYopo();
             workspace=[Workspace new];
             NSApp.delegate=workspace;
             NSApp.servicesProvider=workspace;
             workspace.reportCode=130;
+            // Register the service before launch can deliver a selection.
+            [NSApp finishLaunching];
             [workspace.window makeKeyAndOrderFront:nil];
             if (@available(macOS 14.0, *)) [NSApp activate];
             else [NSApp activateIgnoringOtherApps:YES];
+        } else {
+            workspace.pendingAction=0;
         }
-        workspace.pendingAction=0;
-        [NSApp run];
+        // A selection delivered during launch is already ready for Rust.
+        if (!workspace.pendingAction) [NSApp run];
         int response=workspace.pendingAction;
         if (response==1 || response==7 || response==9) {
             sendText(workspace.sample,receive,out);
