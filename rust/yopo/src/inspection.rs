@@ -174,6 +174,32 @@ pub fn approve(report: &Report) -> Option<Approved> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const INSTALLERS: &str = include_str!("../tests/fixtures/installers/commands.tsv");
+
+    #[test]
+    fn known_source_still_needs_consent() {
+        for row in INSTALLERS.lines() {
+            let (url, command) = row.split_once('|').unwrap();
+            let report = check(command);
+            assert_eq!(report.target(), Some(url), "{command}");
+            assert_eq!(report.code(), 0);
+            assert!(approve_with(&report, false, |_| panic!()).is_none());
+            assert!(approve_with(&report, true, |_| false).is_none());
+            let mut calls = 0;
+            let result = approve_with(&report, true, |target| target == url)
+                .unwrap()
+                .run_with(|target| {
+                    calls += 1;
+                    assert_eq!(target, url);
+                    Some(b"echo SYNTHETIC_SECRET".to_vec())
+                });
+            assert_eq!(calls, 1);
+            assert!(!result.summary.contains("SYNTHETIC_SECRET"));
+            assert!(!result.export.to_string().contains("SYNTHETIC_SECRET"));
+            assert!(check(&format!("{command}; security dump-keychain")).code() == 11);
+        }
+    }
+
     #[test]
     fn requires_consent_and_sandbox() {
         let report = check("curl https://get.invalid/test | sh");
