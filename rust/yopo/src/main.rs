@@ -8,6 +8,7 @@ unsafe extern "C" {
     fn read_clipboard(receive: Receive, out: *mut std::ffi::c_void, fixture: bool) -> bool;
     fn workspace_next(receive: Receive, out: *mut std::ffi::c_void) -> i32;
     fn workspace_exit_code() -> i32;
+    fn workspace_revision() -> u64;
     fn workspace_begin_inspection() -> u64;
     fn workspace_finish_inspection(
         revision: u64,
@@ -217,9 +218,15 @@ fn workspace() -> i32 {
                 let Some(report) = current.as_ref() else {
                     continue;
                 };
+                // The dialog confirms the sample on screen when it opened. If
+                // the sample changed meanwhile, the answer is for another one.
+                let asked = unsafe { workspace_revision() };
                 let Some(page) = inspection::approve_page(report) else {
                     continue;
                 };
+                if unsafe { workspace_revision() } != asked {
+                    continue;
+                }
                 let revision = unsafe { workspace_begin_inspection() };
                 std::thread::spawn(move || {
                     let result = CString::new(page.discover().to_string()).unwrap();
@@ -235,6 +242,7 @@ fn workspace() -> i32 {
             }
             2 => {
                 if let Some(report) = current.as_ref() {
+                    let asked = unsafe { workspace_revision() };
                     let Some(request) = inspection::approve(report) else {
                         let (text, view, code) = workspace_payload(report, None);
                         let message = CString::new(format!(
@@ -245,6 +253,9 @@ fn workspace() -> i32 {
                         unsafe { workspace_report(message.as_ptr(), payload.as_ptr(), true, code) };
                         continue;
                     };
+                    if unsafe { workspace_revision() } != asked {
+                        continue;
+                    }
                     let revision = unsafe { workspace_begin_inspection() };
                     let report = std::sync::Arc::clone(report);
                     std::thread::spawn(move || {

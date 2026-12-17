@@ -17,6 +17,7 @@ extern int yopo_monitor_classify(const unsigned char *,size_t);
 @property(nonatomic,copy) void (^quitApp)(void);
 @property(nonatomic,copy) BOOL (^hasDraft)(void);
 @property(nonatomic,copy) NSUInteger (^revision)(void);
+@property(nonatomic,copy) BOOL (^busy)(void);
 @property(nonatomic,copy) void (^loadEditor)(NSString *,BOOL);
 - (instancetype)initWithSession:(YopoSession *)session notifications:(YopoNotifications *)notifications;
 - (void)showMenu:(NSView *)view;
@@ -263,6 +264,9 @@ extern int yopo_monitor_classify(const unsigned char *,size_t);
     [self message:@"This copy is no longer available." detail:@"Paste the text you want to check into Yopo manually."];
 }
 - (void)review:(NSString *)identifier {
+    // An open dialog or a running inspection belongs to the sample on screen.
+    // Leave the alert in place so Review works once that has finished.
+    if (NSApp.modalWindow || (_busy && _busy())) return;
     if ([_shown isEqual:identifier]) [self clearPopup];
     [self open:nil];
     if (![_session valid:identifier]) { [self expired]; return; }

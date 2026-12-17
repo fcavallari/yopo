@@ -346,6 +346,14 @@ int main(void) {
         assert(!confirm_inspection("https://get.invalid/script"));
         schedule(^{[NSApp stopModalWithCode:NSAlertSecondButtonReturn];});
         assert(confirm_inspection("https://get.invalid/script"));
+        // The caller compares this value across the dialog. A sample that
+        // changes while the dialog is open must change it.
+        uint64_t asked=workspace_revision();
+        schedule(^{
+            workspace.revision++;
+            [NSApp stopModalWithCode:NSAlertSecondButtonReturn];
+        });
+        assert(confirm_inspection("https://get.invalid/script") && workspace_revision()!=asked);
         uint64_t revision=workspace_begin_inspection();
         assert(workspace.inspecting && ![[workspace valueForKey:@"share"] isEnabled]);
         schedule(^{

@@ -1,0 +1,51 @@
+[package]
+name = "yopo-rs-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+yopo-rs = { path = ".." }
+
+# Its own workspace, so the app's lockfile and notices stay free of fuzzing crates.
+[workspace]
+
+[[bin]]
+name = "shell"
+path = "fuzz_targets/shell.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "applescript"
+path = "fuzz_targets/applescript.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "installer"
+path = "fuzz_targets/installer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "reply"
+path = "fuzz_targets/reply.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "page"
+path = "fuzz_targets/page.rs"
+test = false
+doc = false
+bench = false

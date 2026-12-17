@@ -1,0 +1,18 @@
+# Checked in CI with `cargo deny check`. Adding a dependency with a new license,
+# a new source, or a known advisory fails the build until it is reviewed here.
+[graph]
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
+
+[advisories]
+yanked = "deny"
+
+[licenses]
+allow = ["Apache-2.0", "MIT", "Unicode-3.0", "Unlicense", "Zlib"]
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

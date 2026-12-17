@@ -29,7 +29,7 @@ sh build-local.sh
 open target/release/Yopo.app
 ~~~
 
-You can also double-click `target/release/Yopo.app` in Finder to launch Yopo with its own Dock icon, without opening Terminal. The standalone CLI remains at `target/release/yopo-rs`.
+You can also double-click `target/release/Yopo.app` in Finder to launch Yopo with its own Dock icon, without opening Terminal. The CLI is the same binary inside the app, at `target/release/Yopo.app/Contents/MacOS/yopo-rs`. It needs the app around it: the bare `target/release/yopo-rs` is not sandboxed and has no parser helper, so it refuses to analyze anything.
 
 ### Prepare the 0.5.0 distribution ZIP
 
@@ -42,7 +42,13 @@ sh build-release.sh
 
 The script checks formatting, Clippy, tests, RustSec advisories and version consistency. It builds and signs the Apple Silicon app, verifies that App Sandbox is active at startup and prints the SHA-256 of `target/release/Yopo-0.5.0-macos-arm64.zip`. Publish the checksum with the ZIP so people can verify the file they downloaded.
 
-The ZIP is **not notarized**. macOS may block its first launch because it cannot verify the developer. After checking the published checksum and source, users who choose to run it can use **System Settings → Privacy & Security → Open Anyway** for this app, as described in [Apple's guidance](https://support.apple.com/en-us/102445). Do not disable Gatekeeper globally or remove quarantine attributes to open it.
+To sign with a Developer ID and notarize, set two variables before running the script. `YOPO_SIGN_IDENTITY` is a "Developer ID Application" identity in your keychain. `YOPO_NOTARY_PROFILE` is a keychain profile created with `xcrun notarytool store-credentials`. With both set, the script submits the ZIP to Apple, staples the ticket and rebuilds the ZIP. This path has not been exercised: no Developer ID was available when it was written.
+
+~~~sh
+YOPO_SIGN_IDENTITY="Developer ID Application: Example (TEAMID)" YOPO_NOTARY_PROFILE=yopo sh build-release.sh
+~~~
+
+Without them the ZIP is **not notarized**. macOS may block its first launch because it cannot verify the developer. After checking the published checksum and source, users who choose to run it can use **System Settings → Privacy & Security → Open Anyway** for this app, as described in [Apple's guidance](https://support.apple.com/en-us/102445). Do not disable Gatekeeper globally or remove quarantine attributes to open it.
 
 ### Analyze a sample
 
@@ -61,8 +67,10 @@ The static evaluator supports simple assignments, parentheses, concatenation, ch
 To check the current clipboard once, type the command below. Copying it would replace the text you want to check.
 
 ~~~sh
-./target/release/yopo-rs --clipboard
+./target/release/Yopo.app/Contents/MacOS/yopo-rs --clipboard
 ~~~
+
+`--stdin` reads the sample from standard input and takes the same options, for scripts and checks that must not touch the clipboard.
 
 Clipboard contents can include personal information. macOS may ask for permission. If access fails, use the window instead. The CLI never starts monitoring, modifies the general clipboard, keeps a history or echoes the sample in the default report. The initial check runs offline. Clipboard mode writes to stderr. Neither mode accepts a sample as a command-line argument.
 
@@ -110,8 +118,8 @@ Previews and paths may reveal secrets. The CLI option `--clipboard --details` pr
 Choose **Export…** and select JSON or Markdown. The app requests access to the location you select in the macOS save dialog. Clipboard mode can also write a redacted report to stdout.
 
 ~~~sh
-./target/release/yopo-rs --clipboard --json > report.json
-./target/release/yopo-rs --clipboard --markdown > report.md
+./target/release/Yopo.app/Contents/MacOS/yopo-rs --clipboard --json > report.json
+./target/release/Yopo.app/Contents/MacOS/yopo-rs --clipboard --markdown > report.md
 ~~~
 
 Each invocation reads the clipboard once and returns the analysis exit code. JSON schema version 1 records risk, coverage, findings, layer ancestry and indicator counts. Exports omit raw commands, previews, paths, URLs and extracted indicator values. If you inspected a download, the app includes its analysis and computed SHA-256. The JSON inspection object describes the download separately and `combinedRisk` records the overall rating.
@@ -140,9 +148,11 @@ Drag an installer link from your browser into the empty **URL or command** edito
 
 The CLI accepts the same plain URL via `--clipboard`. An unchecked URL is inconclusive (exit 10). A known vulnerable version is high risk (exit 11). A completed inspection replaces the pending result and preserves any version warning.
 
-For eligible URLs, click **Inspect source…** or use `./target/release/yopo-rs --clipboard --inspect`. Each CLI invocation reads the clipboard again. Check the full URL in the dialog. Only **Confirm download** authorizes DNS resolution and the request. The server can log your IP and identify you through the URL path. Cancel if it contains a sensitive identifier.
+For eligible URLs, click **Inspect source…** or use `./target/release/Yopo.app/Contents/MacOS/yopo-rs --clipboard --inspect`. Each CLI invocation reads the clipboard again. Check the full URL in the dialog. Only **Confirm download** authorizes DNS resolution and the request. The server can log your IP and identify you through the URL path. Cancel if it contains a sensitive identifier.
 
-The build script signs the binary locally with App Sandbox and the network client entitlement. Check `--help` for availability. A Cargo build without these entitlements works offline only. The locally signed process runs entirely in the sandbox. Yopo never executes the sample.
+The build script signs the app locally with App Sandbox, the hardened runtime and the network client entitlement. Check `--help` for availability. Shell text and fetched pages are parsed in a separate helper process inside the app that has App Sandbox as its only entitlement: it cannot open a network connection. A release build that finds itself outside the sandbox, or cannot reach its helper, reports "Not analyzed" and exits with code 2. Yopo never executes the sample. [SECURITY.md](../../SECURITY.md) describes the boundaries and their limits.
+
+The download names the tool your command names (`curl/<version>` or `Wget/<version>`) so the server has no trivial way to answer Yopo differently. A server can still vary its answer by address, time or request count.
 
 - Inspection accepts a single literal HTTPS URL of up to 512 bytes on its own or in a supported curl or wget command. It requires a lowercase ASCII hostname and simple path. It rejects credentials, queries, fragments, explicit ports and masked addresses.
 - Yopo validates resolved addresses, pins a public IPv4 address and verifies the original host certificate. It does not forward command options, cookies or authentication, use a proxy or follow redirects.
