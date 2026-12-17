@@ -59,16 +59,30 @@ static NSScrollView *readOnlyText(NSString *content) {
 #import <Security/SecTask.h>
 #import <curl/curl.h>
 
-bool sandbox_active(void) {
+// Exported by libsystem_sandbox without a public header. Returns 1 when the
+// kernel is enforcing a sandbox profile on the process.
+int sandbox_check(pid_t pid, const char *operation, int type, ...);
+
+static bool entitled(const char *name) {
     SecTaskRef task = SecTaskCreateFromSelf(NULL);
     if (!task) return false;
-    CFTypeRef sandbox = SecTaskCopyValueForEntitlement(task, CFSTR("com.apple.security.app-sandbox"), NULL);
-    CFTypeRef client = SecTaskCopyValueForEntitlement(task, CFSTR("com.apple.security.network.client"), NULL);
-    bool enabled = sandbox == kCFBooleanTrue && client == kCFBooleanTrue;
-    if (sandbox) CFRelease(sandbox);
-    if (client) CFRelease(client);
+    CFStringRef key = CFStringCreateWithCString(NULL, name, kCFStringEncodingUTF8);
+    CFTypeRef value = SecTaskCopyValueForEntitlement(task, key, NULL);
+    bool enabled = value == kCFBooleanTrue;
+    if (value) CFRelease(value);
+    CFRelease(key);
     CFRelease(task);
     return enabled;
+}
+
+// A claimed entitlement is not proof. Require the kernel's answer as well.
+bool sandbox_enforced(void) {
+    return entitled("com.apple.security.app-sandbox") && sandbox_check(getpid(), NULL, 0) == 1;
+}
+
+// Network features also need the entitlement that permits outbound connections.
+bool sandbox_active(void) {
+    return sandbox_enforced() && entitled("com.apple.security.network.client");
 }
 
 static bool confirm_download(const char *url, bool page) {
@@ -115,6 +129,7 @@ size_t fetch_text(const char *url, const char *resolve, unsigned char *out, size
     size_t result = 0;
     if (!handle || !pin) goto done;
 #define SET(option, value) if (curl_easy_setopt(handle, option, value) != CURLE_OK) goto done
+    SET(CURLOPT_PROTOCOLS_STR, "https");
     SET(CURLOPT_URL, url);
     SET(CURLOPT_RESOLVE, pin);
     SET(CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);

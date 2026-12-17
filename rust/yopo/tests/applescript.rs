@@ -111,12 +111,15 @@ do shell script x"#,
 
 #[test]
 fn control_characters_are_visible_in_unresolved_text() {
-    let r = scan("unknown \u{202e} text");
-    assert!(r.findings.iter().any(|f| f.id == "invisible"));
-    assert!(
-        !r.local_view()["decoded"]
-            .as_str()
-            .unwrap()
-            .contains('\u{202e}')
-    );
+    // Line and paragraph separators and the Arabic letter mark hide text too.
+    for mark in ['\u{202e}', '\u{2028}', '\u{2029}', '\u{61c}'] {
+        let r = scan(&format!("unknown {mark} text"));
+        assert!(r.findings.iter().any(|f| f.id == "invisible"), "{mark:?}");
+        assert!(!r.local_view()["decoded"].as_str().unwrap().contains(mark));
+        let shell = yopo_rs::check(&format!("echo a{mark}b"));
+        assert!(
+            shell.findings.iter().any(|f| f.id == "invisible"),
+            "{mark:?}"
+        );
+    }
 }

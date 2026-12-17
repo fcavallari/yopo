@@ -7,6 +7,7 @@ use yopo_rs::{LIMIT, Report, remote::host};
 
 unsafe extern "C" {
     pub fn sandbox_active() -> bool;
+    pub fn sandbox_enforced() -> bool;
     fn confirm_inspection(url: *const c_char) -> bool;
     fn confirm_discovery(url: *const c_char) -> bool;
     fn fetch_text(

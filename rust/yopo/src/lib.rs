@@ -8,6 +8,9 @@ pub mod reference;
 pub use monitor::{monitor_classify, selection_is_applescript};
 pub mod remote;
 mod report;
+pub mod route;
+pub mod snippets;
+pub mod wire;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use explain::{command_name, normalized_name};
 use std::time::{Duration, Instant};
@@ -28,6 +31,8 @@ pub struct Finding {
 pub struct Report {
     pub findings: Vec<Finding>,
     invalid: bool,
+    /// The parser helper gave no usable answer, so nothing was analyzed.
+    unavailable: bool,
     decoded: Option<String>,
     evidence: report::Evidence,
     targets: remote::Targets,
@@ -102,6 +107,10 @@ impl Report {
             };
         }
         match self.classification() {
+            Verdict::Invalid if self.unavailable => (
+                "Not analyzed",
+                "Yopo's parser helper did not answer. Treat the text as unchecked. Quit and reopen Yopo, then try again.",
+            ),
             Verdict::Invalid => (
                 "Not analyzed",
                 "Enter up to 256 KiB of nonempty text without null bytes.",
@@ -250,13 +259,35 @@ pub fn check_installer(input: &str) -> Report {
     analyze(input, Input::Installer)
 }
 
-enum Input {
+#[derive(Clone, Copy)]
+pub(crate) enum Input {
     Shell,
     AppleScript,
     Installer,
 }
 
+/// Parse here, or in the helper when the app installed a route to it. A route
+/// that fails or returns something the app cannot validate analyzes nothing.
 fn analyze(input: &str, input_kind: Input) -> Report {
+    if input.len() > LIMIT || input.trim().is_empty() || input.contains('\0') {
+        return Report {
+            invalid: true,
+            ..Default::default()
+        };
+    }
+    let Some(route) = route::current() else {
+        return analyze_local(input, input_kind);
+    };
+    route(route::operation(input_kind), input.as_bytes())
+        .and_then(|reply| wire::decode(&reply, input))
+        .unwrap_or_else(|| Report {
+            invalid: true,
+            unavailable: true,
+            ..Default::default()
+        })
+}
+
+pub(crate) fn analyze_local(input: &str, input_kind: Input) -> Report {
     if input.len() > LIMIT || input.trim().is_empty() || input.contains('\0') {
         return Report {
             invalid: true,
@@ -283,7 +314,7 @@ fn analyze(input: &str, input_kind: Input) -> Report {
 }
 
 fn invisible(c: char) -> bool {
-    matches!(c,'\u{ad}'|'\u{200b}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}')
+    matches!(c,'\u{ad}'|'\u{61c}'|'\u{200b}'..='\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}')
         || (c.is_control() && c != '\t' && c != '\r')
 }
 

@@ -15,10 +15,10 @@ pub(super) struct Preview {
     pub text: String,
 }
 pub(super) struct Indicator {
-    kind: &'static str,
-    value: String,
-    line: usize,
-    position: Position,
+    pub kind: &'static str,
+    pub value: String,
+    pub line: usize,
+    pub position: Position,
 }
 #[derive(Default)]
 pub(super) struct Evidence {

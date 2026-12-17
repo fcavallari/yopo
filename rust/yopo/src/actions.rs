@@ -5,9 +5,9 @@ use tree_sitter::Node;
 
 #[derive(Default)]
 pub(super) struct Observations {
-    rows: Vec<Action>,
-    partial: bool,
-    transfer: bool,
+    pub rows: Vec<Action>,
+    pub partial: bool,
+    pub transfer: bool,
 }
 
 impl Report {
@@ -36,13 +36,14 @@ pub(super) struct Command<'a> {
 }
 
 pub struct Action {
-    identity: String,
-    heading: &'static str,
-    text: String,
-    line: usize,
-    saved: Option<String>,
-    producer: usize,
-    layer: usize,
+    pub(super) identity: String,
+    pub(super) heading: &'static str,
+    pub(super) text: String,
+    pub(super) line: usize,
+    // The last three only link rows while scanning.
+    pub(super) saved: Option<String>,
+    pub(super) producer: usize,
+    pub(super) layer: usize,
 }
 
 impl Action {

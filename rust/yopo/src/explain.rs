@@ -139,12 +139,22 @@ fn download_options(name: &str, args: &[&str]) -> DownloadOptions {
     options
 }
 
+/// The one finding message built from data. Only three numbers vary.
+pub(super) fn version_message([major, minor, patch]: [u32; 3]) -> String {
+    format!(
+        "nvm v{major}.{minor}.{patch} installer · GHSA-m832-vhw2-3vrr. A fresh Git install from an untrusted directory can load unintended local code. Do not run this installer. Use nvm v0.42.0 or later."
+    )
+}
+
 impl Report {
     pub(super) fn version_warning(&mut self, line: usize, version: Option<[u32; 3]>) {
-        if let Some([major, minor, patch]) = version {
-            self.add(line, 11, "download-vulnerable-version", format!(
-                "nvm v{major}.{minor}.{patch} installer · GHSA-m832-vhw2-3vrr. A fresh Git install from an untrusted directory can load unintended local code. Do not run this installer. Use nvm v0.42.0 or later."
-            ));
+        if let Some(version) = version {
+            self.add(
+                line,
+                11,
+                "download-vulnerable-version",
+                version_message(version),
+            );
         }
     }
 
