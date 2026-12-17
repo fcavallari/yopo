@@ -353,6 +353,20 @@ fn literal(s: &str) -> Option<&str> {
 fn shell(name: &str) -> bool {
     matches!(name, "sh" | "bash" | "zsh" | "dash" | "ksh")
 }
+/// A command's name and arguments with `sudo`, `env`, `command`, `exec` and
+/// `nohup` prefixes skipped, so `curl … | sudo sh` still reads as a shell.
+fn unwrapped<'t>(command: Node<'t>, source: &str) -> Option<(String, Vec<Node<'t>>)> {
+    let mut cursor = command.walk();
+    let mut words = std::iter::once(command.child_by_field_name("name")?)
+        .chain(command.children_by_field_name("argument", &mut cursor));
+    for word in words.by_ref() {
+        let name = normalized_name(&source[word.byte_range()])?;
+        if !matches!(name.as_str(), "sudo" | "env" | "command" | "exec" | "nohup") {
+            return Some((name, words.collect()));
+        }
+    }
+    None
+}
 fn basename(s: &str) -> &str {
     s.rsplit('/').next().unwrap_or(s).trim_start_matches('=')
 }
@@ -588,8 +602,8 @@ impl Scan {
             .next_named_sibling()
             .filter(|_| n.parent().is_some_and(|p| p.kind() == "pipeline"));
         let destination = next
-            .and_then(|x| x.child_by_field_name("name"))
-            .and_then(|x| normalized_name(text(x)))
+            .and_then(|x| unwrapped(x, s))
+            .map(|(name, _)| name)
             .filter(|v| shell(v));
         let to_shell = destination.is_some();
         let mut ancestor = n.parent();
@@ -605,9 +619,8 @@ impl Scan {
         }
         let shell_sub = substitution
             && ancestor
-                .and_then(|x| x.child_by_field_name("name"))
-                .and_then(|x| normalized_name(text(x)))
-                .is_some_and(|v| shell(&v));
+                .and_then(|x| unwrapped(x, s))
+                .is_some_and(|(v, _)| shell(&v));
         let run = to_shell || shell_sub;
         // rustup probes TLS backends with version-only commands. Keep checking
         // invocations with additional arguments or output sent to a shell.
@@ -875,10 +888,7 @@ impl Scan {
                     .prev_named_sibling()
                     .filter(|_| n.parent().is_some_and(|p| p.kind() == "pipeline"))
                 {
-                    let source = prev
-                        .child_by_field_name("name")
-                        .and_then(|v| normalized_name(text(v)))
-                        .unwrap_or_default();
+                    let (source, piped) = unwrapped(prev, s).unwrap_or_default();
                     if !matches!(source.as_str(), "curl" | "wget") {
                         self.report.add(
                             line,
@@ -889,13 +899,8 @@ impl Scan {
                         if layer.decoded_stage == Some(prev.id()) {
                             // The decoder stage already analyzed its literal input.
                         } else if source == "echo"
-                            && prev
-                                .children_by_field_name("argument", &mut prev.walk())
-                                .count()
-                                == 1
-                            && let Some(inner) = prev
-                                .child_by_field_name("argument")
-                                .and_then(|a| literal(text(a)))
+                            && let [only] = piped.as_slice()
+                            && let Some(inner) = literal(text(*only))
                         {
                             self.nested(line, "Piped shell input", inner, depth);
                         } else {

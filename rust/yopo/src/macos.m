@@ -120,9 +120,14 @@ static size_t collect(char *data, size_t size, size_t count, void *opaque) {
 }
 
 // The caller supplies an approved IPv4 address. Keep the original hostname for TLS.
-size_t fetch_text(const char *url, const char *resolve, unsigned char *out, size_t capacity) {
+size_t fetch_text(const char *url, const char *resolve, bool wget, unsigned char *out, size_t capacity) {
     if (!sandbox_active() || curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) return 0;
     CURL *handle = curl_easy_init();
+    // libcurl sends no User-Agent by default, which lets a server tell this
+    // request from the user's own and answer each differently. Name the tool
+    // the command names. The wget version is fixed: none is installed to ask.
+    char agent[64] = "Wget/1.25.0";
+    if (!wget) snprintf(agent, sizeof agent, "curl/%s", curl_version_info(CURLVERSION_NOW)->version);
     struct curl_slist *pin = curl_slist_append(NULL, resolve);
     Buffer buffer = {out, capacity, 0};
     long status = 0;
@@ -130,6 +135,7 @@ size_t fetch_text(const char *url, const char *resolve, unsigned char *out, size
     if (!handle || !pin) goto done;
 #define SET(option, value) if (curl_easy_setopt(handle, option, value) != CURLE_OK) goto done
     SET(CURLOPT_PROTOCOLS_STR, "https");
+    SET(CURLOPT_USERAGENT, agent);
     SET(CURLOPT_URL, url);
     SET(CURLOPT_RESOLVE, pin);
     SET(CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);

@@ -232,6 +232,10 @@ fn the_helper_cannot_choose_the_download_address() {
         check(sample).target(),
         Some("https://get.invalid/install.sh")
     );
+    // Inspection presents itself as the tool the command names.
+    assert!(!check(sample).target_uses_wget());
+    let wget = "wget -qO- https://get.invalid/install.sh";
+    assert!(round_trip(&check(wget), wget).target_uses_wget());
     // An address the user's text does not contain.
     let moved = edited(sample, |r| r["target"] = "https://evil.invalid/x".into()).unwrap();
     assert_eq!(moved.target(), None);

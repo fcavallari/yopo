@@ -139,7 +139,13 @@ impl Report {
     pub fn coverage(&self) -> &'static str {
         if self.invalid {
             "Not analyzed"
-        } else if self.findings.iter().any(|f| f.id == "partial") || self.evidence.truncated {
+        } else if self
+            .findings
+            .iter()
+            // Hidden characters mean the text shown is not the text analyzed.
+            .any(|f| matches!(f.id, "partial" | "invisible"))
+            || self.evidence.truncated
+        {
             "Partial"
         } else if self.is_url()
             || self
