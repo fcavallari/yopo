@@ -389,13 +389,16 @@ fn wrapper_setting(wrapper: &str, word: &str) -> usize {
                 "--type",
             ],
         ),
-        "env" => ("uC", &["--unset", "--chdir"]),
+        "env" => ("uCP", &["--unset", "--chdir"]),
         "exec" => ("a", &[]),
         _ => ("", &[]),
     };
     let valued = match word.strip_prefix('-') {
         Some(_) if word.starts_with("--") => long.contains(&word),
-        Some(cluster) => cluster.find(|c| short.contains(c)) == cluster.len().checked_sub(1),
+        Some(cluster) => {
+            !cluster.is_empty()
+                && cluster.find(|c| short.contains(c)) == cluster.len().checked_sub(1)
+        }
         None => false,
     };
     // Unknown options may take a separate value. Do not mistake that value
@@ -408,6 +411,7 @@ fn wrapper_setting(wrapper: &str, word: &str) -> usize {
                         .strip_prefix(known)
                         .is_some_and(|suffix| suffix.starts_with('='))
             })
+            && !(wrapper == "sudo" && word.starts_with("--preserve-env="))
             && !matches!(
                 (wrapper, word),
                 (
@@ -430,7 +434,7 @@ fn wrapper_setting(wrapper: &str, word: &str) -> usize {
     } else if let Some(cluster) = word.strip_prefix('-') {
         let known = match wrapper {
             "sudo" => "ABEHKnPSVbklmnsviughpCDRTUrt",
-            "env" => "i0vuC",
+            "env" => "i0vuCP",
             "command" => "pVv",
             "exec" => "cla",
             "nohup" => "",

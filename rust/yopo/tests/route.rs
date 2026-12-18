@@ -187,6 +187,17 @@ fn the_app_fails_closed_on_every_bad_answer() {
             serde_json::to_vec(&["curl https://get.invalid/install.sh | sh"]).unwrap();
         assert!(snippets::extract(page.as_bytes()).unwrap().is_empty());
     }
+    // A malformed tail with no closing '>' must not cause a suffix scan for
+    // every '<'. Keep a legitimate candidate so visible() must inspect it.
+    let malformed = format!("<pre>{listed}</pre>{}", "<a".repeat(500_000));
+    *FORGERY.lock().unwrap() = serde_json::to_vec(&[listed]).unwrap();
+    let started = std::time::Instant::now();
+    assert_eq!(snippets::extract(malformed.as_bytes()).unwrap(), [listed]);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(3),
+        "malformed page took {:?}",
+        started.elapsed()
+    );
     assert_eq!(forged(&[listed, listed]).unwrap().len(), 1);
     assert!(forged(&[listed; 13]).is_none());
     let long = format!("curl https://get.invalid/install.sh {}", "a".repeat(5000));

@@ -201,3 +201,21 @@ fn unknown_wrapper_option_does_not_turn_its_value_into_a_command() {
         );
     }
 }
+
+#[test]
+fn wrapper_options_preserve_keychain_detection() {
+    for input in [
+        "sudo --preserve-env=LANG security dump-keychain",
+        "sudo --preserve-env security dump-keychain",
+        "env - security dump-keychain",
+        "env -P/usr/bin security dump-keychain",
+        "env -P /usr/bin security dump-keychain",
+    ] {
+        let report = check(input);
+        assert_eq!(report.code(), 11, "{input}: {report:?}");
+        assert!(
+            report.findings.iter().any(|f| f.id == "keychain-access"),
+            "{input}"
+        );
+    }
+}

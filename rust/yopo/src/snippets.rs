@@ -105,11 +105,18 @@ fn reference(text: &str) -> Option<(char, usize)> {
 fn visible(page: &str) -> String {
     let mut text = String::with_capacity(page.len());
     let mut rest = page;
+    let mut no_closing_tag = false;
     while let Some(c) = rest.chars().next() {
-        if c == '<'
-            && rest[1..].starts_with(|n: char| n.is_ascii_alphabetic() || n == '/' || n == '!')
-            && let Some(end) = rest.find('>')
-        {
+        let tag_start = c == '<'
+            && rest[1..].starts_with(|n: char| n.is_ascii_alphabetic() || n == '/' || n == '!');
+        let end = if tag_start && !no_closing_tag {
+            let end = rest.find('>');
+            no_closing_tag = end.is_none();
+            end
+        } else {
+            None
+        };
+        if let Some(end) = end {
             let tag = rest[1..end].trim_start_matches('/');
             let name = tag
                 .split(|c: char| !c.is_ascii_alphanumeric())
@@ -155,6 +162,9 @@ pub fn extract(page: &[u8]) -> Option<Vec<String>> {
     };
     if found.len() > MAX_COMMANDS || found.iter().any(|c| c.len() > MAX_COMMAND) {
         return None;
+    }
+    if found.is_empty() {
+        return Some(Vec::new());
     }
     let shown = visible(text);
     let mut commands = Vec::<String>::new();
