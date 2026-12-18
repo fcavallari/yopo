@@ -197,6 +197,11 @@ fn present(report: &yopo_rs::Report, inspection: Option<(u64, &inspection::Inspe
     }
 }
 
+// Distinguish a stale dialog from a cancellation for the current sample.
+fn current_approval<T>(asked: u64, current: u64, approval: Option<T>) -> Option<Option<T>> {
+    (asked == current).then_some(approval)
+}
+
 fn workspace() -> i32 {
     let mut current: Option<std::sync::Arc<yopo_rs::Report>> = None;
     loop {
@@ -243,7 +248,13 @@ fn workspace() -> i32 {
             2 => {
                 if let Some(report) = current.as_ref() {
                     let asked = unsafe { workspace_revision() };
-                    let Some(request) = inspection::approve(report) else {
+                    let approval = inspection::approve(report);
+                    let Some(approval) =
+                        current_approval(asked, unsafe { workspace_revision() }, approval)
+                    else {
+                        continue;
+                    };
+                    let Some(request) = approval else {
                         let (text, view, code) = workspace_payload(report, None);
                         let message = CString::new(format!(
                             "Inspection canceled. Remote content is unchecked.\n{text}"
@@ -253,9 +264,6 @@ fn workspace() -> i32 {
                         unsafe { workspace_report(message.as_ptr(), payload.as_ptr(), true, code) };
                         continue;
                     };
-                    if unsafe { workspace_revision() } != asked {
-                        continue;
-                    }
                     let revision = unsafe { workspace_begin_inspection() };
                     let report = std::sync::Arc::clone(report);
                     std::thread::spawn(move || {
@@ -349,6 +357,17 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn confirmation_results_are_discarded_when_sample_changes() {
+        assert_eq!(current_approval(1, 2, Some("approved")), None);
+        assert_eq!(current_approval::<()>(1, 2, None), None);
+        assert_eq!(
+            current_approval(1, 1, Some("approved")),
+            Some(Some("approved"))
+        );
+        assert_eq!(current_approval::<()>(1, 1, None), Some(None));
+    }
+
     #[test]
     fn local_views_are_never_exported() {
         let report = check("curl https://get.invalid/private | sh");

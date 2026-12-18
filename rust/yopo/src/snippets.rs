@@ -78,8 +78,9 @@ pub(crate) fn extract_local(page: &[u8]) -> Vec<String> {
 
 /// One character reference at the start of `text`, and how many bytes it takes.
 fn reference(text: &str) -> Option<(char, usize)> {
-    let end = text.bytes().take(12).position(|b| b == b';')?;
-    let decoded = match &text[1..end] {
+    let body = text.strip_prefix('&')?;
+    let end = body.bytes().take(11).position(|b| b == b';')?;
+    let decoded = match body.get(..end)? {
         "amp" => '&',
         "lt" => '<',
         "gt" => '>',
@@ -95,7 +96,7 @@ fn reference(text: &str) -> Option<(char, usize)> {
             char::from_u32(code)?
         }
     };
-    Some((decoded, end + 1))
+    Some((decoded, end + 2))
 }
 
 /// The page as a reader sees it, roughly: tags removed and character
@@ -105,11 +106,25 @@ fn visible(page: &str) -> String {
     let mut text = String::with_capacity(page.len());
     let mut rest = page;
     while let Some(c) = rest.chars().next() {
-        let tag = c == '<'
-            && rest[1..].starts_with(|n: char| n.is_ascii_alphabetic() || n == '/' || n == '!');
-        if let Some(end) = rest.find('>').filter(|_| tag) {
+        if c == '<'
+            && rest[1..].starts_with(|n: char| n.is_ascii_alphabetic() || n == '/' || n == '!')
+            && let Some(end) = rest.find('>')
+        {
+            let tag = rest[1..end].trim_start_matches('/');
+            let name = tag
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .next()
+                .unwrap_or("");
+            // Inline markup can split a word, but distinct blocks must never be
+            // joined to create a command that the page did not contain.
+            if !["span", "a", "b", "em", "strong"]
+                .iter()
+                .any(|inline| name.eq_ignore_ascii_case(inline))
+            {
+                text.push('\n');
+            }
             rest = &rest[end + 1..];
-        } else if let Some((decoded, len)) = reference(rest).filter(|_| c == '&') {
+        } else if let Some((decoded, len)) = reference(rest) {
             text.push(decoded);
             rest = &rest[len..];
         } else {
@@ -120,37 +135,14 @@ fn visible(page: &str) -> String {
     text
 }
 
-/// Whether the page the app itself fetched backs the whole command, so the
-/// parser cannot introduce a destination or a payload:
-/// - HTTPS is the only scheme;
-/// - every address appears in the page and ends where it ends there, because a
-///   prefix of a longer address names a different host;
-/// - every other word appears in the page.
-///
-/// The page counts in two forms: its source, and the text a reader sees.
-fn grounded(command: &str, page: &str) -> bool {
-    if command.matches("://").count() != command.matches("https://").count() {
-        return false;
-    }
-    let shown = visible(page);
-    let forms = [page, shown.as_str()];
-    let ends = |rest: &str| {
-        !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || "._~%/?#=+:@-".contains(c))
-    };
-    let addresses = command.match_indices("https://").all(|(start, _)| {
-        let address = command[start..]
-            .split([' ', '"', '\'', ')', '<', '>', '|', ';', '&'])
-            .next()
-            .unwrap_or_default();
-        forms.iter().any(|form| {
-            form.match_indices(address)
-                .any(|(at, found)| ends(&form[at + found.len()..]))
+/// Require a complete line, rather than combining words from different parts
+/// of a page. Inline markup and character references have already been decoded.
+fn grounded(command: &str, shown: &str) -> bool {
+    command.matches("://").count() == command.matches("https://").count()
+        && shown.lines().any(|line| {
+            let line = line.trim();
+            line.strip_prefix("$ ").unwrap_or(line) == command
         })
-    });
-    addresses
-        && command
-            .split_ascii_whitespace()
-            .all(|word| forms.iter().any(|form| form.contains(word)))
 }
 
 /// Candidate commands on a page, or `None` when the page could not be read.
@@ -164,9 +156,10 @@ pub fn extract(page: &[u8]) -> Option<Vec<String>> {
     if found.len() > MAX_COMMANDS || found.iter().any(|c| c.len() > MAX_COMMAND) {
         return None;
     }
+    let shown = visible(text);
     let mut commands = Vec::<String>::new();
     for candidate in found {
-        if command(&candidate) && grounded(&candidate, text) && !commands.contains(&candidate) {
+        if command(&candidate) && grounded(&candidate, &shown) && !commands.contains(&candidate) {
             commands.push(candidate);
         }
     }
