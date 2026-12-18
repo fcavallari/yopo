@@ -193,6 +193,14 @@ int main(void) {
             assert(error && [report.string containsString:@"Selection not checked"]);
             assert(!workspace.sample.length && !workspace.slackReport && !workspace.pendingAction);
             [emptySelection clearContents];
+            NSMutableString *oversized=[NSMutableString string];
+            for (NSUInteger i=0; i<131073; i++) [oversized appendString:@"é"];
+            [emptySelection setString:oversized forType:NSPasteboardTypeString];
+            [emptySelection setString:@"https://example.invalid/" forType:NSPasteboardTypeURL];
+            error=nil;
+            [workspace checkSelection:emptySelection userData:nil error:&error];
+            assert(error && !workspace.pendingAction && !workspace.sample.length);
+            [emptySelection clearContents];
             [emptySelection setString:@"file:///tmp/local" forType:NSPasteboardTypeURL];
             error=nil;
             [workspace checkSelection:emptySelection userData:nil error:&error];

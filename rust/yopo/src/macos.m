@@ -3,18 +3,21 @@
 typedef void (*Receive)(const unsigned char *, size_t, void *);
 
 static void sendText(NSString *s, Receive receive, void *out) {
+    if (!s || s.length > 262144 || ![s canBeConvertedToEncoding:NSUTF8StringEncoding] ||
+        [s lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 262144) return;
     NSData *data = [s dataUsingEncoding:NSUTF8StringEncoding];
-    receive(data.bytes, data.length, out);
+    if (data.length) receive(data.bytes, data.length, out);
 }
 
 bool read_clipboard(Receive receive, void *out, bool fixture) {
     @autoreleasepool {
         NSPasteboard *board = fixture ? [NSPasteboard pasteboardWithUniqueName] : NSPasteboard.generalPasteboard;
         if (fixture) [board setString:@"echo hello" forType:NSPasteboardTypeString];
-        NSString *text = [board stringForType:NSPasteboardTypeString];
-        if (text) sendText(text, receive, out);
+        NSData *data = [board dataForType:NSPasteboardTypeString];
+        bool valid = data.length && data.length <= 262144;
+        if (valid) receive(data.bytes, data.length, out);
         if (fixture) [board releaseGlobally];
-        return text != nil;
+        return valid;
     }
 }
 

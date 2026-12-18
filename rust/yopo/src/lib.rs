@@ -282,6 +282,7 @@ fn analyze(input: &str, input_kind: Input) -> Report {
     };
     route(route::operation(input_kind), input.as_bytes())
         .and_then(|reply| wire::decode(&reply, input))
+        .filter(|report| report.decoded.is_some() == matches!(input_kind, Input::AppleScript))
         .unwrap_or_else(|| Report {
             invalid: true,
             unavailable: true,
@@ -397,10 +398,56 @@ fn wrapper_setting(wrapper: &str, word: &str) -> usize {
         Some(cluster) => cluster.find(|c| short.contains(c)) == cluster.len().checked_sub(1),
         None => false,
     };
+    // Unknown options may take a separate value. Do not mistake that value
+    // for the wrapped command; the caller records partial coverage instead.
+    let unknown = if let Some(long_word) = word.strip_prefix("--") {
+        !long_word.is_empty()
+            && !long.iter().any(|known| {
+                word == *known
+                    || word
+                        .strip_prefix(known)
+                        .is_some_and(|suffix| suffix.starts_with('='))
+            })
+            && !matches!(
+                (wrapper, word),
+                (
+                    "sudo",
+                    "--preserve-env"
+                        | "--non-interactive"
+                        | "--login"
+                        | "--shell"
+                        | "--background"
+                        | "--stdin"
+                        | "--reset-timestamp"
+                        | "--validate"
+                        | "--version"
+                        | "--help"
+                ) | (
+                    "env",
+                    "--ignore-environment" | "--null" | "--help" | "--version"
+                )
+            )
+    } else if let Some(cluster) = word.strip_prefix('-') {
+        let known = match wrapper {
+            "sudo" => "ABEHKnPSVbklmnsviughpCDRTUrt",
+            "env" => "i0vuC",
+            "command" => "pVv",
+            "exec" => "cla",
+            "nohup" => "",
+            _ => "",
+        };
+        cluster
+            .chars()
+            .take_while(|c| !short.contains(*c))
+            .any(|c| !known.contains(c))
+    } else {
+        false
+    };
     let assignment = word.split_once('=').is_some_and(|(name, _)| {
         !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
     });
     match () {
+        _ if unknown && !wrapper.is_empty() => usize::MAX,
         _ if valued => 2,
         _ if word.starts_with('-') || assignment => 1,
         _ => 0,
@@ -429,6 +476,9 @@ fn unwrapped<'t>(command: Node<'t>, source: &str) -> Option<(String, Vec<Node<'t
     let (mut at, mut current) = (1, name(&words[0])?);
     while let Some(word) = words.get(at) {
         let skipped = wrapper_setting(&current, &source[word.byte_range()]);
+        if skipped == usize::MAX {
+            return None;
+        }
         if skipped == 0 {
             current = name(word)?;
             if !wrapper(&current) {
@@ -602,6 +652,9 @@ impl Scan {
             if setting > 0 {
                 // A setting can change what the command does.
                 self.report.partial(line);
+                if setting == usize::MAX {
+                    return;
+                }
                 value = setting == 2;
                 continue;
             }

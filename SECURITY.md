@@ -42,6 +42,7 @@ A release build that is not running inside an enforced sandbox refuses to analyz
 
 These are the things the design does not protect against.
 
+- **AppleScript reconstruction is untrusted.** A compromised helper can invent preview text; formatting controls are escaped, but the app does not verify its semantic correspondence to the input.
 - **A compromised helper can change a verdict.** It cannot inject text into what you share or pick where the app connects, but it can report fewer findings than it should. The helper is not restarted between checks, so once one input has compromised it, it can under-report every later check, and every page it reads, until you quit Yopo.
 - **The helper can ask macOS to open a link.** App Sandbox lets any sandboxed process ask LaunchServices to open a URL in your browser, and no entitlement removes that. A compromised helper has no sockets, but it could try this. Whether the request succeeds from the signed helper has not been tested.
 - **The helper may be able to read the clipboard.** App Sandbox does not block pasteboard reads. Yopo makes no claim of clipboard isolation.
@@ -57,7 +58,7 @@ These are the things the design does not protect against.
 
 These hold for the one-time clipboard read, the Services shortcut and the Clipboard Monitor.
 
-- Clipboard text is never written to disk, preferences, the Keychain, a log or a notification.
+- Clipboard text is never written to disk, preferences, the Keychain, a log or a notification. AppKit materializes pasteboard data before its size can be checked; Yopo bounds additional copies and refuses data over 256 KiB.
 - The Clipboard Monitor is off at every launch and starts only after you confirm. Its menu bar item is always visible while it runs; hiding the item stops monitoring. Pause and Stop are in that menu.
 - The monitor keeps no history. It hands a copy to the helper, keeps only a risk category, and shows fixed alert text.
 - Clipboard text enters the window only after you choose "Load current copy", and only if the clipboard has not changed since the alert.

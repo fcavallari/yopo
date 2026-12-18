@@ -3,7 +3,20 @@ use serde_json::{Value, json};
 use std::fmt::Write;
 
 pub(super) const PREVIEW_LIMIT: usize = 4096;
+pub(super) const LAYER_LIMIT: usize = 32;
 pub(super) const INDICATOR_LIMIT: usize = 64;
+
+pub(super) fn safe_decoded(text: &str) -> String {
+    let mut visible = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c != '\n' && c != '\t' && (super::invisible(c) || c == '\r') {
+            visible.extend(c.escape_unicode());
+        } else {
+            visible.push(c);
+        }
+    }
+    visible
+}
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub(super) struct Position {

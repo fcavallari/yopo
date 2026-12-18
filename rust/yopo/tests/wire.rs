@@ -251,6 +251,21 @@ fn replies_the_app_cannot_check_are_rejected() {
 }
 
 #[test]
+fn decoded_preview_makes_invisible_controls_visible() {
+    let sample = "do shell script \"echo ok\"";
+    let mut reply: serde_json::Value =
+        serde_json::from_slice(&wire::encode(&check_applescript(sample))).unwrap();
+    reply["decoded"] = "example\u{202e}reversed\0text".into();
+    let report = wire::decode(&serde_json::to_vec(&reply).unwrap(), sample).unwrap();
+    let shown = report.local_view()["decoded"].as_str().unwrap().to_owned();
+    assert_eq!(shown, r"example\u{202e}reversed\u{0}text");
+    // An honest report with formatting controls remains identical after the
+    // helper boundary, so fuzzing exercises the same display in both paths.
+    let sample = "do shell script \"echo \u{202e}safe\"";
+    round_trip(&check_applescript(sample), sample);
+}
+
+#[test]
 fn the_helper_cannot_choose_the_download_address() {
     let sample = "curl -fsSL https://get.invalid/install.sh";
     assert_eq!(

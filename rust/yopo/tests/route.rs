@@ -7,6 +7,7 @@ const HEALTHY: u8 = 0;
 const SILENT: u8 = 1;
 const GARBAGE: u8 = 2;
 const FORGED: u8 = 3;
+const FORGED_DECODED: u8 = 4;
 static HELPER: AtomicU8 = AtomicU8::new(HEALTHY);
 static FORGERY: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
 
@@ -18,6 +19,12 @@ fn helper(operation: i32, input: &[u8]) -> Option<Vec<u8>> {
         HEALTHY => Some(route::serve(operation, input)),
         SILENT => None,
         GARBAGE => Some(b"not a reply".to_vec()),
+        FORGED_DECODED => {
+            let mut reply: serde_json::Value =
+                serde_json::from_slice(&route::serve(operation, input)).ok()?;
+            reply["decoded"] = "fabricated".into();
+            serde_json::to_vec(&reply).ok()
+        }
         // A compromised helper answers with commands of its own.
         _ if operation == route::SNIPPETS => Some(FORGERY.lock().unwrap().clone()),
         _ => {
@@ -111,6 +118,10 @@ fn the_app_fails_closed_on_every_bad_answer() {
         // Oversized and empty input is refused before the helper is asked.
         assert!(!check("").render().contains("parser helper"));
     }
+
+    // Shell reports may not invent an AppleScript reconstruction.
+    HELPER.store(FORGED_DECODED, Ordering::SeqCst);
+    assert_eq!(check("echo hello").code(), 2);
 
     // A helper that lies about where to download from is ignored.
     HELPER.store(FORGED, Ordering::SeqCst);

@@ -79,7 +79,7 @@ const TRUNCATED: &str = "… [truncated]";
 /// `Report::add` stops repeating a finding after 64, but still records the
 /// first of each identifier and level.
 const MAX_FINDINGS: usize = super::FINDING_LIMIT + 3 * (MESSAGES.len() + 1);
-const MAX_LAYERS: usize = 32;
+const MAX_LAYERS: usize = super::report::LAYER_LIMIT;
 const MAX_INDICATORS: usize = super::report::INDICATOR_LIMIT;
 const MAX_KEY: usize = 32 * 1024;
 /// `report::escaped` stops once it holds 4096 bytes, so the last character can
@@ -321,9 +321,12 @@ pub fn decode(reply: &[u8], sample: &str) -> Option<Report> {
     };
     let line = |line: usize, at: &Place| line <= if at.layer == 0 { lines } else { LIMIT };
 
+    // The preview is not evidence of what the input says. Make formatting
+    // controls visible so a hostile helper cannot disguise the local display.
+    let decoded = reply.decoded.map(|text| super::report::safe_decoded(&text));
     let mut report = Report {
         invalid: reply.invalid,
-        decoded: reply.decoded,
+        decoded,
         ..Default::default()
     };
     report.evidence = Evidence {

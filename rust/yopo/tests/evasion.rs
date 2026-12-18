@@ -181,3 +181,23 @@ fn hidden_characters_are_not_complete_coverage() {
         assert_eq!(report.coverage(), "Partial", "{mark:?}");
     }
 }
+
+#[test]
+fn unknown_wrapper_option_does_not_turn_its_value_into_a_command() {
+    for sample in [
+        "sudo --unknown security dump-keychain",
+        "env --mystery security dump-keychain",
+        "sudo -Z security dump-keychain",
+    ] {
+        let report = check(sample);
+        assert_eq!(report.code(), 10, "{sample}");
+        assert!(
+            report.findings.iter().any(|f| f.id == "partial"),
+            "{sample}"
+        );
+        assert!(
+            !report.findings.iter().any(|f| f.id == "keychain-access"),
+            "{sample}"
+        );
+    }
+}

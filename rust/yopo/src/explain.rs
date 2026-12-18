@@ -218,7 +218,7 @@ impl Report {
         name: &'static str,
         source: &str,
     ) -> Option<usize> {
-        if self.evidence.layers.len() >= 32 {
+        if self.evidence.layers.len() >= super::report::LAYER_LIMIT {
             self.evidence.truncated = true;
             return None;
         }

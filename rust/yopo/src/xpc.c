@@ -81,12 +81,13 @@ bool yopo_parser_request(int32_t op, const uint8_t *bytes, size_t len, yopo_rece
             disown(wait);
         });
     xpc_release(message);
-    dispatch_semaphore_wait(wait->done, dispatch_time(DISPATCH_TIME_NOW, REPLY_SECONDS * NSEC_PER_SEC));
+    long expired = dispatch_semaphore_wait(wait->done, dispatch_time(DISPATCH_TIME_NOW, REPLY_SECONDS * NSEC_PER_SEC));
     // From here a late reply is dropped by the block, not stored.
     os_unfair_lock_lock(&wait->lock);
     wait->abandoned = true;
     xpc_object_t answer = wait->answer;
     wait->answer = NULL;
+    if (expired && answer) { xpc_release(answer); answer = NULL; }
     os_unfair_lock_unlock(&wait->lock);
     disown(wait);
     bool success = false;

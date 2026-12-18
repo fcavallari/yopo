@@ -603,8 +603,11 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
         return;
     }
     // Prefer the selected text over link metadata. Never read the general clipboard.
-    NSString *text=[board stringForType:NSPasteboardTypeString];
-    if (!text) {
+    BOOL hasText=[board.types containsObject:NSPasteboardTypeString];
+    NSData *bytes=hasText?[board dataForType:NSPasteboardTypeString]:nil;
+    NSString *text=bytes.length && bytes.length<=262144 ?
+        [[NSString alloc] initWithData:bytes encoding:NSUTF8StringEncoding] : nil;
+    if (!hasText) {
         NSString *link=[board stringForType:NSPasteboardTypeURL];
         if ([link hasPrefix:@"https://"] && link.length<=512 &&
             [link rangeOfCharacterFromSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].location==NSNotFound)
@@ -792,7 +795,7 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
     if (tab==4) {
         picker.hidden=YES;
         NSMutableAttributedString *body=[[NSMutableAttributedString alloc]
-            initWithString:@"Local preview · may contain secrets. Do not run.\nUnresolved expressions stay in the text.\n\n"
+            initWithString:@"Unverified helper preview · may contain secrets. Do not run.\nThe reconstruction may be wrong. Unresolved expressions stay in the text.\n\n"
             attributes:@{NSForegroundColorAttributeName:rgb(Amber),NSFontAttributeName:font(12,NSFontWeightRegular)}];
         NSString *decoded=analysis[@"decoded"];
         if (![decoded stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length)
