@@ -366,14 +366,34 @@ fn wrapper(name: &str) -> bool {
 /// `NAME=value` (`sudo -E`, `env X=1`), two for an option with a separate value
 /// (`sudo -u root`), none when the word is the command to run.
 fn wrapper_setting(wrapper: &str, word: &str) -> usize {
-    let valued = match wrapper {
-        "sudo" => matches!(
-            word,
-            "-u" | "-g" | "-h" | "-p" | "-C" | "-D" | "-R" | "-T" | "-U" | "-r" | "-t"
+    // Short options that take a value, and the long forms that take one as a
+    // separate word. Short options can be bundled (`-Eu root`); a value can
+    // also be attached (`-uroot`), which is then a single word.
+    let (short, long): (&str, &[&str]) = match wrapper {
+        "sudo" => (
+            "ughpCDRTUrt",
+            &[
+                "--user",
+                "--group",
+                "--host",
+                "--prompt",
+                "--close-from",
+                "--chdir",
+                "--chroot",
+                "--command-timeout",
+                "--other-user",
+                "--role",
+                "--type",
+            ],
         ),
-        "env" => matches!(word, "-u" | "-C"),
-        "exec" => word == "-a",
-        _ => false,
+        "env" => ("uC", &["--unset", "--chdir"]),
+        "exec" => ("a", &[]),
+        _ => ("", &[]),
+    };
+    let valued = match word.strip_prefix('-') {
+        Some(_) if word.starts_with("--") => long.contains(&word),
+        Some(cluster) => cluster.find(|c| short.contains(c)) == cluster.len().checked_sub(1),
+        None => false,
     };
     let assignment = word.split_once('=').is_some_and(|(name, _)| {
         !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')

@@ -76,14 +76,48 @@ pub(crate) fn extract_local(page: &[u8]) -> Vec<String> {
     commands
 }
 
-/// The forms a word of text can take in page source.
-fn spellings(word: &str) -> [String; 3] {
-    let markup = word
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;");
-    let quoted = markup.replace('"', "&quot;").replace('\'', "&#39;");
-    [word.to_owned(), markup, quoted]
+/// One character reference at the start of `text`, and how many bytes it takes.
+fn reference(text: &str) -> Option<(char, usize)> {
+    let end = text.bytes().take(12).position(|b| b == b';')?;
+    let decoded = match &text[1..end] {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" => '\'',
+        "nbsp" => ' ',
+        name => {
+            let number = name.strip_prefix('#')?;
+            let code = match number.strip_prefix(['x', 'X']) {
+                Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+                None => number.parse().ok()?,
+            };
+            char::from_u32(code)?
+        }
+    };
+    Some((decoded, end + 1))
+}
+
+/// The page as a reader sees it, roughly: tags removed and character
+/// references decoded. A highlighted code block splits one word across
+/// several elements, so the source alone cannot back it.
+fn visible(page: &str) -> String {
+    let mut text = String::with_capacity(page.len());
+    let mut rest = page;
+    while let Some(c) = rest.chars().next() {
+        let tag = c == '<'
+            && rest[1..].starts_with(|n: char| n.is_ascii_alphabetic() || n == '/' || n == '!');
+        if let Some(end) = rest.find('>').filter(|_| tag) {
+            rest = &rest[end + 1..];
+        } else if let Some((decoded, len)) = reference(rest).filter(|_| c == '&') {
+            text.push(decoded);
+            rest = &rest[len..];
+        } else {
+            text.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    text
 }
 
 /// Whether the page the app itself fetched backs the whole command, so the
@@ -92,10 +126,14 @@ fn spellings(word: &str) -> [String; 3] {
 /// - every address appears in the page and ends where it ends there, because a
 ///   prefix of a longer address names a different host;
 /// - every other word appears in the page.
+///
+/// The page counts in two forms: its source, and the text a reader sees.
 fn grounded(command: &str, page: &str) -> bool {
     if command.matches("://").count() != command.matches("https://").count() {
         return false;
     }
+    let shown = visible(page);
+    let forms = [page, shown.as_str()];
     let ends = |rest: &str| {
         !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || "._~%/?#=+:@-".contains(c))
     };
@@ -104,13 +142,15 @@ fn grounded(command: &str, page: &str) -> bool {
             .split([' ', '"', '\'', ')', '<', '>', '|', ';', '&'])
             .next()
             .unwrap_or_default();
-        page.match_indices(address)
-            .any(|(at, found)| ends(&page[at + found.len()..]))
+        forms.iter().any(|form| {
+            form.match_indices(address)
+                .any(|(at, found)| ends(&form[at + found.len()..]))
+        })
     });
     addresses
         && command
             .split_ascii_whitespace()
-            .all(|word| spellings(word).iter().any(|form| page.contains(form)))
+            .all(|word| forms.iter().any(|form| form.contains(word)))
 }
 
 /// Candidate commands on a page, or `None` when the page could not be read.

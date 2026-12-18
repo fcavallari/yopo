@@ -133,6 +133,12 @@ fn wrapping_a_high_risk_command_keeps_it_high_risk() {
             // The same wrappers with their own options and settings.
             "sudo -E",
             "sudo -u root",
+            "sudo -uroot",
+            "sudo -Eu root",
+            "sudo --user root",
+            "sudo --user=root",
+            "env --unset X",
+            "env -u X",
             "sudo --",
             "env -i",
             "env X=1",

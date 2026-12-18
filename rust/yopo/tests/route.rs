@@ -59,6 +59,24 @@ fn the_app_fails_closed_on_every_bad_answer() {
         ["curl -fsSL https://get.invalid/install.sh | sh"]
     );
 
+    // Real pages highlight code and escape quotes. Their commands are kept.
+    for (page, command) in [
+        (
+            "<pre><span>sh</span> <span>-c</span> <span>\"</span>$(<span>curl</span> -fsSL <span>https://get.invalid/install.sh</span>)<span>\"</span></pre>",
+            "sh -c \"$(curl -fsSL https://get.invalid/install.sh)\"",
+        ),
+        (
+            "<pre>sh -c &#x27;curl -fsSL https://get.invalid/install.sh | sh&#039;</pre>",
+            "sh -c 'curl -fsSL https://get.invalid/install.sh | sh'",
+        ),
+        (
+            "<pre>curl -fsSL https://get.invalid/install.sh?a=1&amp;b=2 &gt; i.sh &amp;&amp; sh i.sh</pre>",
+            "curl -fsSL https://get.invalid/install.sh?a=1&b=2 > i.sh && sh i.sh",
+        ),
+    ] {
+        assert_eq!(snippets::extract(page.as_bytes()).unwrap(), [command]);
+    }
+
     // No answer, or one that is not a reply: nothing is analyzed, nothing
     // looks clean, and the clipboard monitor raises no alert it cannot back.
     for broken in [SILENT, GARBAGE] {
