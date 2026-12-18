@@ -269,7 +269,7 @@ pub(crate) enum Input {
 /// Parse here, or in the helper when the app installed a route to it. A route
 /// that fails or returns something the app cannot validate analyzes nothing.
 fn analyze(input: &str, input_kind: Input) -> Report {
-    if input.len() > LIMIT || input.trim().is_empty() || input.contains('\0') {
+    if unusable(input) {
         return Report {
             invalid: true,
             ..Default::default()
@@ -287,8 +287,13 @@ fn analyze(input: &str, input_kind: Input) -> Report {
         })
 }
 
+/// Checked by the app before it asks, and again by whichever process parses.
+fn unusable(input: &str) -> bool {
+    input.len() > LIMIT || input.trim().is_empty() || input.contains('\0')
+}
+
 pub(crate) fn analyze_local(input: &str, input_kind: Input) -> Report {
-    if input.len() > LIMIT || input.trim().is_empty() || input.contains('\0') {
+    if unusable(input) {
         return Report {
             invalid: true,
             ..Default::default()
@@ -353,17 +358,62 @@ fn literal(s: &str) -> Option<&str> {
 fn shell(name: &str) -> bool {
     matches!(name, "sh" | "bash" | "zsh" | "dash" | "ksh")
 }
-/// A command's name and arguments with `sudo`, `env`, `command`, `exec` and
-/// `nohup` prefixes skipped, so `curl … | sudo sh` still reads as a shell.
+/// Commands that run the command named after them.
+fn wrapper(name: &str) -> bool {
+    matches!(name, "sudo" | "env" | "command" | "exec" | "nohup")
+}
+/// How many words a wrapper's own setting takes up: one for an option or a
+/// `NAME=value` (`sudo -E`, `env X=1`), two for an option with a separate value
+/// (`sudo -u root`), none when the word is the command to run.
+fn wrapper_setting(wrapper: &str, word: &str) -> usize {
+    let valued = match wrapper {
+        "sudo" => matches!(
+            word,
+            "-u" | "-g" | "-h" | "-p" | "-C" | "-D" | "-R" | "-T" | "-U" | "-r" | "-t"
+        ),
+        "env" => matches!(word, "-u" | "-C"),
+        "exec" => word == "-a",
+        _ => false,
+    };
+    let assignment = word.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    });
+    match () {
+        _ if valued => 2,
+        _ if word.starts_with('-') || assignment => 1,
+        _ => 0,
+    }
+}
+/// A command's name and arguments with wrappers skipped, so `curl … | sudo sh`
+/// still reads as a shell.
 fn unwrapped<'t>(command: Node<'t>, source: &str) -> Option<(String, Vec<Node<'t>>)> {
     let mut cursor = command.walk();
-    let mut words = std::iter::once(command.child_by_field_name("name")?)
-        .chain(command.children_by_field_name("argument", &mut cursor));
-    for word in words.by_ref() {
-        let name = normalized_name(&source[word.byte_range()])?;
-        if !matches!(name.as_str(), "sudo" | "env" | "command" | "exec" | "nohup") {
-            return Some((name, words.collect()));
+    let words: Vec<_> = std::iter::once(command.child_by_field_name("name")?)
+        .chain(command.children_by_field_name("argument", &mut cursor))
+        .collect();
+    let name = |word: &Node| normalized_name(&source[word.byte_range()]);
+    if !wrapper(&name(&words[0])?) {
+        return Some((name(&words[0])?, words[1..].to_vec()));
+    }
+    // An option may take a value (`sudo -u root sh`), so which word the wrapper
+    // runs is not always knowable. Any shell after a wrapper counts as the
+    // command: that can only raise a verdict.
+    if let Some(at) = words
+        .iter()
+        .position(|word| name(word).is_some_and(|n| shell(&n)))
+    {
+        return Some((name(&words[at])?, words[at + 1..].to_vec()));
+    }
+    let (mut at, mut current) = (1, name(&words[0])?);
+    while let Some(word) = words.get(at) {
+        let skipped = wrapper_setting(&current, &source[word.byte_range()]);
+        if skipped == 0 {
+            current = name(word)?;
+            if !wrapper(&current) {
+                return Some((current, words[at + 1..].to_vec()));
+            }
         }
+        at += skipped.max(1);
     }
     None
 }
@@ -521,7 +571,18 @@ impl Scan {
         let mut resolved = String::new();
         let mut elevated = false;
         let mut disguised = false;
+        let mut value = false;
         for word in words.by_ref() {
+            if std::mem::take(&mut value) {
+                continue;
+            }
+            let setting = wrapper_setting(basename(&resolved), word);
+            if setting > 0 {
+                // A setting can change what the command does.
+                self.report.partial(line);
+                value = setting == 2;
+                continue;
+            }
             let Some(v) = command_name(word) else {
                 self.report.partial(line);
                 return;
@@ -542,7 +603,7 @@ impl Scan {
                 self.report
                     .add(line, 0, "sudo", "The command requests elevated privileges.");
             }
-            if !matches!(name, "sudo" | "env" | "command" | "exec" | "nohup") {
+            if !wrapper(name) {
                 break;
             }
         }

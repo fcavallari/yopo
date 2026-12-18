@@ -52,13 +52,18 @@ fn command(text: &str) -> bool {
         && (text.contains("curl ") || text.contains("wget "))
 }
 
-/// Run the HTML parser in this process. Only the helper and tests get here.
+/// The page as text when it is small enough, has no NUL and looks like markup.
+/// Checked by the app before it asks, and again by whichever process parses.
+fn readable(page: &[u8]) -> Option<&str> {
+    let text = std::str::from_utf8(page).ok()?;
+    (page.len() <= PAGE_LIMIT && !page.contains(&0) && text.trim_start().starts_with('<'))
+        .then_some(text)
+}
+
+/// Run the HTML parser in this process: the helper, and builds with no route.
 pub(crate) fn extract_local(page: &[u8]) -> Vec<String> {
     let mut commands = Vec::<String>::new();
-    if page.len() <= PAGE_LIMIT
-        && !page.contains(&0)
-        && std::str::from_utf8(page).is_ok_and(|s| s.trim_start().starts_with('<'))
-    {
+    if readable(page).is_some() {
         unsafe {
             static_snippets(
                 page.as_ptr(),
@@ -71,25 +76,47 @@ pub(crate) fn extract_local(page: &[u8]) -> Vec<String> {
     commands
 }
 
-/// Every HTTPS address in the command must appear, character for character, in
-/// the page the app itself fetched. The parser cannot introduce a destination.
+/// The forms a word of text can take in page source.
+fn spellings(word: &str) -> [String; 3] {
+    let markup = word
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let quoted = markup.replace('"', "&quot;").replace('\'', "&#39;");
+    [word.to_owned(), markup, quoted]
+}
+
+/// Whether the page the app itself fetched backs the whole command, so the
+/// parser cannot introduce a destination or a payload:
+/// - HTTPS is the only scheme;
+/// - every address appears in the page and ends where it ends there, because a
+///   prefix of a longer address names a different host;
+/// - every other word appears in the page.
 fn grounded(command: &str, page: &str) -> bool {
-    command.match_indices("https://").all(|(start, _)| {
+    if command.matches("://").count() != command.matches("https://").count() {
+        return false;
+    }
+    let ends = |rest: &str| {
+        !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || "._~%/?#=+:@-".contains(c))
+    };
+    let addresses = command.match_indices("https://").all(|(start, _)| {
         let address = command[start..]
             .split([' ', '"', '\'', ')', '<', '>', '|', ';', '&'])
             .next()
             .unwrap_or_default();
-        page.contains(address)
-    })
+        page.match_indices(address)
+            .any(|(at, found)| ends(&page[at + found.len()..]))
+    });
+    addresses
+        && command
+            .split_ascii_whitespace()
+            .all(|word| spellings(word).iter().any(|form| page.contains(form)))
 }
 
 /// Candidate commands on a page, or `None` when the page could not be read.
 /// The list is checked here whichever process parsed the page.
 pub fn extract(page: &[u8]) -> Option<Vec<String>> {
-    let text = std::str::from_utf8(page).ok()?;
-    if page.len() > PAGE_LIMIT || page.contains(&0) || !text.trim_start().starts_with('<') {
-        return None;
-    }
+    let text = readable(page)?;
     let found: Vec<String> = match super::route::current() {
         Some(route) => serde_json::from_slice(&route(super::route::SNIPPETS, page)?).ok()?,
         None => extract_local(page),

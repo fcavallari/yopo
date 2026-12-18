@@ -18,7 +18,7 @@ unsafe extern "C" fn handle(
     reply: *mut c_void,
 ) {
     let input = unsafe { std::slice::from_raw_parts(bytes, len) };
-    // A panic must not unwind into C. An empty reply makes the app fail closed.
+    // A panic becomes an empty reply, which the app reports as not analyzed.
     let answer =
         std::panic::catch_unwind(|| yopo_rs::route::serve(operation, input)).unwrap_or_default();
     unsafe { emit(answer.as_ptr(), answer.len(), reply) };

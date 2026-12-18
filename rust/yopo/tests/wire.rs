@@ -145,6 +145,24 @@ fn honest_reports_survive_the_boundary() {
 }
 
 #[test]
+fn truncated_previews_survive_the_round_trip() {
+    // Escaping the last character can run past the preview limit before the
+    // marker is added. The reply must still be accepted, whatever the overrun.
+    for pad in 0..12 {
+        for last in ["é", "\u{1f600}", "\u{10ffff}", "\t"] {
+            let sample = format!(
+                "curl -k https://get.invalid/{}{} | sh",
+                "a".repeat(pad),
+                last.repeat(1200)
+            );
+            let report = check(&sample);
+            assert_eq!(report.code(), 11);
+            assert_eq!(round_trip(&report, &sample).code(), 11, "{pad} {last:?}");
+        }
+    }
+}
+
+#[test]
 fn long_reports_keep_their_verdict() {
     // The finding limit is soft: a new identifier is still recorded after 64.
     let sample = format!("{}security dump-keychain", "rm a\n".repeat(64));
@@ -246,6 +264,22 @@ fn the_helper_cannot_choose_the_download_address() {
     // An address the user's text does not contain.
     let moved = edited(sample, |r| r["target"] = "https://evil.invalid/x".into()).unwrap();
     assert_eq!(moved.target(), None);
+    // A prefix of the user's address, which names a different host or file.
+    for prefix in ["https://get.inv", "https://get.invalid/install"] {
+        let cut = edited(sample, |r| r["target"] = prefix.into()).unwrap();
+        assert_eq!(cut.target(), None, "{prefix}");
+    }
+    // Quoting or a pipe after the address does not hide it.
+    for written in [
+        "curl -fsSL \"https://get.invalid/install.sh\"",
+        "curl -fsSL 'https://get.invalid/install.sh'|sh",
+    ] {
+        assert_eq!(
+            round_trip(&check(written), written).target(),
+            check(written).target(),
+            "{written}"
+        );
+    }
     // An address outside the narrow URL grammar, even when the text contains it.
     let odd = "curl -fsSL https://get.invalid:8443/install.sh";
     let forced = edited(odd, |r| {

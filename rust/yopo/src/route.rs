@@ -7,6 +7,9 @@ use std::sync::OnceLock;
 /// Send one operation with its input and return the raw reply, or nothing.
 pub type Route = fn(operation: i32, input: &[u8]) -> Option<Vec<u8>>;
 
+const SHELL: i32 = 1;
+const APPLESCRIPT: i32 = 2;
+const INSTALLER: i32 = 3;
 /// Extract candidate commands from a fetched page.
 pub const SNIPPETS: i32 = 4;
 
@@ -23,9 +26,9 @@ pub(crate) fn current() -> Option<Route> {
 
 pub(crate) fn operation(kind: Input) -> i32 {
     match kind {
-        Input::Shell => 1,
-        Input::AppleScript => 2,
-        Input::Installer => 3,
+        Input::Shell => SHELL,
+        Input::AppleScript => APPLESCRIPT,
+        Input::Installer => INSTALLER,
     }
 }
 
@@ -36,9 +39,9 @@ pub fn serve(operation: i32, input: &[u8]) -> Vec<u8> {
         return serde_json::to_vec(&super::snippets::extract_local(input)).unwrap_or_default();
     }
     let kind = match operation {
-        1 => Input::Shell,
-        2 => Input::AppleScript,
-        3 => Input::Installer,
+        SHELL => Input::Shell,
+        APPLESCRIPT => Input::AppleScript,
+        INSTALLER => Input::Installer,
         _ => return Vec::new(),
     };
     match std::str::from_utf8(input) {

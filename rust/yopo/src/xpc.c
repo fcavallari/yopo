@@ -58,6 +58,23 @@ static void abandon(xpc_connection_t failed) {
     os_unfair_lock_unlock(&connection_lock);
 }
 
+// One request's state. The caller and the reply block each hold it, because
+// the block can run after the caller has given up waiting.
+struct pending {
+    dispatch_semaphore_t done;
+    os_unfair_lock lock;
+    xpc_object_t answer;
+    bool abandoned;
+    atomic_int owners;
+};
+
+static void disown(struct pending *wait) {
+    if (atomic_fetch_sub(&wait->owners, 1) != 1) return;
+    if (wait->answer) xpc_release(wait->answer);
+    dispatch_release(wait->done);
+    free(wait);
+}
+
 // Send one operation and hand the reply bytes to `receive` on the calling
 // thread. Returns false when the helper is missing, slow, or replies badly.
 bool yopo_parser_request(int32_t op, const uint8_t *bytes, size_t len, yopo_receive receive, void *out) {
@@ -66,16 +83,34 @@ bool yopo_parser_request(int32_t op, const uint8_t *bytes, size_t len, yopo_rece
     xpc_object_t message = xpc_dictionary_create(NULL, NULL, 0);
     xpc_dictionary_set_int64(message, "op", op);
     xpc_dictionary_set_data(message, "d", bytes, len);
-    dispatch_semaphore_t done = dispatch_semaphore_create(0);
-    __block xpc_object_t answer = NULL;
+    struct pending *wait = calloc(1, sizeof *wait);
+    if (!wait) {
+        xpc_release(message);
+        xpc_release(peer);
+        return false;
+    }
+    wait->done = dispatch_semaphore_create(0);
+    wait->lock = OS_UNFAIR_LOCK_INIT;
+    atomic_init(&wait->owners, 2);
     xpc_connection_send_message_with_reply(peer, message,
         dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(xpc_object_t reply) {
-            if (xpc_get_type(reply) == XPC_TYPE_DICTIONARY) answer = xpc_retain(reply);
-            dispatch_semaphore_signal(done);
+            os_unfair_lock_lock(&wait->lock);
+            if (!wait->abandoned && xpc_get_type(reply) == XPC_TYPE_DICTIONARY) wait->answer = xpc_retain(reply);
+            os_unfair_lock_unlock(&wait->lock);
+            dispatch_semaphore_signal(wait->done);
+            disown(wait);
         });
     xpc_release(message);
+    dispatch_semaphore_wait(wait->done, dispatch_time(DISPATCH_TIME_NOW, REPLY_SECONDS * NSEC_PER_SEC));
+    // From here a late reply is dropped by the block, not stored.
+    os_unfair_lock_lock(&wait->lock);
+    wait->abandoned = true;
+    xpc_object_t answer = wait->answer;
+    wait->answer = NULL;
+    os_unfair_lock_unlock(&wait->lock);
+    disown(wait);
     bool success = false;
-    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, REPLY_SECONDS * NSEC_PER_SEC)) == 0 && answer) {
+    if (answer) {
         size_t size = 0;
         const void *data = xpc_dictionary_get_data(answer, "d", &size);
         if (data && size && size <= REPLY_LIMIT) {
@@ -86,7 +121,6 @@ bool yopo_parser_request(int32_t op, const uint8_t *bytes, size_t len, yopo_rece
     }
     if (!success) abandon(peer);
     xpc_release(peer);
-    dispatch_release(done);
     return success;
 }
 
@@ -99,13 +133,17 @@ static void attach(const uint8_t *bytes, size_t len, void *reply) {
     xpc_dictionary_set_data((xpc_object_t)reply, "d", bytes, len);
 }
 
-static void peer(xpc_connection_t incoming) {
+static void accept_peer(xpc_connection_t incoming) {
     xpc_connection_set_event_handler(incoming, ^(xpc_object_t event) {
         if (xpc_get_type(event) != XPC_TYPE_DICTIONARY) return;
         size_t len = 0;
         const void *bytes = xpc_dictionary_get_data(event, "d", &len);
         xpc_object_t reply = xpc_dictionary_create_reply(event);
-        if (!reply || !bytes || len > REQUEST_LIMIT) return;
+        if (!reply) return;
+        if (!bytes || len > REQUEST_LIMIT) {
+            xpc_release(reply);
+            return;
+        }
         // A request that outlives its budget takes the whole helper down. The
         // app then reports the sample as not analyzed.
         uint_fast64_t started = atomic_fetch_add(&generation, 1) + 1;
@@ -146,5 +184,5 @@ void yopo_parser_serve(yopo_handler serve) {
     if (sandbox_check(getpid(), NULL, 0) != 1) _exit(4);
     handler = serve;
     yopo_memory_ceiling(MEMORY_LIMIT);
-    xpc_main(peer);
+    xpc_main(accept_peer);
 }

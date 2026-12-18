@@ -15,6 +15,11 @@ package_version=$(cargo pkgid | sed 's/.*#//; s/^.*@//')
     echo "Cargo and Info.plist versions differ: $package_version / $version" >&2
     exit 1
 }
+helper_version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' parser-Info.plist)
+[ "$version" = "$helper_version" ] || {
+    echo "App and parser helper versions differ: $version / $helper_version" >&2
+    exit 1
+}
 [ "$(uname -m)" = arm64 ] || {
     echo "This release script currently packages Apple Silicon only." >&2
     exit 1

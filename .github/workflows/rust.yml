@@ -51,7 +51,9 @@ jobs:
         with:
           persist-credentials: false
       - name: Install cargo-audit and cargo-deny
-        run: cargo install --locked cargo-audit cargo-deny
+        run: |
+          cargo install --locked cargo-audit --version 0.23.0
+          cargo install --locked cargo-deny --version 0.22.3
       - name: RustSec advisories
         run: cargo audit --file Cargo.lock
       - name: Licenses, sources and duplicates
@@ -72,9 +74,9 @@ jobs:
       - name: Install nightly and cargo-fuzz
         run: |
           rustup toolchain install nightly --profile minimal
-          cargo install --locked cargo-fuzz
+          cargo install --locked cargo-fuzz --version 0.13.2
       - name: Run each target briefly
         run: |
-          for target in shell applescript installer reply page; do
+          for target in $(cargo +nightly fuzz list); do
             cargo +nightly fuzz run "$target" -- -max_total_time=45 -max_len=4096
           done

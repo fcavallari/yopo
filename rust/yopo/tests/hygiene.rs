@@ -52,7 +52,20 @@ const REVIEWED: &[(&str, &[(&str, usize)])] = &[
     ("openFile", &[]),
     ("launchApplication", &[]),
     ("process::Command", &[]),
+    ("Command::new", &[]),
+    ("execl", &[]),
+    ("LSOpen", &[]),
+    ("NSUserScriptTask", &[]),
+    ("NSUserUnixTask", &[]),
+    ("NSUserAppleScriptTask", &[]),
+    ("openApplication", &[]),
     ("dlopen(", &[]),
+    // Sockets of our own: never. The network goes through libcurl only.
+    ("TcpStream", &[]),
+    ("UdpSocket", &[]),
+    ("socket(", &[]),
+    // Other processes: the one connection to the bundled parser helper.
+    ("xpc_connection_create", &[("xpc.c", 1)]),
     ("WKWebView", &[]),
     // Logs: never.
     ("NSLog(", &[]),

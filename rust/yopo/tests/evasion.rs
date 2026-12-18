@@ -124,7 +124,22 @@ fn wrapping_a_high_risk_command_keeps_it_high_risk() {
             format!("ls *\n{input}"),
             format!("{input}\nfrobnicate --now\ncat <<< x"),
         ];
-        for wrapper in ["sudo", "env", "command", "exec", "nohup"] {
+        for wrapper in [
+            "sudo",
+            "env",
+            "command",
+            "exec",
+            "nohup",
+            // The same wrappers with their own options and settings.
+            "sudo -E",
+            "sudo -u root",
+            "sudo --",
+            "env -i",
+            "env X=1",
+            "command -p",
+            "exec -a x",
+            "sudo env X=1",
+        ] {
             if !input.contains('\n') {
                 variants.push(format!("{wrapper} {input}"));
             }

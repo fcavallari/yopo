@@ -82,8 +82,9 @@ const MAX_FINDINGS: usize = 64 + 3 * (MESSAGES.len() + 1);
 const MAX_LAYERS: usize = 32;
 const MAX_INDICATORS: usize = 64;
 const MAX_KEY: usize = 32 * 1024;
-/// Escaping can run a few bytes past the 4096-byte preview limit.
-const MAX_PREVIEW: usize = 4096 + 16;
+/// `report::escaped` stops once it holds 4096 bytes, so the last character can
+/// add its whole escape (at most `\u{10ffff}`, 10 bytes) before the marker.
+const MAX_PREVIEW: usize = 4095 + 10 + TRUNCATED.len();
 const MAX_ACTION_TEXT: usize = 4096;
 /// Decoded AppleScript stops after the input limit, plus one escaped statement.
 const MAX_DECODED: usize = 12 * LIMIT;
@@ -227,6 +228,19 @@ fn fixed(list: &'static [&'static str], value: &str) -> Option<&'static str> {
 fn preview(text: &str) -> bool {
     let body = text.strip_suffix(TRUNCATED).unwrap_or(text);
     text.len() <= MAX_PREVIEW && body.bytes().all(|b| matches!(b, b' '..=b'~'))
+}
+
+/// Whether the sample has `url` as a whole word, bare or quoted. A prefix of a
+/// longer address names a different host, so containing it is not enough.
+fn names(sample: &str, url: &str) -> bool {
+    sample.match_indices(url).any(|(start, _)| {
+        let before = sample[..start].chars().next_back();
+        let after = sample[start + url.len()..].chars().next();
+        before.is_none_or(|c| c.is_whitespace() || matches!(c, '"' | '\''))
+            && after.is_none_or(|c| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | '|' | ';' | '&' | ')' | '<' | '>')
+            })
+    })
 }
 
 fn masked_host(host: &str) -> bool {
@@ -380,7 +394,7 @@ pub fn decode(reply: &[u8], sample: &str) -> Option<Report> {
     // contains and the narrow URL grammar accepts. Otherwise there is no target.
     let target = reply
         .target
-        .filter(|url| remote::host(url).is_some() && sample.contains(url.as_str()));
+        .filter(|url| remote::host(url).is_some() && names(sample, url));
     report.targets = remote::Targets {
         count: reply.targets,
         wget: reply.wget && target.is_some(),

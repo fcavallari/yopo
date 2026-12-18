@@ -133,7 +133,9 @@ mod tests {
 
     #[test]
     fn nesting_is_bounded() {
-        // xmlNodeGetContent and the walker both recurse per level of nesting.
+        // The system libxml2 already refuses a tree this deep, so this passes
+        // without the walker's own depth cap. It pins the outcome for the
+        // page, whichever layer stops it.
         let deep = format!(
             "{}<pre>curl https://x.invalid/ | sh</pre>",
             "<div>".repeat(100_000)

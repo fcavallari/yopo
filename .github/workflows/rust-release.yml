@@ -8,14 +8,15 @@ on:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
 
 defaults:
   run:
     working-directory: rust/yopo
 
 jobs:
-  release:
+  # Everything that runs downloaded code happens here, with a read-only token.
+  build:
     runs-on: macos-15
     timeout-minutes: 45
     steps:
@@ -30,13 +31,39 @@ jobs:
             exit 1
           }
       - name: Install cargo-audit and cargo-deny
-        run: cargo install --locked cargo-audit cargo-deny
+        run: |
+          cargo install --locked cargo-audit --version 0.23.0
+          cargo install --locked cargo-deny --version 0.22.3
       - name: Build the release ZIP
         run: sh build-release.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release
+          path: |
+            rust/yopo/target/release/Yopo-*-macos-arm64.zip
+            rust/yopo/target/release/Yopo-*-macos-arm64.zip.sha256
+          if-no-files-found: error
+
+  # Only this job can write to the repository, and it runs nothing it built.
+  publish:
+    needs: build
+    runs-on: macos-15
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release
+          path: release
       - name: Attach the ZIP and checksum
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 ||
             gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" --notes ""
-          gh release upload "$GITHUB_REF_NAME" target/release/Yopo-*-macos-arm64.zip target/release/Yopo-*-macos-arm64.zip.sha256 --clobber
+          gh release upload "$GITHUB_REF_NAME" release/Yopo-*-macos-arm64.zip release/Yopo-*-macos-arm64.zip.sha256 --clobber

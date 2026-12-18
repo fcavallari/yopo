@@ -6,7 +6,7 @@ To report a vulnerability, use GitHub's private vulnerability reporting on this 
 
 ## What Yopo will not do
 
-- **Run the sample.** No process is started, no script is evaluated, no link is opened. `rust/yopo/tests/hygiene.rs` fails the build if a call that could do any of these appears in the app's source.
+- **Run the sample.** No process is started, no script is evaluated, no link is opened. `rust/yopo/tests/hygiene.rs` fails the tests if one of the calls it lists for doing these appears in the app's source. The list covers the usual ways and cannot be complete.
 - **Download without asking.** The first check is offline. A download happens only after you confirm the exact address in a dialog.
 - **Share your text.** Exports and Slack reports contain the verdict, fixed finding text, counts and a hash. They never contain the sample, previews, paths or addresses.
 
@@ -31,7 +31,8 @@ The app treats the helper as if an attacker controlled it. It rebuilds each repo
 - Finding text must match a fixed table compiled into the app.
 - Positions must fall inside the text you gave Yopo.
 - The address offered for inspection must appear in your own text and pass Yopo's narrow URL rules.
-- A command found on a page is dropped unless every address in it appears on the page the app itself downloaded.
+- The address offered for inspection must be a whole word of your text, not part of a longer address.
+- A command found on a page is dropped unless every word of it, and every address in full, appears on the page the app itself downloaded. Only HTTPS addresses are accepted.
 
 If the helper is missing, slow, or sends anything else, the result is "Not analyzed" (exit code 2), and the clipboard monitor raises no alert. Yopo does not fall back to parsing in the app.
 
@@ -41,7 +42,7 @@ A release build that is not running inside an enforced sandbox refuses to analyz
 
 These are the things the design does not protect against.
 
-- **A compromised helper can change a verdict.** It cannot inject text into what you share or pick where the app connects, but it can report fewer findings than it should. The attack would have to exploit a parser with the same sample it wants cleared.
+- **A compromised helper can change a verdict.** It cannot inject text into what you share or pick where the app connects, but it can report fewer findings than it should. The helper is not restarted between checks, so once one input has compromised it, it can under-report every later check, and every page it reads, until you quit Yopo.
 - **The helper can ask macOS to open a link.** App Sandbox lets any sandboxed process ask LaunchServices to open a URL in your browser, and no entitlement removes that. A compromised helper has no sockets, but it could try this. Whether the request succeeds from the signed helper has not been tested.
 - **The helper may be able to read the clipboard.** App Sandbox does not block pasteboard reads. Yopo makes no claim of clipboard isolation.
 - **Whether the helper can reach the Slack webhook in the Keychain has not been established.** With ad hoc signing the two processes have different identities, which should keep the item apart; this was not verified.
