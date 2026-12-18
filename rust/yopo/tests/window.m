@@ -48,6 +48,8 @@ static void checkInstallerPreview(NSString *fixture) {
     NSPopUpButton *picker=[workspace valueForKey:@"picker"];
     NSTextView *reader=[workspace valueForKey:@"reader"];
     NSTextView *field=[workspace valueForKey:@"editor"];
+    NSEvent *contextEvent=[NSEvent mouseEventWithType:NSEventTypeRightMouseDown location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:0 context:nil eventNumber:0 clickCount:1 pressure:0];
+    assert([field menuForEvent:contextEvent]==nil);
     NSButton *inspect=[workspace valueForKey:@"inspect"];
     NSDictionary *preview=@{
         @"steps":@[@{@"category":@"Local command",@"message":@"Download",@"line":@1,@"severity":@"Information"}],
@@ -190,6 +192,14 @@ int main(void) {
             NSTextView *report=[workspace valueForKey:@"reader"];
             assert(error && [report.string containsString:@"Selection not checked"]);
             assert(!workspace.sample.length && !workspace.slackReport && !workspace.pendingAction);
+            [emptySelection clearContents];
+            NSMutableString *oversized=[NSMutableString string];
+            for (NSUInteger i=0; i<131073; i++) [oversized appendString:@"é"];
+            [emptySelection setString:oversized forType:NSPasteboardTypeString];
+            [emptySelection setString:@"https://example.invalid/" forType:NSPasteboardTypeURL];
+            error=nil;
+            [workspace checkSelection:emptySelection userData:nil error:&error];
+            assert(error && !workspace.pendingAction && !workspace.sample.length);
             [emptySelection clearContents];
             [emptySelection setString:@"file:///tmp/local" forType:NSPasteboardTypeURL];
             error=nil;
@@ -346,6 +356,14 @@ int main(void) {
         assert(!confirm_inspection("https://get.invalid/script"));
         schedule(^{[NSApp stopModalWithCode:NSAlertSecondButtonReturn];});
         assert(confirm_inspection("https://get.invalid/script"));
+        // The caller compares this value across the dialog. A sample that
+        // changes while the dialog is open must change it.
+        uint64_t asked=workspace_revision();
+        schedule(^{
+            workspace.revision++;
+            [NSApp stopModalWithCode:NSAlertSecondButtonReturn];
+        });
+        assert(confirm_inspection("https://get.invalid/script") && workspace_revision()!=asked);
         uint64_t revision=workspace_begin_inspection();
         assert(workspace.inspecting && ![[workspace valueForKey:@"share"] isEnabled]);
         schedule(^{

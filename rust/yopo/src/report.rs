@@ -2,6 +2,33 @@ use super::{Finding, Report};
 use serde_json::{Value, json};
 use std::fmt::Write;
 
+pub(super) const PREVIEW_LIMIT: usize = 4096;
+pub(super) const LAYER_LIMIT: usize = 32;
+pub(super) const INDICATOR_LIMIT: usize = 64;
+pub(super) const DECODED_LIMIT: usize = 12 * super::LIMIT;
+
+pub(super) fn safe_decoded(text: &str) -> String {
+    let mut visible = String::with_capacity(text.len());
+    for c in text.chars() {
+        let escaped = c != '\n' && c != '\t' && (super::invisible(c) || c == '\r');
+        let len = if escaped {
+            c.escape_unicode().count()
+        } else {
+            c.len_utf8()
+        };
+        if visible.len().saturating_add(len) > DECODED_LIMIT - "[truncated]".len() {
+            visible.push_str("[truncated]");
+            break;
+        }
+        if escaped {
+            visible.extend(c.escape_unicode());
+        } else {
+            visible.push(c);
+        }
+    }
+    visible
+}
+
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub(super) struct Position {
     pub layer: usize,
@@ -15,10 +42,10 @@ pub(super) struct Preview {
     pub text: String,
 }
 pub(super) struct Indicator {
-    kind: &'static str,
-    value: String,
-    line: usize,
-    position: Position,
+    pub kind: &'static str,
+    pub value: String,
+    pub line: usize,
+    pub position: Position,
 }
 #[derive(Default)]
 pub(super) struct Evidence {
@@ -61,7 +88,7 @@ impl Finding {
 pub fn escaped(source: &str) -> String {
     let mut text = String::new();
     for c in source.chars() {
-        if text.len() >= 4096 {
+        if text.len() >= PREVIEW_LIMIT {
             text.push_str("… [truncated]");
             break;
         }
@@ -75,7 +102,7 @@ pub fn escaped(source: &str) -> String {
 }
 impl Evidence {
     fn record(&mut self, kind: &'static str, value: String, line: usize) {
-        if self.indicators.len() >= 64 {
+        if self.indicators.len() >= INDICATOR_LIMIT {
             self.truncated = true;
             return;
         }
@@ -139,7 +166,13 @@ impl Report {
     pub fn coverage(&self) -> &'static str {
         if self.invalid {
             "Not analyzed"
-        } else if self.findings.iter().any(|f| f.id == "partial") || self.evidence.truncated {
+        } else if self
+            .findings
+            .iter()
+            // Hidden characters mean the text shown is not the text analyzed.
+            .any(|f| matches!(f.id, "partial" | "invisible"))
+            || self.evidence.truncated
+        {
             "Partial"
         } else if self.is_url()
             || self

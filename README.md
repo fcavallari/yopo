@@ -20,7 +20,9 @@ To find commands on a website, analyze its URL and choose [Discover commands…]
 
 To check highlighted text, enable [Select to Check](rust/yopo/README.md#select-to-check) in the Yopo menu. In a compatible app, select text and press **⌥⌘Y** (Option–Command–Y). No copy or background selection monitoring is required.
 
-By default, Yopo reads the clipboard only on request. The CLI accepts `--clipboard` for a single read.
+By default, Yopo reads the clipboard only on request. The CLI accepts `--clipboard` for a single read, or `--stdin` to read standard input instead.
+
+Yopo parses untrusted text in a separate helper process that has no network access. [SECURITY.md](SECURITY.md) explains what that protects and where it stops.
 
 ### Optional Clipboard Monitor
 

@@ -17,6 +17,7 @@ extern int yopo_monitor_classify(const unsigned char *,size_t);
 @property(nonatomic,copy) void (^quitApp)(void);
 @property(nonatomic,copy) BOOL (^hasDraft)(void);
 @property(nonatomic,copy) NSUInteger (^revision)(void);
+@property(nonatomic,copy) BOOL (^busy)(void);
 @property(nonatomic,copy) void (^loadEditor)(NSString *,BOOL);
 - (instancetype)initWithSession:(YopoSession *)session notifications:(YopoNotifications *)notifications;
 - (void)showMenu:(NSView *)view;
@@ -66,6 +67,7 @@ extern int yopo_monitor_classify(const unsigned char *,size_t);
     [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:self];
 }
 - (NSString *)status {
+    if (_session.risk==YopoUnavailable) return @"Not analyzed";
     if (_session.risk) return [self high]?@"High risk":@"Suspicious";
     return @[@"Off",@"Access needed",@"Waiting for test copy",@"Monitoring",@"Paused"][_session.state];
 }
@@ -116,6 +118,7 @@ extern int yopo_monitor_classify(const unsigned char *,size_t);
     [self add:@"Quit Yopo" to:menu action:@selector(quit:)];
 }
 - (NSString *)reason {
+    if (_session.risk==YopoUnavailable) return @"Yopo could not check the copied text.";
     return _session.risk==YopoDownload?@"A copied command may run downloaded code.":
         (yopoIsScript(_session.risk)?@"Copied AppleScript may be unsafe.":@"A copied shell command may be unsafe.");
 }
@@ -263,6 +266,9 @@ extern int yopo_monitor_classify(const unsigned char *,size_t);
     [self message:@"This copy is no longer available." detail:@"Paste the text you want to check into Yopo manually."];
 }
 - (void)review:(NSString *)identifier {
+    // An open dialog or a running inspection belongs to the sample on screen.
+    // Leave the alert in place so Review works once that has finished.
+    if (NSApp.modalWindow || (_busy && _busy())) return;
     if ([_shown isEqual:identifier]) [self clearPopup];
     [self open:nil];
     if (![_session valid:identifier]) { [self expired]; return; }

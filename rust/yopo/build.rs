@@ -32,6 +32,11 @@ fn main() {
         ))
         .file("src/static_html.c")
         .compile("static_html");
+    // Its own archive, so the parser helper can link it without the AppKit code.
+    println!("cargo:rerun-if-changed=src/xpc.c");
+    cc::Build::new().file("src/xpc.c").compile("yopo_xpc");
+    // The helper must not load the network or UI libraries the app needs.
+    println!("cargo:rustc-link-arg-bin=parser=-Wl,-dead_strip_dylibs");
     cc::Build::new()
         .file("src/macos.m")
         .flag("-fobjc-arc")

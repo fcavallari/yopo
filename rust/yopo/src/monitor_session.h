@@ -8,7 +8,7 @@ typedef NS_ENUM(NSInteger, YopoState) {
 };
 typedef NS_ENUM(NSInteger, YopoAccess) { YopoAsk, YopoAllowed, YopoDenied };
 typedef NS_ENUM(int, YopoRisk) {
-    YopoSilent, YopoSuspiciousShell, YopoHighShell, YopoDownload, YopoSuspiciousScript, YopoHighScript
+    YopoSilent, YopoSuspiciousShell, YopoHighShell, YopoDownload, YopoSuspiciousScript, YopoHighScript, YopoUnavailable
 };
 static BOOL yopoIsScript(YopoRisk risk) {
     return risk==YopoSuspiciousScript || risk==YopoHighScript;
@@ -222,7 +222,7 @@ static BOOL yopoEligible(NSArray<NSPasteboardType> *types) {
                     return;
                 }
                 if (access(source())!=YopoAllowed) { [current transition:YopoNeedsAccess]; return; }
-                if (risk<=YopoSilent || risk>YopoHighScript || source().changeCount!=generation) return;
+                if (risk<=YopoSilent || risk>YopoUnavailable || source().changeCount!=generation) return;
                 current->_risk=risk;
                 current->_alertID=NSUUID.UUID.UUIDString;
                 current->_deadline=current.now()+60;

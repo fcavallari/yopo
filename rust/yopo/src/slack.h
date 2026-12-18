@@ -89,6 +89,7 @@ static BOOL postSlack(NSString *url, NSData *payload) {
     BOOL success = NO;
     if (!handle || !headers) goto done;
 #define OPT(k,v) if (curl_easy_setopt(handle,k,v) != CURLE_OK) goto done
+    OPT(CURLOPT_PROTOCOLS_STR,"https");
     OPT(CURLOPT_URL,url.UTF8String);
     OPT(CURLOPT_PROXY,"");
     OPT(CURLOPT_FOLLOWLOCATION,0L);

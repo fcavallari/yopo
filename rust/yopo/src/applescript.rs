@@ -425,7 +425,7 @@ impl Scan {
             self.report.partial(origin.unwrap_or(1))
         }
         if origin.is_none() {
-            self.report.decoded = Some(decoded);
+            self.report.decoded = Some(super::report::safe_decoded(&decoded));
         }
     }
 }

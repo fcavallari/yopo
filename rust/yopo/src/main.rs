@@ -8,6 +8,7 @@ unsafe extern "C" {
     fn read_clipboard(receive: Receive, out: *mut std::ffi::c_void, fixture: bool) -> bool;
     fn workspace_next(receive: Receive, out: *mut std::ffi::c_void) -> i32;
     fn workspace_exit_code() -> i32;
+    fn workspace_revision() -> u64;
     fn workspace_begin_inspection() -> u64;
     fn workspace_finish_inspection(
         revision: u64,
@@ -55,7 +56,7 @@ fn run(mode: Mode, read: impl FnOnce(&mut Vec<u8>) -> bool) -> i32 {
     match mode {
         Mode::Usage | Mode::Help => {
             eprintln!(
-                "yopo-rs               Open a window to drop an HTTPS link or analyze a command.\nyopo-rs --clipboard   Read one URL or command from the clipboard.\n  --details           Show decoded text, which may contain secrets.\n  --json, --markdown  Write a redacted report to stdout.\n  --inspect           Prompt before downloading over HTTPS in the sandbox.\nThe initial check runs offline. Yopo never executes the command."
+                "yopo-rs               Open a window to drop an HTTPS link or analyze a command.\nyopo-rs --clipboard   Read one URL or command from the clipboard.\nyopo-rs --stdin       Read it from standard input instead. Takes the same options.\n  --details          Show decoded text, which may contain secrets.\n  --json, --markdown  Write a redacted report to stdout.\n  --inspect           Prompt before downloading over HTTPS in the sandbox.\nThe initial check runs offline. Yopo never executes the command."
             );
             if matches!(mode, Mode::Help) {
                 eprintln!(
@@ -72,7 +73,7 @@ fn run(mode: Mode, read: impl FnOnce(&mut Vec<u8>) -> bool) -> i32 {
         Mode::Clipboard(_) | Mode::Inspect | Mode::Json | Mode::Markdown => {
             if !read(&mut bytes) {
                 eprintln!(
-                    "Could not read text from the clipboard. Run yopo-rs without arguments to drop a link or paste text."
+                    "Could not read text. Provide up to 256 KiB, or run yopo-rs without arguments to drop a link or paste text."
                 );
                 return 2;
             }
@@ -196,6 +197,11 @@ fn present(report: &yopo_rs::Report, inspection: Option<(u64, &inspection::Inspe
     }
 }
 
+// Distinguish a stale dialog from a cancellation for the current sample.
+fn current_approval<T>(asked: u64, current: u64, approval: Option<T>) -> Option<Option<T>> {
+    (asked == current).then_some(approval)
+}
+
 fn workspace() -> i32 {
     let mut current: Option<std::sync::Arc<yopo_rs::Report>> = None;
     loop {
@@ -217,9 +223,15 @@ fn workspace() -> i32 {
                 let Some(report) = current.as_ref() else {
                     continue;
                 };
+                // The dialog confirms the sample on screen when it opened. If
+                // the sample changed meanwhile, the answer is for another one.
+                let asked = unsafe { workspace_revision() };
                 let Some(page) = inspection::approve_page(report) else {
                     continue;
                 };
+                if unsafe { workspace_revision() } != asked {
+                    continue;
+                }
                 let revision = unsafe { workspace_begin_inspection() };
                 std::thread::spawn(move || {
                     let result = CString::new(page.discover().to_string()).unwrap();
@@ -235,7 +247,14 @@ fn workspace() -> i32 {
             }
             2 => {
                 if let Some(report) = current.as_ref() {
-                    let Some(request) = inspection::approve(report) else {
+                    let asked = unsafe { workspace_revision() };
+                    let approval = inspection::approve(report);
+                    let Some(approval) =
+                        current_approval(asked, unsafe { workspace_revision() }, approval)
+                    else {
+                        continue;
+                    };
+                    let Some(request) = approval else {
                         let (text, view, code) = workspace_payload(report, None);
                         let message = CString::new(format!(
                             "Inspection canceled. Remote content is unchecked.\n{text}"
@@ -257,16 +276,98 @@ fn workspace() -> i32 {
         }
     }
 }
+/// Ask the bundled parser helper to run one operation. `None` when it is
+/// missing, too slow, or its reply is empty.
+fn helper(operation: i32, input: &[u8]) -> Option<Vec<u8>> {
+    type Reply = unsafe extern "C" fn(*const u8, usize, *mut std::ffi::c_void);
+    unsafe extern "C" {
+        fn yopo_parser_request(
+            operation: i32,
+            bytes: *const u8,
+            len: usize,
+            receive: Reply,
+            out: *mut std::ffi::c_void,
+        ) -> bool;
+    }
+    // Called synchronously while the reply and the Vec are both live.
+    unsafe extern "C" fn keep(data: *const u8, len: usize, out: *mut std::ffi::c_void) {
+        unsafe {
+            (*out.cast::<Vec<u8>>()).extend_from_slice(std::slice::from_raw_parts(data, len));
+        }
+    }
+    let mut reply = Vec::<u8>::new();
+    unsafe {
+        yopo_parser_request(
+            operation,
+            input.as_ptr(),
+            input.len(),
+            keep,
+            std::ptr::from_mut(&mut reply).cast(),
+        )
+    }
+    .then_some(reply)
+}
+
+/// Read at most the input limit from standard input. Longer or empty input is refused.
+fn read_stdin(out: &mut Vec<u8>) -> bool {
+    use std::io::Read;
+    let read = std::io::stdin()
+        .lock()
+        .take(LIMIT as u64 + 1)
+        .read_to_end(out);
+    if read.is_err() || out.is_empty() || out.len() > LIMIT {
+        out.clear();
+        return false;
+    }
+    true
+}
+
 fn main() {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    std::process::exit(run(mode(&args), |out| unsafe {
-        read_clipboard(receive, std::ptr::from_mut(out).cast(), false)
+    let mut args: Vec<_> = std::env::args_os().skip(1).collect();
+    // `--stdin` takes the same options as `--clipboard` and differs only in the source.
+    let stdin = args.first().is_some_and(|arg| arg == "--stdin");
+    if stdin {
+        args[0] = "--clipboard".into();
+    }
+    let mode = mode(&args);
+    // A release build parses untrusted text only while the kernel confines it.
+    if !cfg!(debug_assertions)
+        && !matches!(mode, Mode::Help | Mode::Usage)
+        && !unsafe { inspection::sandbox_enforced() }
+    {
+        eprintln!(
+            "Not analyzed. This build is not running in App Sandbox. Open the signed Yopo app, or run the yopo-rs binary inside it."
+        );
+        std::process::exit(2);
+    }
+    // Release builds never run the C parsers in this process, which holds the
+    // network and the Slack webhook. Debug builds parse here so tests need no bundle.
+    if !cfg!(debug_assertions) {
+        yopo_rs::route::install(helper);
+    }
+    std::process::exit(run(mode, |out| {
+        if stdin {
+            read_stdin(out)
+        } else {
+            unsafe { read_clipboard(receive, std::ptr::from_mut(out).cast(), false) }
+        }
     }));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn confirmation_results_are_discarded_when_sample_changes() {
+        assert_eq!(current_approval(1, 2, Some("approved")), None);
+        assert_eq!(current_approval::<()>(1, 2, None), None);
+        assert_eq!(
+            current_approval(1, 1, Some("approved")),
+            Some(Some("approved"))
+        );
+        assert_eq!(current_approval::<()>(1, 1, None), Some(None));
+    }
+
     #[test]
     fn local_views_are_never_exported() {
         let report = check("curl https://get.invalid/private | sh");

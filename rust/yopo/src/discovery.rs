@@ -1,68 +1,13 @@
 //! Local-only, untrusted candidates. Never select a target or fetch it automatically.
 use serde_json::{Value, json};
-use std::ffi::c_void;
-
-pub const PAGE_LIMIT: usize = 2 * 1024 * 1024;
-const MAX_COMMANDS: usize = 12;
-
-unsafe extern "C" {
-    fn static_snippets(
-        input: *const u8,
-        length: i32,
-        receive: unsafe extern "C" fn(*const u8, usize, *mut c_void),
-        out: *mut c_void,
-    );
-}
-
-// Called synchronously with the parser's borrowed text. Keep the entire block
-// including any shell suffixes. Never turn a partial snippet into a command.
-unsafe extern "C" fn collect(ptr: *const u8, len: usize, out: *mut c_void) {
-    let commands = unsafe { &mut *out.cast::<Vec<String>>() };
-    if commands.len() >= MAX_COMMANDS || len > 4096 {
-        return;
-    }
-    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
-    if !bytes
-        .iter()
-        .all(|b| matches!(b, b' '..=b'~' | b'\n' | b'\t'))
-    {
-        return;
-    }
-    let text = std::str::from_utf8(bytes).unwrap().trim();
-    // Reject entire transcripts and multi-line blocks. Taking just the first
-    // line could conceal additional shell operations or a continuation.
-    if text.contains('\n') || text.ends_with('\\') {
-        return;
-    }
-    let text = text.strip_prefix("$ ").unwrap_or(text);
-    if !matches!(
-        text.split_ascii_whitespace().next(),
-        Some("curl" | "wget" | "bash" | "sh" | "zsh" | "/bin/bash" | "/bin/sh" | "sudo" | "env")
-    ) || !text.contains("https://")
-        || !(text.contains("curl ") || text.contains("wget "))
-        || commands.iter().any(|s| s == text)
-    {
-        return;
-    }
-    commands.push(text.to_owned());
-}
+#[cfg(test)]
+use yopo_rs::snippets::MAX_COMMANDS;
+pub use yopo_rs::snippets::PAGE_LIMIT;
 
 pub fn results(page: Option<&[u8]>) -> Value {
-    let mut commands = Vec::<String>::new();
-    let Some(bytes) = page
-        .filter(|b| b.len() <= PAGE_LIMIT && !b.contains(&0))
-        .filter(|b| std::str::from_utf8(b).is_ok_and(|s| s.trim_start().starts_with('<')))
-    else {
+    let Some(commands) = page.and_then(yopo_rs::snippets::extract) else {
         return json!({"candidates":[], "failed":true});
     };
-    unsafe {
-        static_snippets(
-            bytes.as_ptr(),
-            bytes.len() as i32,
-            collect,
-            std::ptr::from_mut(&mut commands).cast(),
-        );
-    }
     let candidates: Vec<_> = commands
         .into_iter()
         .map(|command| {
@@ -183,6 +128,29 @@ mod tests {
                 .unwrap()
                 .len(),
             MAX_COMMANDS
+        );
+    }
+
+    #[test]
+    fn nesting_is_bounded() {
+        // The system libxml2 already refuses a tree this deep, so this passes
+        // without the walker's own depth cap. It pins the outcome for the
+        // page, whichever layer stops it.
+        let deep = format!(
+            "{}<pre>curl https://x.invalid/ | sh</pre>",
+            "<div>".repeat(100_000)
+        );
+        assert_eq!(results(Some(deep.as_bytes()))["candidates"], json!([]));
+        let shallow = format!(
+            "{}<pre>curl https://x.invalid/ | sh</pre>",
+            "<div>".repeat(50)
+        );
+        assert_eq!(
+            results(Some(shallow.as_bytes()))["candidates"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
         );
     }
 

@@ -1,0 +1,68 @@
+# One shell construct per line that Yopo cannot follow. None may ever be
+# reported as "No warning signs found". A literal \n becomes a line break.
+echo $HOME
+echo ${IFS}
+echo ${HOME:-/tmp}
+echo `id`
+echo $(unknown)
+echo $((1+1))
+echo $'\x63\x75\x72\x6c'
+c\url --version
+"c"url --version
+ls *
+ls ~/.ssh/id_?sa
+echo {a,b}
+echo hi > /tmp/out
+echo hi >> ~/.zshrc
+cat < /etc/passwd
+cat <<EOF\nhello\nEOF
+cat <<< hello
+bash <(echo ls)
+ls 2>&1
+! ls
+(ls)
+{ ls; }
+f() { ls; }
+function f { ls; }
+if true; then ls; fi
+for i in 1 2; do ls; done
+while true; do ls; done
+until false; do ls; done
+case x in x) ls;; esac
+[[ -f /tmp/x ]]
+[ -f /tmp/x ]
+a=ls
+a=ls; $a
+export PATH=/tmp:$PATH
+alias ls=rm
+eval ls
+eval "$(echo ls)"
+source ./setup.sh
+. ./setup.sh
+./run.sh
+/tmp/run.sh
+frobnicate --now
+python3 -c 'import os'
+perl -e 'system("ls")'
+ruby -e 'puts 1'
+node -e 'console.log(1)'
+xargs sh
+find . -exec sh {} ;
+env X=1 ls
+sudo -u root ls
+time ls
+trap ls EXIT
+set -e
+unset HISTFILE
+printf '%s' hi | xxd -r -p
+echo hi | tee /tmp/out
+awk 'BEGIN{system("ls")}'
+sed -n 1p /etc/passwd
+ssh host ls
+nc -l 4444
+open /Applications/Calculator.app
+defaults write com.apple.finder AppleShowAllFiles true
+kill -9 1
+ls\necho $HOME
+ls ; ; ls
+ls "unterminated

@@ -76,6 +76,7 @@ static NSView *line(NSView *parent) {
 @property BOOL acceptsLinks;
 @end
 @implementation SourceEditor
+- (NSMenu *)menuForEvent:(NSEvent *)event { (void)event; return nil; }
 - (NSArray<NSPasteboardType> *)acceptableDragTypes {
     return [super.acceptableDragTypes arrayByAddingObject:NSPasteboardTypeURL];
 }
@@ -385,6 +386,7 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
     monitor.quitApp=^{ [weak cancel:nil]; };
     monitor.hasDraft=^BOOL{ return weak.sample.length>0; };
     monitor.revision=^NSUInteger{ return weak.revision; };
+    monitor.busy=^BOOL{ return weak.inspecting || weak.pendingAction; };
     monitor.loadEditor=^(NSString *text, BOOL script){
         Workspace *owner=weak;
         if (!owner) return;
@@ -573,16 +575,23 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
         [info runModal];
     }
 }
-- (void)selectionFailed:(NSString *)reason error:(NSString **)error {
+- (void)selectionFailed:(NSString *)reason error:(NSString **)error activate:(BOOL)activate {
     if (error) *error=reason;
     // The sender may not display the Services error. Keep existing work intact.
     if (editor.string.length || NSApp.modalWindow || self.inspecting || self.pendingAction) return;
     [self present:[@"Selection not checked\n" stringByAppendingString:reason] details:nil inspect:NO code:2];
-    [self openEditor];
+    if (activate) [self openEditor];
+    // Show the hint, but leave the keyboard with the app the user is in.
+    else if (!_window.miniaturized) [_window orderFrontRegardless];
+}
+- (void)selectionFailed:(NSString *)reason error:(NSString **)error {
+    [self selectionFailed:reason error:error activate:YES];
 }
 - (void)checkSelection:(NSPasteboard *)board userData:(NSString *)data error:(NSString **)error {
     if (selectionService.state!=NSControlStateValueOn) {
-        [self selectionFailed:@"Open Yopo and choose Yopo → Enable Select to Check first." error:error];
+        // Any process can invoke a service. While the feature is off, it must
+        // not be a way to pull Yopo in front and take the keyboard.
+        [self selectionFailed:@"Open Yopo and choose Yopo → Enable Select to Check first." error:error activate:NO];
         return;
     }
     if (NSApp.modalWindow || self.inspecting || self.pendingAction) {
@@ -594,14 +603,19 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
         return;
     }
     // Prefer the selected text over link metadata. Never read the general clipboard.
-    NSString *text=[board stringForType:NSPasteboardTypeString];
-    if (!text) {
+    BOOL hasText=[board.types containsObject:NSPasteboardTypeString];
+    NSData *bytes=hasText?[board dataForType:NSPasteboardTypeString]:nil;
+    NSString *text=bytes.length && bytes.length<=262144 ?
+        [[NSString alloc] initWithData:bytes encoding:NSUTF8StringEncoding] : nil;
+    if (!hasText) {
         NSString *link=[board stringForType:NSPasteboardTypeURL];
         if ([link hasPrefix:@"https://"] && link.length<=512 &&
             [link rangeOfCharacterFromSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].location==NSNotFound)
             text=link;
     }
-    if (!text.length || [text lengthOfBytesUsingEncoding:NSUTF8StringEncoding]>262144 ||
+    // The byte count is 0 for text that has no UTF-8 form, so bound the length too.
+    if (!text.length || text.length>262144 || ![text canBeConvertedToEncoding:NSUTF8StringEncoding] ||
+        [text lengthOfBytesUsingEncoding:NSUTF8StringEncoding]>262144 ||
         ![text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length ||
         [text rangeOfString:@"\0"].location!=NSNotFound) {
         [self selectionFailed:@"Select nonempty plain text up to 256 KiB or an HTTPS link, then press ⌥⌘Y again." error:error];
@@ -781,7 +795,7 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
     if (tab==4) {
         picker.hidden=YES;
         NSMutableAttributedString *body=[[NSMutableAttributedString alloc]
-            initWithString:@"Local preview · may contain secrets. Do not run.\nUnresolved expressions stay in the text.\n\n"
+            initWithString:@"Unverified helper preview · may contain secrets. Do not run.\nThe reconstruction may be wrong. Unresolved expressions stay in the text.\n\n"
             attributes:@{NSForegroundColorAttributeName:rgb(Amber),NSFontAttributeName:font(12,NSFontWeightRegular)}];
         NSString *decoded=analysis[@"decoded"];
         if (![decoded stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length)
@@ -945,6 +959,9 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
 static Workspace *workspace;
 static int exitCode;
 int workspace_exit_code(void) { return exitCode; }
+// Read before a confirmation dialog. A different value afterward means the
+// sample changed while the dialog was open, so its answer no longer applies.
+uint64_t workspace_revision(void) { return workspace.revision; }
 uint64_t workspace_begin_inspection(void) {
     [workspace setInspectionBusy:YES];
     return workspace.revision;

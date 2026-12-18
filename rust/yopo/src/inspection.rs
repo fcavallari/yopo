@@ -7,11 +7,13 @@ use yopo_rs::{LIMIT, Report, remote::host};
 
 unsafe extern "C" {
     pub fn sandbox_active() -> bool;
+    pub fn sandbox_enforced() -> bool;
     fn confirm_inspection(url: *const c_char) -> bool;
     fn confirm_discovery(url: *const c_char) -> bool;
     fn fetch_text(
         url: *const c_char,
         resolve: *const c_char,
+        wget: bool,
         out: *mut u8,
         capacity: usize,
     ) -> usize;
@@ -59,17 +61,15 @@ fn resolve(domain: &str) -> Option<Ipv4Addr> {
     selected
 }
 
-fn download(url: &str) -> Option<Vec<u8>> {
-    fetch_bounded(url, LIMIT)
-}
-
-fn fetch_bounded(url: &str, limit: usize) -> Option<Vec<u8>> {
+/// Fetch as the tool the user's command names would, so the server has no
+/// easy way to give Yopo a different answer.
+fn fetch_bounded(url: &str, limit: usize, wget: bool) -> Option<Vec<u8>> {
     let domain = host(url)?;
     let ip = resolve(domain)?;
     let entry = CString::new(format!("{domain}:443:{ip}")).ok()?;
     let url = CString::new(url).ok()?;
     let mut buf = vec![0; limit];
-    let size = unsafe { fetch_text(url.as_ptr(), entry.as_ptr(), buf.as_mut_ptr(), limit) };
+    let size = unsafe { fetch_text(url.as_ptr(), entry.as_ptr(), wget, buf.as_mut_ptr(), limit) };
     if size == 0 || size > limit {
         return None;
     }
@@ -221,6 +221,7 @@ pub(super) fn review(bytes: &[u8]) -> Option<Inspection> {
 
 pub struct Approved {
     url: String,
+    wget: bool,
     original_code: i32,
     original_risk: &'static str,
 }
@@ -236,6 +237,7 @@ fn approve_with(
     }
     Some(Approved {
         url: url.to_owned(),
+        wget: report.target_uses_wget(),
         // A completed inspection supersedes the URL-only pending state.
         // Preserve advisories and all findings from actual shell commands.
         original_code: if report.is_url() && report.code() == 10 {
@@ -259,12 +261,13 @@ pub fn approve_page(report: &Report) -> Option<Approved> {
 
 impl Approved {
     pub fn discover(self) -> Value {
-        let page = fetch_bounded(&self.url, crate::discovery::PAGE_LIMIT);
+        let page = fetch_bounded(&self.url, crate::discovery::PAGE_LIMIT, false);
         crate::discovery::results(page.as_deref())
     }
 
     pub fn run(self) -> Inspection {
-        self.run_with(download)
+        let wget = self.wget;
+        self.run_with(move |url| fetch_bounded(url, LIMIT, wget))
     }
 
     fn run_with(self, fetch: impl FnOnce(&str) -> Option<Vec<u8>>) -> Inspection {

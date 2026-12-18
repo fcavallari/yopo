@@ -1,1 +1,4 @@
 /rust/yopo/target/
+/rust/yopo/fuzz/target/
+/rust/yopo/fuzz/corpus/
+/rust/yopo/fuzz/artifacts/

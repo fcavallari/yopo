@@ -1,8 +1,10 @@
 // Narrow URL grammar shared by the confirmation and the transport. No URL rewriting.
 #[derive(Default)]
 pub(super) struct Targets {
-    count: usize,
-    single: Option<String>,
+    pub count: usize,
+    pub single: Option<String>,
+    /// The downloader the command names, so inspection can present itself the same way.
+    pub wget: bool,
 }
 
 impl Targets {
@@ -10,6 +12,7 @@ impl Targets {
         Self {
             count: 1,
             single: Some(url.to_owned()),
+            wget: false,
         }
     }
 
@@ -17,6 +20,7 @@ impl Targets {
         self.count += 1;
         if self.count != 1 || depth != 0 || !matches!(name, "curl" | "wget") {
             self.single = None;
+            self.wget = false;
             return;
         }
         // Accept rustup's literal HTTPS restrictions. No options are forwarded.
@@ -46,6 +50,7 @@ impl Targets {
             })
         {
             self.single = Some(url.to_owned());
+            self.wget = name == "wget";
         }
     }
 }
@@ -96,5 +101,10 @@ impl super::Report {
             return None;
         }
         self.targets.single.as_deref()
+    }
+
+    /// Whether the command that names the target uses wget and not curl.
+    pub fn target_uses_wget(&self) -> bool {
+        self.targets.wget
     }
 }

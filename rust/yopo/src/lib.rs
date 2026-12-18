@@ -8,9 +8,14 @@ pub mod reference;
 pub use monitor::{monitor_classify, selection_is_applescript};
 pub mod remote;
 mod report;
+pub mod route;
+pub mod snippets;
+pub mod wire;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use explain::{command_name, normalized_name};
 use std::time::{Duration, Instant};
+
+const FINDING_LIMIT: usize = 64;
 use tree_sitter::{Node, ParseOptions, Parser};
 
 pub const LIMIT: usize = 256 * 1024;
@@ -28,6 +33,8 @@ pub struct Finding {
 pub struct Report {
     pub findings: Vec<Finding>,
     invalid: bool,
+    /// The parser helper gave no usable answer, so nothing was analyzed.
+    unavailable: bool,
     decoded: Option<String>,
     evidence: report::Evidence,
     targets: remote::Targets,
@@ -102,6 +109,10 @@ impl Report {
             };
         }
         match self.classification() {
+            Verdict::Invalid if self.unavailable => (
+                "Not analyzed",
+                "Yopo's parser helper did not answer. Treat the text as unchecked. Quit and reopen Yopo, then try again.",
+            ),
             Verdict::Invalid => (
                 "Not analyzed",
                 "Enter up to 256 KiB of nonempty text without null bytes.",
@@ -174,7 +185,7 @@ impl Report {
         }) {
             return;
         }
-        if self.findings.len() >= 64 {
+        if self.findings.len() >= FINDING_LIMIT {
             self.evidence.truncated = true;
             if self.findings.iter().any(|f| f.id == id && f.level >= level) {
                 return;
@@ -250,14 +261,42 @@ pub fn check_installer(input: &str) -> Report {
     analyze(input, Input::Installer)
 }
 
-enum Input {
+#[derive(Clone, Copy)]
+pub(crate) enum Input {
     Shell,
     AppleScript,
     Installer,
 }
 
+/// Parse here, or in the helper when the app installed a route to it. A route
+/// that fails or returns something the app cannot validate analyzes nothing.
 fn analyze(input: &str, input_kind: Input) -> Report {
-    if input.len() > LIMIT || input.trim().is_empty() || input.contains('\0') {
+    if unusable(input) {
+        return Report {
+            invalid: true,
+            ..Default::default()
+        };
+    }
+    let Some(route) = route::current() else {
+        return analyze_local(input, input_kind);
+    };
+    route(route::operation(input_kind), input.as_bytes())
+        .and_then(|reply| wire::decode(&reply, input))
+        .filter(|report| report.decoded.is_some() == matches!(input_kind, Input::AppleScript))
+        .unwrap_or_else(|| Report {
+            invalid: true,
+            unavailable: true,
+            ..Default::default()
+        })
+}
+
+/// Checked by the app before it asks, and again by whichever process parses.
+fn unusable(input: &str) -> bool {
+    input.len() > LIMIT || input.trim().is_empty() || input.contains('\0')
+}
+
+pub(crate) fn analyze_local(input: &str, input_kind: Input) -> Report {
+    if unusable(input) {
         return Report {
             invalid: true,
             ..Default::default()
@@ -283,7 +322,7 @@ fn analyze(input: &str, input_kind: Input) -> Report {
 }
 
 fn invisible(c: char) -> bool {
-    matches!(c,'\u{ad}'|'\u{200b}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}')
+    matches!(c,'\u{ad}'|'\u{61c}'|'\u{200b}'..='\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}')
         || (c.is_control() && c != '\t' && c != '\r')
 }
 
@@ -321,6 +360,138 @@ fn literal(s: &str) -> Option<&str> {
 }
 fn shell(name: &str) -> bool {
     matches!(name, "sh" | "bash" | "zsh" | "dash" | "ksh")
+}
+/// Commands that run the command named after them.
+fn wrapper(name: &str) -> bool {
+    matches!(name, "sudo" | "env" | "command" | "exec" | "nohup")
+}
+/// How many words a wrapper's own setting takes up: one for an option or a
+/// `NAME=value` (`sudo -E`, `env X=1`), two for an option with a separate value
+/// (`sudo -u root`), none when the word is the command to run.
+fn wrapper_setting(wrapper: &str, word: &str) -> usize {
+    // Short options that take a value, and the long forms that take one as a
+    // separate word. Short options can be bundled (`-Eu root`); a value can
+    // also be attached (`-uroot`), which is then a single word.
+    let (short, long): (&str, &[&str]) = match wrapper {
+        "sudo" => (
+            "ughpCDRTUrt",
+            &[
+                "--user",
+                "--group",
+                "--host",
+                "--prompt",
+                "--close-from",
+                "--chdir",
+                "--chroot",
+                "--command-timeout",
+                "--other-user",
+                "--role",
+                "--type",
+            ],
+        ),
+        "env" => ("uCP", &["--unset", "--chdir"]),
+        "exec" => ("a", &[]),
+        _ => ("", &[]),
+    };
+    let valued = match word.strip_prefix('-') {
+        Some(_) if word.starts_with("--") => long.contains(&word),
+        Some(cluster) => {
+            !cluster.is_empty()
+                && cluster.find(|c| short.contains(c)) == cluster.len().checked_sub(1)
+        }
+        None => false,
+    };
+    // Unknown options may take a separate value. Do not mistake that value
+    // for the wrapped command; the caller records partial coverage instead.
+    let unknown = if let Some(long_word) = word.strip_prefix("--") {
+        !long_word.is_empty()
+            && !long.iter().any(|known| {
+                word == *known
+                    || word
+                        .strip_prefix(known)
+                        .is_some_and(|suffix| suffix.starts_with('='))
+            })
+            && !(wrapper == "sudo" && word.starts_with("--preserve-env="))
+            && !matches!(
+                (wrapper, word),
+                (
+                    "sudo",
+                    "--preserve-env"
+                        | "--non-interactive"
+                        | "--login"
+                        | "--shell"
+                        | "--background"
+                        | "--stdin"
+                        | "--reset-timestamp"
+                        | "--validate"
+                        | "--version"
+                        | "--help"
+                ) | (
+                    "env",
+                    "--ignore-environment" | "--null" | "--help" | "--version"
+                )
+            )
+    } else if let Some(cluster) = word.strip_prefix('-') {
+        let known = match wrapper {
+            "sudo" => "ABEHKnPSVbklmnsviughpCDRTUrt",
+            "env" => "i0vuCP",
+            "command" => "pVv",
+            "exec" => "cla",
+            "nohup" => "",
+            _ => "",
+        };
+        cluster
+            .chars()
+            .take_while(|c| !short.contains(*c))
+            .any(|c| !known.contains(c))
+    } else {
+        false
+    };
+    let assignment = word.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    });
+    match () {
+        _ if unknown && !wrapper.is_empty() => usize::MAX,
+        _ if valued => 2,
+        _ if word.starts_with('-') || assignment => 1,
+        _ => 0,
+    }
+}
+/// A command's name and arguments with wrappers skipped, so `curl … | sudo sh`
+/// still reads as a shell.
+fn unwrapped<'t>(command: Node<'t>, source: &str) -> Option<(String, Vec<Node<'t>>)> {
+    let mut cursor = command.walk();
+    let words: Vec<_> = std::iter::once(command.child_by_field_name("name")?)
+        .chain(command.children_by_field_name("argument", &mut cursor))
+        .collect();
+    let name = |word: &Node| normalized_name(&source[word.byte_range()]);
+    if !wrapper(&name(&words[0])?) {
+        return Some((name(&words[0])?, words[1..].to_vec()));
+    }
+    // An option may take a value (`sudo -u root sh`), so which word the wrapper
+    // runs is not always knowable. Any shell after a wrapper counts as the
+    // command: that can only raise a verdict.
+    if let Some(at) = words
+        .iter()
+        .position(|word| name(word).is_some_and(|n| shell(&n)))
+    {
+        return Some((name(&words[at])?, words[at + 1..].to_vec()));
+    }
+    let (mut at, mut current) = (1, name(&words[0])?);
+    while let Some(word) = words.get(at) {
+        let skipped = wrapper_setting(&current, &source[word.byte_range()]);
+        if skipped == usize::MAX {
+            return None;
+        }
+        if skipped == 0 {
+            current = name(word)?;
+            if !wrapper(&current) {
+                return Some((current, words[at + 1..].to_vec()));
+            }
+        }
+        at += skipped.max(1);
+    }
+    None
 }
 fn basename(s: &str) -> &str {
     s.rsplit('/').next().unwrap_or(s).trim_start_matches('=')
@@ -476,7 +647,21 @@ impl Scan {
         let mut resolved = String::new();
         let mut elevated = false;
         let mut disguised = false;
+        let mut value = false;
         for word in words.by_ref() {
+            if std::mem::take(&mut value) {
+                continue;
+            }
+            let setting = wrapper_setting(basename(&resolved), word);
+            if setting > 0 {
+                // A setting can change what the command does.
+                self.report.partial(line);
+                if setting == usize::MAX {
+                    return;
+                }
+                value = setting == 2;
+                continue;
+            }
             let Some(v) = command_name(word) else {
                 self.report.partial(line);
                 return;
@@ -497,7 +682,7 @@ impl Scan {
                 self.report
                     .add(line, 0, "sudo", "The command requests elevated privileges.");
             }
-            if !matches!(name, "sudo" | "env" | "command" | "exec" | "nohup") {
+            if !wrapper(name) {
                 break;
             }
         }
@@ -557,8 +742,8 @@ impl Scan {
             .next_named_sibling()
             .filter(|_| n.parent().is_some_and(|p| p.kind() == "pipeline"));
         let destination = next
-            .and_then(|x| x.child_by_field_name("name"))
-            .and_then(|x| normalized_name(text(x)))
+            .and_then(|x| unwrapped(x, s))
+            .map(|(name, _)| name)
             .filter(|v| shell(v));
         let to_shell = destination.is_some();
         let mut ancestor = n.parent();
@@ -574,9 +759,8 @@ impl Scan {
         }
         let shell_sub = substitution
             && ancestor
-                .and_then(|x| x.child_by_field_name("name"))
-                .and_then(|x| normalized_name(text(x)))
-                .is_some_and(|v| shell(&v));
+                .and_then(|x| unwrapped(x, s))
+                .is_some_and(|(v, _)| shell(&v));
         let run = to_shell || shell_sub;
         // rustup probes TLS backends with version-only commands. Keep checking
         // invocations with additional arguments or output sent to a shell.
@@ -844,10 +1028,7 @@ impl Scan {
                     .prev_named_sibling()
                     .filter(|_| n.parent().is_some_and(|p| p.kind() == "pipeline"))
                 {
-                    let source = prev
-                        .child_by_field_name("name")
-                        .and_then(|v| normalized_name(text(v)))
-                        .unwrap_or_default();
+                    let (source, piped) = unwrapped(prev, s).unwrap_or_default();
                     if !matches!(source.as_str(), "curl" | "wget") {
                         self.report.add(
                             line,
@@ -858,13 +1039,8 @@ impl Scan {
                         if layer.decoded_stage == Some(prev.id()) {
                             // The decoder stage already analyzed its literal input.
                         } else if source == "echo"
-                            && prev
-                                .children_by_field_name("argument", &mut prev.walk())
-                                .count()
-                                == 1
-                            && let Some(inner) = prev
-                                .child_by_field_name("argument")
-                                .and_then(|a| literal(text(a)))
+                            && let [only] = piped.as_slice()
+                            && let Some(inner) = literal(text(*only))
                         {
                             self.nested(line, "Piped shell input", inner, depth);
                         } else {
