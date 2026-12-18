@@ -58,6 +58,8 @@ impl Action {
 }
 
 pub(crate) const MAX_ACTIONS: usize = 64;
+// Maximum input bytes per field retained in an action comparison key.
+pub(crate) const KEY_FIELD_LIMIT: usize = 512;
 
 fn startup_file(name: &str) -> bool {
     matches!(
@@ -274,7 +276,7 @@ impl Observations {
             .filter(|p| startup_file(basename(p)));
         let (condition, guard_text) = guard(c.node, c.source);
         self.partial |= !condition.is_empty()
-            || upload.is_some_and(|(input, _)| input.is_empty() || input.len() > 512);
+            || upload.is_some_and(|(input, _)| input.is_empty() || input.len() > KEY_FIELD_LIMIT);
         let mut add = |heading: &'static str,
                        description: String,
                        destination: &str,
@@ -313,11 +315,11 @@ impl Observations {
             {
                 text.push_str(&format!(" Refers to the output on line {}.", prev.line));
             }
-            let bounded = file.len() <= 512
-                && destination.len() <= 512
-                && c.executable.len() <= 512
-                && guard_text.len() <= 512
-                && upload.is_none_or(|(input, _)| input.len() <= 512);
+            let bounded = file.len() <= KEY_FIELD_LIMIT
+                && destination.len() <= KEY_FIELD_LIMIT
+                && c.executable.len() <= KEY_FIELD_LIMIT
+                && guard_text.len() <= KEY_FIELD_LIMIT
+                && upload.is_none_or(|(input, _)| input.len() <= KEY_FIELD_LIMIT);
             self.partial |= !bounded;
             let identity = if bounded {
                 json!([

@@ -5,11 +5,22 @@ use std::fmt::Write;
 pub(super) const PREVIEW_LIMIT: usize = 4096;
 pub(super) const LAYER_LIMIT: usize = 32;
 pub(super) const INDICATOR_LIMIT: usize = 64;
+pub(super) const DECODED_LIMIT: usize = 12 * super::LIMIT;
 
 pub(super) fn safe_decoded(text: &str) -> String {
     let mut visible = String::with_capacity(text.len());
     for c in text.chars() {
-        if c != '\n' && c != '\t' && (super::invisible(c) || c == '\r') {
+        let escaped = c != '\n' && c != '\t' && (super::invisible(c) || c == '\r');
+        let len = if escaped {
+            c.escape_unicode().count()
+        } else {
+            c.len_utf8()
+        };
+        if visible.len().saturating_add(len) > DECODED_LIMIT - "[truncated]".len() {
+            visible.push_str("[truncated]");
+            break;
+        }
+        if escaped {
             visible.extend(c.escape_unicode());
         } else {
             visible.push(c);

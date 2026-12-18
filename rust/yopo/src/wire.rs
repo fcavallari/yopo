@@ -81,13 +81,16 @@ const TRUNCATED: &str = "… [truncated]";
 const MAX_FINDINGS: usize = super::FINDING_LIMIT + 3 * (MESSAGES.len() + 1);
 const MAX_LAYERS: usize = super::report::LAYER_LIMIT;
 const MAX_INDICATORS: usize = super::report::INDICATOR_LIMIT;
-const MAX_KEY: usize = 32 * 1024;
+// Five bounded fields may expand to six bytes per byte in JSON; this
+// generous multiplier also leaves room for fixed labels and structure.
+const MAX_KEY: usize = actions::KEY_FIELD_LIMIT * 64;
 /// `report::escaped` stops once it holds 4096 bytes, so the last character can
 /// add its whole escape (at most `\u{10ffff}`, 10 bytes) before the marker.
 const MAX_PREVIEW: usize = super::report::PREVIEW_LIMIT - 1 + 10 + TRUNCATED.len();
+// Wire-only bound: action text uses fixed templates and is not a source preview.
 const MAX_ACTION_TEXT: usize = 4096;
 /// Decoded AppleScript stops after the input limit, plus one escaped statement.
-const MAX_DECODED: usize = 12 * LIMIT;
+const MAX_DECODED: usize = super::report::DECODED_LIMIT;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -310,9 +313,11 @@ pub fn decode(reply: &[u8], sample: &str) -> Option<Report> {
     // A position names a layer that exists, and a line and span inside the text.
     let position = |at: &Place| {
         let rows = if at.layer == 0 { lines } else { LIMIT };
-        let span = at
-            .span
-            .is_none_or(|(start, end)| start <= end && end <= sample.len());
+        let span = at.span.is_none_or(|(start, end)| {
+            start <= end
+                && end <= sample.len()
+                && (at.layer != 0 || sample.get(start..end).is_some())
+        });
         (at.layer <= layers && at.row <= rows && span).then_some(Position {
             layer: at.layer,
             row: at.row,
@@ -397,7 +402,7 @@ pub fn decode(reply: &[u8], sample: &str) -> Option<Report> {
     // contains and the narrow URL grammar accepts. Otherwise there is no target.
     let target = reply
         .target
-        .filter(|url| remote::host(url).is_some() && names(sample, url));
+        .filter(|url| reply.targets == 1 && remote::host(url).is_some() && names(sample, url));
     report.targets = remote::Targets {
         count: reply.targets,
         wget: reply.wget && target.is_some(),

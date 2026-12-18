@@ -20,6 +20,7 @@ impl Targets {
         self.count += 1;
         if self.count != 1 || depth != 0 || !matches!(name, "curl" | "wget") {
             self.single = None;
+            self.wget = false;
             return;
         }
         // Accept rustup's literal HTTPS restrictions. No options are forwarded.

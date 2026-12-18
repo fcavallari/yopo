@@ -216,6 +216,13 @@ fn replies_the_app_cannot_check_are_rejected() {
         .is_none()
     );
     assert!(edited(sample, |r| r["findings"][0]["at"]["layer"] = 7.into()).is_none());
+    let unicode = "sudo rm -rf /tmp/é";
+    let inside = unicode.find('é').unwrap() + 1;
+    assert!(
+        edited(unicode, |r| r["findings"][0]["at"]["span"] =
+            serde_json::json!([inside, unicode.len()]))
+        .is_none()
+    );
     assert!(edited(sample, |r| r["indicators"][0]["kind"] = "Secret".into()).is_none());
     assert!(edited(sample, |r| r["indicators"][0]["value"] = "caf\u{e9}".into()).is_none());
     let extra = serde_json::json!({"name":"Decoded Base64","origin":1,"text":"caf\u{e9}",
@@ -263,6 +270,12 @@ fn decoded_preview_makes_invisible_controls_visible() {
     // helper boundary, so fuzzing exercises the same display in both paths.
     let sample = "do shell script \"echo \u{202e}safe\"";
     round_trip(&check_applescript(sample), sample);
+    // Escaping a large, hostile reply must not expand without a bound.
+    reply["decoded"] = "\u{202e}".repeat(4 * yopo_rs::LIMIT).into();
+    let report = wire::decode(&serde_json::to_vec(&reply).unwrap(), sample).unwrap();
+    let shown = report.local_view()["decoded"].as_str().unwrap().to_owned();
+    assert!(shown.len() <= 12 * yopo_rs::LIMIT);
+    assert!(shown.ends_with("[truncated]"));
 }
 
 #[test]
@@ -276,6 +289,12 @@ fn the_helper_cannot_choose_the_download_address() {
     assert!(!check(sample).target_uses_wget());
     let wget = "wget -qO- https://get.invalid/install.sh";
     assert!(round_trip(&check(wget), wget).target_uses_wget());
+    let multiple = "wget -qO- https://get.invalid/a; curl https://get.invalid/b";
+    let report = round_trip(&check(multiple), multiple);
+    assert!(report.target().is_none());
+    assert!(!report.target_uses_wget());
+    let inconsistent = edited(sample, |r| r["targets"] = 2.into()).unwrap();
+    assert!(inconsistent.target().is_none());
     // An address the user's text does not contain.
     let moved = edited(sample, |r| r["target"] = "https://evil.invalid/x".into()).unwrap();
     assert_eq!(moved.target(), None);
