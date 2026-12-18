@@ -14,6 +14,8 @@ pub mod wire;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use explain::{command_name, normalized_name};
 use std::time::{Duration, Instant};
+
+const FINDING_LIMIT: usize = 64;
 use tree_sitter::{Node, ParseOptions, Parser};
 
 pub const LIMIT: usize = 256 * 1024;
@@ -183,7 +185,7 @@ impl Report {
         }) {
             return;
         }
-        if self.findings.len() >= 64 {
+        if self.findings.len() >= FINDING_LIMIT {
             self.evidence.truncated = true;
             if self.findings.iter().any(|f| f.id == id && f.level >= level) {
                 return;

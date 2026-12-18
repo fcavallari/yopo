@@ -76,6 +76,7 @@ static NSView *line(NSView *parent) {
 @property BOOL acceptsLinks;
 @end
 @implementation SourceEditor
+- (NSMenu *)menuForEvent:(NSEvent *)event { (void)event; return nil; }
 - (NSArray<NSPasteboardType> *)acceptableDragTypes {
     return [super.acceptableDragTypes arrayByAddingObject:NSPasteboardTypeURL];
 }

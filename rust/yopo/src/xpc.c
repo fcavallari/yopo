@@ -30,32 +30,12 @@ typedef void (*yopo_handler)(int32_t op, const uint8_t *bytes, size_t len, yopo_
 
 // ---- App side ----
 
-static os_unfair_lock connection_lock = OS_UNFAIR_LOCK_INIT;
-static xpc_connection_t shared;
-
+// Each request owns its connection, so a timeout cannot cancel other work.
 static xpc_connection_t connection(void) {
-    os_unfair_lock_lock(&connection_lock);
-    if (!shared) {
-        shared = xpc_connection_create(SERVICE, NULL);
-        // Errors surface on each request's reply. Nothing to do here.
-        xpc_connection_set_event_handler(shared, ^(xpc_object_t event) { (void)event; });
-        xpc_connection_resume(shared);
-    }
-    xpc_connection_t current = shared;
-    xpc_retain(current);
-    os_unfair_lock_unlock(&connection_lock);
-    return current;
-}
-
-// Drop a connection whose helper did not answer, so the next request starts clean.
-static void abandon(xpc_connection_t failed) {
-    os_unfair_lock_lock(&connection_lock);
-    if (shared == failed) {
-        xpc_connection_cancel(shared);
-        xpc_release(shared);
-        shared = NULL;
-    }
-    os_unfair_lock_unlock(&connection_lock);
+    xpc_connection_t peer = xpc_connection_create(SERVICE, NULL);
+    xpc_connection_set_event_handler(peer, ^(xpc_object_t event) { (void)event; });
+    xpc_connection_resume(peer);
+    return peer;
 }
 
 // One request's state. The caller and the reply block each hold it, because
@@ -119,7 +99,7 @@ bool yopo_parser_request(int32_t op, const uint8_t *bytes, size_t len, yopo_rece
         }
         xpc_release(answer);
     }
-    if (!success) abandon(peer);
+    xpc_connection_cancel(peer);
     xpc_release(peer);
     return success;
 }
@@ -127,10 +107,26 @@ bool yopo_parser_request(int32_t op, const uint8_t *bytes, size_t len, yopo_rece
 // ---- Helper side ----
 
 static yopo_handler handler;
-static atomic_uint_fast64_t generation;
 
 static void attach(const uint8_t *bytes, size_t len, void *reply) {
     xpc_dictionary_set_data((xpc_object_t)reply, "d", bytes, len);
+}
+
+// Independent deadlines prevent one request from disabling another watchdog.
+void *yopo_watchdog_start(void) {
+    atomic_bool *finished = malloc(sizeof *finished);
+    if (!finished) _exit(5);
+    atomic_init(finished, false);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, WORK_SECONDS * NSEC_PER_SEC),
+        dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            if (!atomic_load(finished)) _exit(3);
+            free(finished);
+        });
+    return finished;
+}
+
+void yopo_watchdog_finish(void *watchdog) {
+    atomic_store((atomic_bool *)watchdog, true);
 }
 
 static void accept_peer(xpc_connection_t incoming) {
@@ -146,13 +142,9 @@ static void accept_peer(xpc_connection_t incoming) {
         }
         // A request that outlives its budget takes the whole helper down. The
         // app then reports the sample as not analyzed.
-        uint_fast64_t started = atomic_fetch_add(&generation, 1) + 1;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, WORK_SECONDS * NSEC_PER_SEC),
-            dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                if (atomic_load(&generation) == started) _exit(3);
-            });
+        void *watchdog = yopo_watchdog_start();
         handler((int32_t)xpc_dictionary_get_int64(event, "op"), bytes, len, attach, reply);
-        atomic_fetch_add(&generation, 1);
+        yopo_watchdog_finish(watchdog);
         xpc_connection_send_message(incoming, reply);
         xpc_release(reply);
     });

@@ -78,13 +78,13 @@ const VERSION_ID: &str = "download-vulnerable-version";
 const TRUNCATED: &str = "… [truncated]";
 /// `Report::add` stops repeating a finding after 64, but still records the
 /// first of each identifier and level.
-const MAX_FINDINGS: usize = 64 + 3 * (MESSAGES.len() + 1);
+const MAX_FINDINGS: usize = super::FINDING_LIMIT + 3 * (MESSAGES.len() + 1);
 const MAX_LAYERS: usize = 32;
-const MAX_INDICATORS: usize = 64;
+const MAX_INDICATORS: usize = super::report::INDICATOR_LIMIT;
 const MAX_KEY: usize = 32 * 1024;
 /// `report::escaped` stops once it holds 4096 bytes, so the last character can
 /// add its whole escape (at most `\u{10ffff}`, 10 bytes) before the marker.
-const MAX_PREVIEW: usize = 4095 + 10 + TRUNCATED.len();
+const MAX_PREVIEW: usize = super::report::PREVIEW_LIMIT - 1 + 10 + TRUNCATED.len();
 const MAX_ACTION_TEXT: usize = 4096;
 /// Decoded AppleScript stops after the input limit, plus one escaped statement.
 const MAX_DECODED: usize = 12 * LIMIT;

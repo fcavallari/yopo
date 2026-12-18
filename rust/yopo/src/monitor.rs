@@ -9,6 +9,7 @@ enum Alert {
     DownloadRun = 3,
     SuspiciousScript = 4,
     HighRiskScript = 5,
+    Unavailable = 6,
 }
 
 enum Language {
@@ -105,6 +106,9 @@ fn classify(bytes: &[u8]) -> Alert {
         Language::AppleScript => check_applescript(input),
         Language::Shell => check(input),
     };
+    if report.unavailable {
+        return Alert::Unavailable;
+    }
     match (language, report.classification()) {
         (Language::AppleScript, Verdict::Suspicious) => Alert::SuspiciousScript,
         (Language::AppleScript, Verdict::HighRisk) => Alert::HighRiskScript,

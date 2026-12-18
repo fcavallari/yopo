@@ -67,6 +67,7 @@ extern int yopo_monitor_classify(const unsigned char *,size_t);
     [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:self];
 }
 - (NSString *)status {
+    if (_session.risk==YopoUnavailable) return @"Not analyzed";
     if (_session.risk) return [self high]?@"High risk":@"Suspicious";
     return @[@"Off",@"Access needed",@"Waiting for test copy",@"Monitoring",@"Paused"][_session.state];
 }
@@ -117,6 +118,7 @@ extern int yopo_monitor_classify(const unsigned char *,size_t);
     [self add:@"Quit Yopo" to:menu action:@selector(quit:)];
 }
 - (NSString *)reason {
+    if (_session.risk==YopoUnavailable) return @"Yopo could not check the copied text.";
     return _session.risk==YopoDownload?@"A copied command may run downloaded code.":
         (yopoIsScript(_session.risk)?@"Copied AppleScript may be unsafe.":@"A copied shell command may be unsafe.");
 }

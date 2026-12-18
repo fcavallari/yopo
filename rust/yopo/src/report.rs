@@ -2,6 +2,9 @@ use super::{Finding, Report};
 use serde_json::{Value, json};
 use std::fmt::Write;
 
+pub(super) const PREVIEW_LIMIT: usize = 4096;
+pub(super) const INDICATOR_LIMIT: usize = 64;
+
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub(super) struct Position {
     pub layer: usize,
@@ -61,7 +64,7 @@ impl Finding {
 pub fn escaped(source: &str) -> String {
     let mut text = String::new();
     for c in source.chars() {
-        if text.len() >= 4096 {
+        if text.len() >= PREVIEW_LIMIT {
             text.push_str("… [truncated]");
             break;
         }
@@ -75,7 +78,7 @@ pub fn escaped(source: &str) -> String {
 }
 impl Evidence {
     fn record(&mut self, kind: &'static str, value: String, line: usize) {
-        if self.indicators.len() >= 64 {
+        if self.indicators.len() >= INDICATOR_LIMIT {
             self.truncated = true;
             return;
         }

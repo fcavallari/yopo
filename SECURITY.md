@@ -34,7 +34,7 @@ The app treats the helper as if an attacker controlled it. It rebuilds each repo
 - The address offered for inspection must be a whole word of your text, not part of a longer address.
 - A command found on a page is dropped unless every word of it, and every address in full, appears on the page the app itself downloaded. Only HTTPS addresses are accepted.
 
-If the helper is missing, slow, or sends anything else, the result is "Not analyzed" (exit code 2), and the clipboard monitor raises no alert. Yopo does not fall back to parsing in the app.
+If the helper is missing, slow, or sends anything else, the result is "Not analyzed" (exit code 2), and the clipboard monitor shows a distinct "Not analyzed" alert for recognized commands. Yopo does not fall back to parsing in the app.
 
 A release build that is not running inside an enforced sandbox refuses to analyze. The check asks the kernel; it does not trust the entitlement alone.
 

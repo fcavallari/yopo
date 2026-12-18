@@ -90,7 +90,7 @@ fn the_app_fails_closed_on_every_bad_answer() {
     }
 
     // No answer, or one that is not a reply: nothing is analyzed, nothing
-    // looks clean, and the clipboard monitor raises no alert it cannot back.
+    // looks clean, and the clipboard monitor reports that it could not check.
     for broken in [SILENT, GARBAGE] {
         HELPER.store(broken, Ordering::SeqCst);
         for report in [
@@ -104,7 +104,7 @@ fn the_app_fails_closed_on_every_bad_answer() {
             assert!(report.render().contains("parser helper did not answer"));
             assert!(report.target().is_none());
         }
-        assert_eq!(monitor_classify(risky.as_bytes()), 0);
+        assert_eq!(monitor_classify(risky.as_bytes()), 6);
         assert!(snippets::extract(PAGE.as_bytes()).is_none());
         // A standalone address needs no parser and still works.
         assert_eq!(check("https://sh.rustup.rs").code(), 10);

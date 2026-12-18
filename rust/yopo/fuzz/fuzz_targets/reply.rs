@@ -12,5 +12,5 @@ fuzz_target!(|data: &[u8]| {
     // sample itself contains.
     let _ = (report.export(), report.markdown(), report.render());
     let _ = (report.local_view(), report.render_details());
-    assert!(report.target().is_none_or(|url| SAMPLE.contains(url)));
+    assert!(report.target().is_none_or(|url| url == "https://get.invalid/install.sh"));
 });

@@ -48,6 +48,8 @@ static void checkInstallerPreview(NSString *fixture) {
     NSPopUpButton *picker=[workspace valueForKey:@"picker"];
     NSTextView *reader=[workspace valueForKey:@"reader"];
     NSTextView *field=[workspace valueForKey:@"editor"];
+    NSEvent *contextEvent=[NSEvent mouseEventWithType:NSEventTypeRightMouseDown location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:0 context:nil eventNumber:0 clickCount:1 pressure:0];
+    assert([field menuForEvent:contextEvent]==nil);
     NSButton *inspect=[workspace valueForKey:@"inspect"];
     NSDictionary *preview=@{
         @"steps":@[@{@"category":@"Local command",@"message":@"Download",@"line":@1,@"severity":@"Information"}],

@@ -33,8 +33,11 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Test
         run: cargo test --locked
-      - name: Memory ceiling
-        run: sh tests/test-memory-ceiling.sh
+      - name: Helper limits and sandbox refusal
+        run: |
+          sh tests/test-memory-ceiling.sh
+          sh tests/test-helper-sandbox.sh
+          sh tests/test-helper-watchdog.sh
       - name: Native test binaries compile
         run: |
           sh tests/build-window.sh
@@ -73,10 +76,10 @@ jobs:
           persist-credentials: false
       - name: Install nightly and cargo-fuzz
         run: |
-          rustup toolchain install nightly --profile minimal
+          rustup toolchain install nightly-2026-12-01 --profile minimal
           cargo install --locked cargo-fuzz --version 0.13.2
       - name: Run each target briefly
         run: |
-          for target in $(cargo +nightly fuzz list); do
-            cargo +nightly fuzz run "$target" -- -max_total_time=45 -max_len=4096
+          for target in $(cargo +nightly-2026-12-01 fuzz list); do
+            cargo +nightly-2026-12-01 fuzz run "$target" -- -max_total_time=45 -max_len=4096
           done
