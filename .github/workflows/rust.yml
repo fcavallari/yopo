@@ -42,10 +42,27 @@ jobs:
         run: |
           sh tests/build-window.sh
           sh tests/build-monitor.sh
+          sh tests/build-observation.sh
       - name: Run native window test
         run: ./target/window-test
       - name: Build, sign and check the app
         run: sh build-local.sh
+      - name: No Ficus panel without the flag
+        run: sh tests/test-observation-flag.sh target/release/Yopo.app absent
+      - name: Lint with the Ficus panel
+        env:
+          YOPO_FICUS_OBSERVATION: "1"
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Test with the Ficus panel
+        env:
+          YOPO_FICUS_OBSERVATION: "1"
+        run: cargo test --locked
+      - name: Build, sign and check the app with the Ficus panel
+        env:
+          YOPO_FICUS_OBSERVATION: "1"
+        run: |
+          sh build-local.sh
+          sh tests/test-observation-flag.sh target/release/Yopo.app present
 
   supply-chain:
     name: Advisories and licenses

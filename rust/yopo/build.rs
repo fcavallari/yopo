@@ -5,6 +5,7 @@ fn main() {
     println!("cargo:rustc-link-lib=curl");
     println!("cargo:rerun-if-changed=src/macos.m");
     println!("cargo:rerun-if-changed=src/workspace.h");
+    println!("cargo:rerun-if-changed=src/observation.h");
     println!("cargo:rustc-link-lib=framework=QuartzCore");
     println!("cargo:rerun-if-changed=src/icon.h");
     println!("cargo:rerun-if-changed=src/slack.h");
@@ -37,10 +38,14 @@ fn main() {
     cc::Build::new().file("src/xpc.c").compile("yopo_xpc");
     // The helper must not load the network or UI libraries the app needs.
     println!("cargo:rustc-link-arg-bin=parser=-Wl,-dead_strip_dylibs");
-    cc::Build::new()
-        .file("src/macos.m")
-        .flag("-fobjc-arc")
-        .compile("macos");
+    // The Ficus observation panel is compiled in only when this is 1.
+    println!("cargo:rerun-if-env-changed=YOPO_FICUS_OBSERVATION");
+    let mut app = cc::Build::new();
+    app.file("src/macos.m").flag("-fobjc-arc");
+    if std::env::var("YOPO_FICUS_OBSERVATION").as_deref() == Ok("1") {
+        app.define("YOPO_FICUS_OBSERVATION", None);
+    }
+    app.compile("macos");
     println!("cargo:rustc-link-lib=framework=AppKit");
     println!("cargo:rustc-link-lib=framework=Foundation");
 }

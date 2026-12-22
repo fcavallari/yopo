@@ -120,6 +120,9 @@ static NSScrollView *scrollText(NSView *parent, NSTextView *text) {
 
 @interface Workspace : NSObject <NSApplicationDelegate,NSWindowDelegate,NSTextViewDelegate,NSMenuDelegate> {
     NSPanel *aboutPanel;
+#ifdef YOPO_FICUS_OBSERVATION
+    FicusObservationPanel *ficusPanel;
+#endif
     Canvas *root,*source,*result,*empty;
     NSTextField *title,*intro,*safety,*status,*count,*placeholder,*emptyTitle,*emptyHint;
     NSView *dot,*topLine,*sourceLine,*resultLine,*footLine,*resultFoot;
@@ -305,6 +308,10 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
     [app.submenu addItem:[NSMenuItem separatorItem]];
     NSMenuItem *settings = [app.submenu addItemWithTitle:@"Slack Settings…" action:@selector(slackSettings:) keyEquivalent:@","];
     settings.target = self;
+#ifdef YOPO_FICUS_OBSERVATION
+    NSMenuItem *observation=[app.submenu addItemWithTitle:@"Ficus Observation…" action:@selector(showObservation:) keyEquivalent:@""];
+    observation.target=self;
+#endif
     selectionService=[app.submenu addItemWithTitle:@"Enable Select to Check" action:@selector(toggleSelection:) keyEquivalent:@""];
     selectionService.target=self;
     // The shortcut belongs to the service. Binding it here would toggle the preference.
@@ -350,7 +357,19 @@ static void aboutLabel(NSView *page, NSString *text, CGFloat y, CGFloat size, NS
             action!=@selector(paste:) && action!=@selector(selectAll:)) [menu removeItem:item];
     }
 }
-- (void)endMonitoring { [monitor shutdown]; }
+#ifdef YOPO_FICUS_OBSERVATION
+- (void)showObservation:(id)sender {
+    if (!ficusPanel) ficusPanel=[FicusObservationPanel new];
+    [ficusPanel show];
+}
+#endif
+- (void)endMonitoring {
+    [monitor shutdown];
+#ifdef YOPO_FICUS_OBSERVATION
+    [ficusPanel disconnect];
+    [ficusPanel.panel orderOut:nil];
+#endif
+}
 - (void)showMonitor:(id)sender { [monitor showMenu:monitorButton]; }
 - (void)openEditor {
     if (_window.miniaturized) [_window deminiaturize:nil];

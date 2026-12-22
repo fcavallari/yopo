@@ -18,8 +18,8 @@ Yopo parses shell text with tree-sitter and fetched pages with libxml2. Both are
 
 | | The app (`yopo-rs`) | The parser helper (`parser`) |
 | --- | --- | --- |
-| Entitlements | App Sandbox, outbound network, files you choose in a save panel | App Sandbox only |
-| Network | Yes, for confirmed downloads and Slack | No sockets |
+| Entitlements | App Sandbox, outbound network, files you explicitly choose | App Sandbox only |
+| Network | Confirmed downloads, Slack and, in builds with the Ficus panel, explicit Ficus sessions | No sockets |
 | Keychain | The Slack webhook address | Not established either way; see below |
 | Parses untrusted text | No (release builds) | Yes |
 | Libraries | AppKit, libcurl, Security | libSystem and libxml2 only |
@@ -37,6 +37,12 @@ The app treats the helper as if an attacker controlled it. It rebuilds each repo
 If the helper is missing, slow, or sends anything else, the result is "Not analyzed" (exit code 2), and the clipboard monitor shows a distinct "Not analyzed" alert for recognized commands. Yopo does not fall back to parsing in the app.
 
 A release build that is not running inside an enforced sandbox refuses to analyze. The check asks the kernel; it does not trust the entitlement alone.
+
+## Ficus observation
+
+This section applies only to builds made with `YOPO_FICUS_OBSERVATION=1`. Other builds do not contain the panel or its loopback client.
+
+The optional panel reads a session descriptor you choose in an open dialog. It holds the credential in memory and uses it only for authenticated requests to `127.0.0.1` on the port in that descriptor. The client disables proxies and redirects. The Ficus helper starts separately from Terminal and manages the isolated lab through Tart. The panel can authorize the fixed benign fixture and request a pause of that session. Clipboard and editor text, the parser connection, and Slack share data stay outside this protocol.
 
 ## Limits
 

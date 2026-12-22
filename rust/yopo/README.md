@@ -4,6 +4,12 @@
 
 Yopo checks shell commands and reconstructs AppleScript without running either. This standalone experimental binary uses Rust and the Tree-sitter Bash grammar for analysis, with an Objective-C bridge to AppKit for the window and clipboard. It uses system libraries at runtime and has been tested on Apple Silicon. The app and command-line interface use English only.
 
+## Observe a benign example with Ficus
+
+The Ficus observation panel is only in builds made with `YOPO_FICUS_OBSERVATION=1`, for example `YOPO_FICUS_OBSERVATION=1 sh build-local.sh`. Other builds have no panel and no menu item.
+
+In a local development setup with the Ficus lab, start its session helper and open **Yopo → Ficus Observation…**. Select the local descriptor printed by the helper. Once collection is active, **Run Benign Example** runs the lab fixture in the isolated VM. The panel shows the attributed alert and offers **Pause VM**. The capture stays with the local Ficus helper. Editor contents stay in the analyzer.
+
 ## Why Yopo?
 
 Yopo takes its name from a preparation made from the seeds of *Anadenanthera peregrina*. Some Indigenous communities in the Orinoco basin use it in [visionary rituals](https://pubmed.ncbi.nlm.nih.gov/17610173/). The idea of seeing beyond a first impression inspired the name. It also spells out *You Outfox Pesky Obfuscators*.
