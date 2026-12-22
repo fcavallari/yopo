@@ -39,6 +39,9 @@ static void prepareYopo(void) {
 }
 
 static BOOL slackAction(NSString *text);
+#ifdef YOPO_FICUS_OBSERVATION
+#import "observation.h"
+#endif
 #include "workspace.h"
 
 static NSScrollView *readOnlyText(NSString *content) {

@@ -25,6 +25,7 @@ const SOURCES: &[(&str, &str)] = &[
         "monitor_session.h",
         include_str!("../src/monitor_session.h"),
     ),
+    ("observation.h", include_str!("../src/observation.h")),
     ("reference.rs", include_str!("../src/reference.rs")),
     ("remote.rs", include_str!("../src/remote.rs")),
     ("report.rs", include_str!("../src/report.rs")),
@@ -77,12 +78,12 @@ const REVIEWED: &[(&str, &[(&str, usize)])] = &[
     ("println!", &[("inspection.rs", 1), ("main.rs", 12)]),
     ("print!(", &[("main.rs", 1)]),
     ("fprintf(", &[]),
-    // Files: one save panel the user drives, and two ignored tests that read
-    // saved pages. Nothing else touches the disk.
+    // Files: one user-driven save panel, one selected Ficus descriptor, and
+    // two ignored tests that read saved pages.
     ("writeToURL", &[("workspace.h", 1)]),
     ("writeToFile", &[]),
     ("NSFileManager", &[]),
-    ("NSFileHandle", &[]),
+    ("NSFileHandle", &[("observation.h", 2)]),
     ("fopen(", &[]),
     ("std::fs", &[("discovery.rs", 1), ("inspection.rs", 1)]),
     ("File::", &[]),
@@ -97,10 +98,14 @@ const REVIEWED: &[(&str, &[(&str, usize)])] = &[
     // Keychain: the Slack webhook address, in slack.h only. Read, add, update,
     // delete, and one error constant.
     ("SecItem", &[("slack.h", 5)]),
-    // Network: two libcurl handles, both HTTPS-only, both in the app.
-    ("curl_easy_init", &[("macos.m", 1), ("slack.h", 1)]),
+    // Network: two HTTPS handles and one authenticated loopback client.
+    (
+        "curl_easy_init",
+        &[("macos.m", 1), ("slack.h", 1), ("observation.h", 1)],
+    ),
     ("CURLOPT_PROTOCOLS_STR, \"https\"", &[("macos.m", 1)]),
     ("CURLOPT_PROTOCOLS_STR,\"https\"", &[("slack.h", 1)]),
+    ("CURLOPT_PROTOCOLS_STR,\"http\"", &[("observation.h", 1)]),
     ("NSURLSession", &[]),
     ("NSURLConnection", &[]),
     ("socket(", &[]),
