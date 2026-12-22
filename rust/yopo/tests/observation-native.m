@@ -5,6 +5,21 @@
 #include <unistd.h>
 int sandbox_check(pid_t, const char *, int, ...);
 
+@interface FicusObservationPanel (NativeTestRendering)
+- (void)render:(NSDictionary *)state;
+@end
+
+@interface TestObservationPanel : FicusObservationPanel
+@property(copy) NSDictionary *sessionState;
+@end
+
+@implementation TestObservationPanel
+- (void)render:(NSDictionary *)state {
+    [super render:state];
+    self.sessionState=state;
+}
+@end
+
 static void awaitState(BOOL (^check)(void), FicusObservationPanel *panel, const char *description) {
     NSDate *deadline=[NSDate dateWithTimeIntervalSinceNow:125];
     while (!check() && deadline.timeIntervalSinceNow>0) {
@@ -28,7 +43,7 @@ int main(void) {
         while ((size=read(STDIN_FILENO,bytes,sizeof(bytes)))>0 && descriptor.length<=4096) {
             [descriptor appendBytes:bytes length:(NSUInteger)size];
         }
-        FicusObservationPanel *panel=[FicusObservationPanel new];
+        TestObservationPanel *panel=[TestObservationPanel new];
         assert(![panel connectDescriptor:[@"{\"version\":2}" dataUsingEncoding:NSUTF8StringEncoding]]);
         assert(!panel.runButton.enabled && !panel.pauseButton.enabled);
         [panel show];
@@ -42,9 +57,35 @@ int main(void) {
         assert([panel.evidence.stringValue containsString:@"Observed root"]);
         [panel.pauseButton performClick:nil];
         assert(!panel.pauseButton.enabled);
-        awaitState(^BOOL { return [panel.status.stringValue containsString:@"VM suspended"]; },panel,"Pause was not confirmed");
+        awaitState(^BOOL {
+            NSString *phase=ficusString(panel.sessionState[@"phase"]);
+            return [phase isEqualToString:@"paused"] || [phase isEqualToString:@"failed"];
+        },panel,"No terminal pause result");
+        NSDictionary *state=panel.sessionState;
+        NSString *capture=ficusString(state[@"capture"]);
+        NSArray<NSString *> *preservedIntegrity=@[@"no-gaps-observed",@"gaps-observed",@"tail-unconfirmed"];
+        // Capture preservation is independent of whether the last interval was fully observed.
+        if (![state[@"phase"] isEqual:@"paused"] || ![state[@"vm"] isEqual:@"suspended"]
+            || ![state[@"collection"] isEqual:@"preserved"] || ![preservedIntegrity containsObject:ficusString(state[@"integrity"])]
+            || !capture.isAbsolutePath) {
+            fprintf(stderr,"Expected a paused session with a preserved capture: %s (%s)\n",
+                    panel.status.stringValue.UTF8String,ficusString(state[@"detail"]).UTF8String);
+            return 1;
+        }
+        NSString *notice=ficusString(state[@"detail"]);
+        BOOL captureShown=NO;
+        BOOL noticeShown=NO;
+        for (NSView *view in panel.panel.contentView.subviews) {
+            if ([view isKindOfClass:NSTextField.class]) {
+                NSString *text=((NSTextField *)view).stringValue;
+                if ([text isEqualToString:capture]) captureShown=YES;
+                if (notice.length && [text isEqualToString:notice]) noticeShown=YES;
+            }
+        }
+        assert(captureShown);
+        if ([state[@"tailUnconfirmed"] isEqual:@YES]) assert(noticeShown);
         assert(!panel.pauseButton.enabled && !panel.runButton.enabled);
-        puts("Native controls: collection ready, attributed alert and VM suspension passed.");
+        puts("Native controls: collection ready, attributed alert, VM suspension and capture preservation passed.");
         [panel disconnect];
         [panel.panel close];
     }
