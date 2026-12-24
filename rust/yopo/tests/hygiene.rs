@@ -10,6 +10,7 @@ const SOURCES: &[(&str, &str)] = &[
     ("discovery.rs", include_str!("../src/discovery.rs")),
     ("explain.rs", include_str!("../src/explain.rs")),
     ("icon.h", include_str!("../src/icon.h")),
+    ("inline.rs", include_str!("../src/inline.rs")),
     ("inspection.rs", include_str!("../src/inspection.rs")),
     ("lib.rs", include_str!("../src/lib.rs")),
     ("macos.m", include_str!("../src/macos.m")),

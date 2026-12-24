@@ -54,6 +54,8 @@ pub const MESSAGES: &[(&str, &str)] = &[
     ("pipe-shell", "A shell receives the output of another command as input."),
     ("inline-code", "The command passes code to an interpreter. Yopo does not parse this language."),
     ("inline-code", "The command pipes text to an interpreter as its program. Yopo cannot see that text."),
+    ("inline-fetch-run", "Inline code appears to fetch remote content and execute it. Yopo does not parse this language."),
+    ("inline-decode-run", "Inline code appears to decode text and execute it. Yopo does not parse this language."),
     ("dynamic-shell", "The command asks the shell to run text that exists only at run time (eval or source). Yopo cannot see that text."),
     ("automation", "The command invokes macOS automation."),
     ("hidden-answer", "A dialog mentions masked input. It may request sensitive information."),

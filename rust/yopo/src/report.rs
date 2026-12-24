@@ -61,7 +61,7 @@ fn category(id: &str) -> &'static str {
         "partial" => "Analysis limit",
         "invisible" | "download-run-obfuscated" | "masked-url" => "Obfuscation",
         "decode-run" => "Decode and run",
-        "inline-code" => "Inline code",
+        "inline-code" | "inline-fetch-run" | "inline-decode-run" => "Inline code",
         "zsh-pipe" => "Zsh input",
         "download-vulnerable-version" => "Known vulnerable version",
         "download-run-insecure" => "Insecure download",

@@ -3,7 +3,8 @@
 use super::actions::upload_argument;
 use super::{Scan, literal, unwrapped};
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::time::Instant;
 use tree_sitter::Node;
 
@@ -296,19 +297,20 @@ pub(crate) enum Upload {
     Sensitive,
 }
 
-/// Whether a pipeline stage reads a credential, browser or wallet store, or the
-/// Keychain.
-fn reads_store(mut stage: Node<'_>, s: &str) -> bool {
+/// The name and words of the command that a pipeline stage runs.
+fn stage_command<'t>(mut stage: Node<'t>, s: &str) -> Option<(String, Vec<Node<'t>>)> {
     // A redirect wraps the command it belongs to.
     if stage.kind() == "redirected_statement" {
         stage = stage.child_by_field_name("body").unwrap_or(stage);
     }
-    let Some((name, words)) = Some(stage)
+    Some(stage)
         .filter(|p| p.kind() == "command")
         .and_then(|command| unwrapped(command, s))
-    else {
-        return false;
-    };
+}
+
+/// Whether a command reads a credential, browser or wallet store, or the
+/// Keychain.
+fn reads_store(name: &str, words: &[Node<'_>], s: &str) -> bool {
     let raw: Vec<_> = words.iter().map(|w| &s[w.byte_range()]).collect();
     let args: Vec<_> = raw.iter().map(|a| literal(a).unwrap_or(a)).collect();
     let keychain = name == "security"
@@ -319,25 +321,46 @@ fn reads_store(mut stage: Node<'_>, s: &str) -> bool {
             )
         });
     keychain
-        || sensitive_files(&name, &args, &raw)
+        || sensitive_files(name, &args, &raw)
             .iter()
             .any(|sort| *sort != Named::Privacy)
 }
 
-/// The pipeline stages of one parsed layer that are fed by a command reading a
-/// store.
+/// What the pipeline stages of one parsed layer are fed by the stage before.
 #[derive(Default)]
 pub(crate) struct Feeds {
     read: HashSet<usize>,
+    /// Stages fed by a command reading a store.
     fed: HashSet<usize>,
+    /// Stages fed by a command that prints one word, and where that word is.
+    printed: HashMap<usize, Range<usize>>,
 }
 
 impl Feeds {
-    /// Whether the stage just before the command `n` reads a store. Each
-    /// pipeline is walked once, because asking a node for its neighbor walks
-    /// the pipeline again each time. `None` when the deadline passes during
-    /// the walk; the stages not reached are then not counted as fed.
+    /// Whether the stage just before the command `n` reads a store. `None` when
+    /// the deadline passes.
     fn feeds(&mut self, n: Node<'_>, s: &str, deadline: Instant) -> Option<bool> {
+        let stage = self.stage(n, s, deadline)?;
+        Some(self.fed.contains(&stage))
+    }
+
+    /// The only argument of the `echo` or `printf` just before the command `n`,
+    /// if that is what the stage before is. `None` when the deadline passes.
+    pub(crate) fn printed(
+        &mut self,
+        n: Node<'_>,
+        s: &str,
+        deadline: Instant,
+    ) -> Option<Option<Range<usize>>> {
+        let stage = self.stage(n, s, deadline)?;
+        Some(self.printed.get(&stage).cloned())
+    }
+
+    /// The stage that holds the command `n`, once its pipeline has been read.
+    /// Each pipeline is walked once, because asking a node for its neighbor
+    /// walks the pipeline again each time. `None` when the deadline passes
+    /// during the walk; the stages not reached are then not counted as fed.
+    fn stage(&mut self, n: Node<'_>, s: &str, deadline: Instant) -> Option<usize> {
         let mut stage = n;
         while let Some(parent) = stage
             .parent()
@@ -346,7 +369,7 @@ impl Feeds {
             stage = parent;
         }
         let Some(pipeline) = stage.parent().filter(|p| p.kind() == "pipeline") else {
-            return Some(false);
+            return Some(stage.id());
         };
         if self.read.insert(pipeline.id()) {
             let mut cursor = pipeline.walk();
@@ -358,13 +381,20 @@ impl Feeds {
                 if child.kind() == "comment" {
                     continue;
                 }
-                if previous.is_some_and(|stage| reads_store(stage, s)) {
-                    self.fed.insert(child.id());
+                if let Some((name, words)) = previous.and_then(|stage| stage_command(stage, s)) {
+                    if reads_store(&name, &words, s) {
+                        self.fed.insert(child.id());
+                    }
+                    if matches!(name.as_str(), "echo" | "printf")
+                        && let [only] = words.as_slice()
+                    {
+                        self.printed.insert(child.id(), only.byte_range());
+                    }
                 }
                 previous = Some(child);
             }
         }
-        Some(self.fed.contains(&stage.id()))
+        Some(stage.id())
     }
 }
 

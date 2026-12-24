@@ -3,6 +3,7 @@ mod actions;
 pub use actions::Action;
 mod applescript;
 mod explain;
+mod inline;
 mod monitor;
 pub mod reference;
 pub use monitor::{monitor_classify, selection_is_applescript};
@@ -972,7 +973,12 @@ impl Scan {
                 );
             }
             "osascript" => {
-                self.piped_code(n, Lang::Osascript, args, line);
+                let lang = Lang::Osascript;
+                self.piped_code(n, lang, args, line);
+                if let Some(code) = self.piped_program(n, s, lang, args, line, &mut layer.feeds) {
+                    self.inline(lang, &code, line, depth);
+                }
+                self.javascript(&raw, line, depth);
                 self.applescript(&raw, line, depth);
             }
             "zip" | "tar" | "ditto" => {
@@ -1180,15 +1186,17 @@ impl Scan {
             | "cat" | "true" | "false" => (),
             _ => {
                 if let Some(Sink::Interpreter(lang)) = sinks::sink(name) {
-                    if sinks::code_word(lang, args).is_some() {
-                        self.report.add(
-                            line,
-                            0,
-                            "inline-code",
-                            "The command passes code to an interpreter. Yopo does not parse this language.",
-                        );
+                    if let Some(at) = sinks::code_word(lang, args) {
+                        self.inline_code(line);
+                        if let Some(code) = command_name(raw[at]) {
+                            self.inline(lang, &code, line, depth);
+                        }
                     }
                     self.piped_code(n, lang, args, line);
+                    if let Some(code) = self.piped_program(n, s, lang, args, line, &mut layer.feeds)
+                    {
+                        self.inline(lang, &code, line, depth);
+                    }
                 }
                 self.report.partial(line);
             }
@@ -1210,6 +1218,16 @@ impl Scan {
             0,
             "dynamic-shell",
             "The command asks the shell to run text that exists only at run time (eval or source). Yopo cannot see that text.",
+        );
+    }
+
+    /// Note an interpreter that is given code as an argument.
+    fn inline_code(&mut self, line: usize) {
+        self.report.add(
+            line,
+            0,
+            "inline-code",
+            "The command passes code to an interpreter. Yopo does not parse this language.",
         );
     }
 

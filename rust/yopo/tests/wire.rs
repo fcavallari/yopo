@@ -9,6 +9,7 @@ fn scanner_messages() -> Vec<(String, String)> {
         include_str!("../src/lib.rs"),
         include_str!("../src/applescript.rs"),
         include_str!("../src/explain.rs"),
+        include_str!("../src/inline.rs"),
         include_str!("../src/sinks.rs"),
         include_str!("../src/rules.rs"),
     ] {
