@@ -24,6 +24,7 @@ pub fn selection_is_applescript(input: &str) -> bool {
 }
 
 fn language(input: &str) -> Option<Language> {
+    let mut fallback = None;
     for line in input.lines().map(str::trim) {
         if line.starts_with("#!") {
             return Some(if line.contains("osascript") {
@@ -88,8 +89,17 @@ fn language(input: &str) -> Option<Language> {
         {
             return Some(Language::Shell);
         }
+        if fallback_word(super::basename(first)) {
+            fallback = Some(Language::Shell);
+        }
     }
-    None
+    fallback
+}
+
+/// Command names that also start ordinary sentences ("source code below").
+/// They select the shell only when no other line selects an analyzer.
+fn fallback_word(name: &str) -> bool {
+    super::sinks::sink(name).is_some()
 }
 
 fn classify(bytes: &[u8]) -> Alert {

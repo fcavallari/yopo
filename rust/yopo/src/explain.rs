@@ -1,4 +1,4 @@
-use super::{Report, basename};
+use super::{Report, basename, sinks::Target};
 
 // Only fold literal command fragments. Never expand variables or substitutions.
 pub(super) fn command_name(word: &str) -> Option<String> {
@@ -164,8 +164,9 @@ impl Report {
         name: &str,
         disguised: bool,
         args: &[&str],
-        run: bool,
+        target: Option<Target>,
     ) -> bool {
+        let run = target.is_some();
         let DownloadOptions {
             insecure,
             redirects,
@@ -192,8 +193,12 @@ impl Report {
                 "The -k or --insecure option disables TLS certificate verification in curl.",
             );
         }
-        if run && (disguised || insecure) {
-            self.add(line,11,"remote-shell","The command feeds downloaded content to a shell. Yopo hasn't checked the remote content.");
+        if disguised || insecure {
+            match target {
+                Some(Target::Shell) => self.add(line,11,"remote-shell","The command feeds downloaded content to a shell. Yopo hasn't checked the remote content."),
+                Some(Target::Interpreter) => self.add(line,11,"remote-shell","The command feeds downloaded content to an interpreter. Yopo hasn't checked the remote content."),
+                None => (),
+            }
         }
         if redirects && (disguised || insecure) {
             self.add(

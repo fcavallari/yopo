@@ -149,12 +149,22 @@ fn wrapping_a_high_risk_command_keeps_it_high_risk() {
             if !input.contains('\n') {
                 variants.push(format!("{wrapper} {input}"));
             }
-            // The same wrapper in front of a shell that receives a pipe.
-            for shell in ["sh", "bash", "zsh"] {
-                let stage = format!("| {shell}");
+            // The same wrapper in front of a sink that receives a pipe.
+            for sink in [
+                "sh",
+                "bash",
+                "zsh",
+                "python3",
+                "perl",
+                "ruby",
+                "node",
+                "php",
+                "osascript",
+            ] {
+                let stage = format!("| {sink}");
                 if input.ends_with(&stage) {
                     variants.push(format!(
-                        "{} | {wrapper} {shell}",
+                        "{} | {wrapper} {sink}",
                         input.strip_suffix(&stage).unwrap().trim_end()
                     ));
                 }

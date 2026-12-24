@@ -9,10 +9,12 @@ pub use monitor::{monitor_classify, selection_is_applescript};
 pub mod remote;
 mod report;
 pub mod route;
+mod sinks;
 pub mod snippets;
 pub mod wire;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use explain::{command_name, normalized_name};
+use sinks::{Lang, Sink, Stdin, Target};
 use std::time::{Duration, Instant};
 
 const FINDING_LIMIT: usize = 64;
@@ -741,11 +743,26 @@ impl Scan {
         let next = n
             .next_named_sibling()
             .filter(|_| n.parent().is_some_and(|p| p.kind() == "pipeline"));
-        let destination = next
-            .and_then(|x| unwrapped(x, s))
-            .map(|(name, _)| name)
-            .filter(|v| shell(v));
-        let to_shell = destination.is_some();
+        // The next stage's name, when it runs what this command prints.
+        let mut destination = None;
+        if let Some((name, words)) = next.and_then(|x| unwrapped(x, s)) {
+            match sinks::sink(&name) {
+                Some(Sink::Shell) => destination = Some((name, Target::Shell)),
+                Some(Sink::Interpreter(lang)) => {
+                    let words: Vec<_> = words
+                        .iter()
+                        .map(|w| literal(text(*w)).unwrap_or(text(*w)))
+                        .collect();
+                    match sinks::stdin(lang, &words) {
+                        Stdin::Program => destination = Some((name, Target::Interpreter)),
+                        Stdin::Data => (),
+                        Stdin::Unknown => self.report.partial(line),
+                    }
+                }
+                _ => (),
+            }
+        }
+        let to_shell = matches!(destination, Some((_, Target::Shell)));
         let mut ancestor = n.parent();
         let mut substitution = false;
         while let Some(p) = ancestor {
@@ -761,11 +778,17 @@ impl Scan {
             && ancestor
                 .and_then(|x| unwrapped(x, s))
                 .is_some_and(|(v, _)| shell(&v));
-        let run = to_shell || shell_sub;
+        // The installer preview describes shells only. Findings use `target`,
+        // which names the closest sink: the pipe before the shell around it.
+        let shell_run = to_shell || shell_sub;
+        let target = match &destination {
+            Some((_, target)) => Some(*target),
+            None => shell_run.then_some(Target::Shell),
+        };
         // rustup probes TLS backends with version-only commands. Keep checking
         // invocations with additional arguments or output sent to a shell.
         if self.installer
-            && !run
+            && !shell_run
             && !elevated
             && !disguised
             && matches!(name, "curl" | "wget")
@@ -782,7 +805,7 @@ impl Scan {
                 executable: &resolved,
                 args,
                 elevated,
-                run,
+                run: shell_run,
             });
         }
         match name {
@@ -791,9 +814,9 @@ impl Scan {
                 self.report.targets.consider(name, args, depth);
                 let risky = self
                     .report
-                    .explain_download(line, name, disguised, args, run);
-                if risky && run {
-                    if let Some(dest) = destination {
+                    .explain_download(line, name, disguised, args, target);
+                if risky && target.is_some() {
+                    if let Some((dest, _)) = destination {
                         self.report.preview(
                             line,
                             "Reconstructed flow · arguments omitted",
@@ -810,7 +833,9 @@ impl Scan {
                     }
                     return;
                 }
+                // The listed sources are shell scripts.
                 let known = !risky
+                    && target != Some(Target::Interpreter)
                     && name == "curl"
                     && args.iter().filter(|a| listed(a)).count() == 1
                     && args.iter().all(|a| {
@@ -822,21 +847,30 @@ impl Scan {
                         line,
                         0,
                         "download-listed",
-                        if run {
+                        if target.is_some() {
                             "Known installation source. The response may run in a shell. Yopo hasn't checked the remote content."
                         } else {
                             "Known installation source. The command requests a download. Yopo hasn't checked the remote content."
                         },
                     );
-                } else if run && args.iter().any(|v| v.starts_with("http://")) {
-                    self.report.add(
-                        line,
-                        11,
-                        "download-run-insecure",
-                        "The command links an unencrypted HTTP download to a shell.",
-                    );
-                } else if run {
-                    self.report.add(line,10,"download-run-unlisted","The command links a download from an unfamiliar source to a shell. Yopo hasn't checked the remote content.");
+                } else if let Some(target) = target {
+                    let http = args.iter().any(|v| v.starts_with("http://"));
+                    match (target, http) {
+                        (Target::Shell, true) => self.report.add(
+                            line,
+                            11,
+                            "download-run-insecure",
+                            "The command links an unencrypted HTTP download to a shell.",
+                        ),
+                        (Target::Interpreter, true) => self.report.add(
+                            line,
+                            11,
+                            "download-run-insecure",
+                            "The command links an unencrypted HTTP download to an interpreter.",
+                        ),
+                        (Target::Shell, false) => self.report.add(line,10,"download-run-unlisted","The command links a download from an unfamiliar source to a shell. Yopo hasn't checked the remote content."),
+                        (Target::Interpreter, false) => self.report.add(line,10,"download-run-unlisted","The command links a download from an unfamiliar source to an interpreter. Yopo hasn't checked the remote content."),
+                    }
                 } else {
                     self.report.add(
                         line,
@@ -878,7 +912,10 @@ impl Scan {
                     "The command requests access to the clipboard.",
                 );
             }
-            "osascript" => self.applescript(&raw, line, depth),
+            "osascript" => {
+                self.piped_code(n, Lang::Osascript, args, line);
+                self.applescript(&raw, line, depth);
+            }
             "zip" | "tar" | "ditto" => {
                 self.report.add(line,0,"archive","An archive or copy utility appears in the command. Check which files it references.");
                 self.report.partial(line);
@@ -966,20 +1003,27 @@ impl Scan {
                 }
             }
             "base64" | "rev" | "xxd" | "openssl"
-                if (run || name == "base64")
+                if (target.is_some() || name == "base64")
                     && (name == "rev"
                         || has("-d")
                         || has("-D")
                         || has("--decode")
                         || has("-r")) =>
             {
-                if run {
-                    self.report.add(
+                match target {
+                    Some(Target::Shell) => self.report.add(
                         line,
                         11,
                         "decode-run",
                         "The command links a decoding step to a shell.",
-                    );
+                    ),
+                    Some(Target::Interpreter) => self.report.add(
+                        line,
+                        11,
+                        "decode-run",
+                        "The command links a decoding step to an interpreter.",
+                    ),
+                    None => (),
                 }
                 let encoded = n
                     .prev_named_sibling()
@@ -996,13 +1040,14 @@ impl Scan {
                     .and_then(|a| STANDARD.decode(a).ok())
                     .and_then(|b| String::from_utf8(b).ok())
                 {
-                    if run {
+                    if target == Some(Target::Shell) {
                         layer.decoded_stage = Some(n.id());
                         self.nested(line, "Decoded Base64", &inner, depth);
                     } else {
+                        // Another language, or text that nothing runs.
                         self.report.preview(line, "Decoded Base64", &inner);
                     }
-                } else if run {
+                } else if target.is_some() {
                     self.report.partial(line);
                 }
             }
@@ -1056,7 +1101,35 @@ impl Scan {
             }
             "echo" | "printf" | "ls" | "pwd" | "whoami" | "date" | "id" | "uname" | "base64"
             | "cat" | "true" | "false" => (),
-            _ => self.report.partial(line),
+            _ => {
+                if let Some(Sink::Interpreter(lang)) = sinks::sink(name) {
+                    if sinks::code_word(lang, args).is_some() {
+                        self.report.add(
+                            line,
+                            0,
+                            "inline-code",
+                            "The command passes code to an interpreter. Yopo does not parse this language.",
+                        );
+                    }
+                    self.piped_code(n, lang, args, line);
+                }
+                self.report.partial(line);
+            }
+        }
+    }
+
+    /// Note an interpreter that reads its program from the previous pipeline stage.
+    fn piped_code(&mut self, n: Node<'_>, lang: Lang, args: &[&str], line: usize) {
+        if n.prev_named_sibling().is_some()
+            && n.parent().is_some_and(|p| p.kind() == "pipeline")
+            && sinks::stdin(lang, args) == Stdin::Program
+        {
+            self.report.add(
+                line,
+                0,
+                "inline-code",
+                "The command pipes text to an interpreter as its program. Yopo cannot see that text.",
+            );
         }
     }
 }
