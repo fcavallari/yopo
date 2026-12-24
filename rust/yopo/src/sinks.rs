@@ -63,10 +63,11 @@ pub(crate) fn sink(name: &str) -> Option<Sink> {
 
 /// What one word before the script name means to an interpreter.
 enum Word {
-    /// The next word is code.
-    Code,
-    /// The program is elsewhere, and no word holds only its code: a module, a
-    /// file or an address comes next, or code is attached to this option.
+    /// The rest of this word from this byte on is code. When the word ends
+    /// there, the next word is code.
+    Code(usize),
+    /// The program is elsewhere: a module, a file or an address comes next, or
+    /// the code attached to this option is empty.
     Elsewhere,
     /// The next word is this option's value.
     Valued,
@@ -85,28 +86,37 @@ fn cluster(word: &str, set: &str) -> bool {
 
 fn option(lang: Lang, word: &str) -> Word {
     let attached = |option| word.strip_prefix(option).is_some_and(|v| !v.is_empty());
-    // Whether `word` is a cluster from `set` with `last` added at its end.
-    let ending = |set, last: char| word.strip_suffix(last).is_some_and(|w| cluster(w, set));
+    // Where the code starts when, after any letters from `set`, the next letter
+    // is `option`. Any other letter may take the rest of the word as its value.
+    let code_after = |set: &str, option: char| {
+        let letters = word.strip_prefix('-')?;
+        let at = letters.find(|c| !set.contains(c))?;
+        letters[at..]
+            .starts_with(option)
+            .then_some(Word::Code(1 + at + option.len_utf8()))
+    };
     match lang {
         Lang::Python => {
             // Clusters and attached values: accepted, not in the manual page.
             let alone = "bBdEiIOPqRsSuvx";
+            if let Some(code) = code_after(alone, 'c') {
+                return code;
+            }
             match word {
-                "-c" => Word::Code,
                 "-m" => Word::Elsewhere,
                 "-W" | "-X" => Word::Valued,
-                _ if ending(alone, 'c') => Word::Code,
-                _ if ending(alone, 'm') => Word::Elsewhere,
+                _ if word.strip_suffix('m').is_some_and(|w| cluster(w, alone)) => Word::Elsewhere,
                 _ if cluster(word, alone) || attached("-W") || attached("-X") => Word::Alone,
                 _ => Word::Unknown,
             }
         }
         Lang::Perl => {
             let octal = |digits: &str| digits.bytes().all(|b| matches!(b, b'0'..=b'7'));
-            let code = "acnplswtTuUWX01234567";
+            let alone = "acnplswtTuUWX01234567";
+            if let Some(code) = code_after(alone, 'e').or_else(|| code_after(alone, 'E')) {
+                return code;
+            }
             match word {
-                "-e" | "-E" => Word::Code,
-                _ if ending(code, 'e') || ending(code, 'E') => Word::Code,
                 _ if cluster(word, "acnplswtTuUWX")
                     || word.strip_prefix("-0").is_some_and(octal)
                     || word.starts_with("-i")
@@ -117,26 +127,28 @@ fn option(lang: Lang, word: &str) -> Word {
                 _ => Word::Unknown,
             }
         }
-        Lang::Ruby => match word {
-            "-e" => Word::Code,
+        // Clusters that hold the code option: accepted, not in the manual page.
+        Lang::Ruby => code_after("anplw", 'e').unwrap_or_else(|| match word {
             "-r" | "-I" | "-C" | "-E" => Word::Valued,
             "-W" | "-W0" | "-W1" | "-W2" => Word::Alone,
             // Accepted, not in the manual page.
-            _ if ending("anplw", 'e') => Word::Code,
             _ if attached("-r") || attached("-I") => Word::Alone,
             // Not `-v`: on its own it prints the version and quits.
             _ if cluster(word, "anplwd") => Word::Alone,
             _ => Word::Unknown,
-        },
+        }),
         Lang::Node => match word {
-            "-e" | "--eval" | "-p" | "--print" => Word::Code,
+            "--eval" | "--print" => Word::Code(word.len()),
             "-r" | "--require" | "-C" | "--conditions" => Word::Valued,
             "-i" | "--interactive" => Word::Alone,
             // Accepted, not in the manual page, up to the documented names.
-            "-pe" => Word::Code,
             "--import" => Word::Valued,
             _ if word.starts_with("--import=") => Word::Alone,
-            _ if word.starts_with("--eval=") || word.starts_with("--print=") => Word::Elsewhere,
+            "--eval=" | "--print=" => Word::Elsewhere,
+            _ if attached("--eval=") => Word::Code("--eval=".len()),
+            _ if attached("--print=") => Word::Code("--print=".len()),
+            _ if word.starts_with("-pe") => Word::Code(3),
+            _ if word.starts_with("-e") || word.starts_with("-p") => Word::Code(2),
             _ if word
                 .split_once('=')
                 .is_some_and(|(name, _)| NODE_SETTINGS.contains(&name)) =>
@@ -146,7 +158,7 @@ fn option(lang: Lang, word: &str) -> Word {
             _ => Word::Unknown,
         },
         Lang::Php => match word {
-            "-r" | "-B" | "-R" | "-E" => Word::Code,
+            _ if ["-r", "-B", "-R", "-E"].iter().any(|o| word.starts_with(o)) => Word::Code(2),
             "-f" | "-F" | "-S" | "-t" => Word::Elsewhere,
             "-d" | "-c" => Word::Valued,
             "-n" | "-q" | "-a" => Word::Alone,
@@ -157,7 +169,7 @@ fn option(lang: Lang, word: &str) -> Word {
             _ => Word::Unknown,
         },
         Lang::Osascript => match word {
-            "-e" => Word::Code,
+            "-e" => Word::Code(2),
             "-l" | "-s" => Word::Valued,
             "-i" => Word::Alone,
             _ => Word::Unknown,
@@ -198,8 +210,9 @@ const NODE_SETTINGS: &[&str] = &[
 /// Where an interpreter's words say its program is.
 struct Program {
     stdin: Stdin,
-    /// Index of the word that holds code.
-    code: Option<usize>,
+    /// Index of the word that holds code, and the byte where the code starts.
+    /// The byte is 0 unless the code is attached to its option.
+    code: Option<(usize, usize)>,
     /// Index of the word that names the script file.
     script: Option<usize>,
 }
@@ -224,9 +237,13 @@ fn walk(lang: Lang, args: &[&str]) -> Program {
         }
         let next = Some(at + 1).filter(|i| *i < args.len());
         at += match option(lang, word) {
-            Word::Code => {
+            Word::Code(from) => {
                 return Program {
-                    code: next,
+                    code: if from < word.len() {
+                        Some((at, from))
+                    } else {
+                        next.map(|next| (next, 0))
+                    },
                     ..settled(Stdin::Data)
                 };
             }
@@ -287,12 +304,12 @@ pub(crate) fn stdin(lang: Lang, args: &[&str]) -> Stdin {
     walk(lang, args).stdin
 }
 
-/// Index of the word that holds code after `-c`, `-e` and the like. None when
-/// an unknown option comes first. Also None, though `stdin` is `Data`:
-/// - after an option that names a module, a file or an address (python `-m`;
-///   php `-f`, `-F`, `-S`, `-t`), because that word is not code;
-/// - for node's `--eval=…` and `--print=…`, where the code is attached to the
-///   option word and is not inspected.
-pub(crate) fn code_word(lang: Lang, args: &[&str]) -> Option<usize> {
+/// Index of the word that holds the code of `-c`, `-e` and the like, and the
+/// byte in it where the code starts: 0 when the code has a word of its own, and
+/// otherwise where the option it is attached to ends. None when an unknown
+/// option comes first. Also None, though `stdin` is `Data`, after an option that
+/// names a module, a file or an address (python `-m`; php `-f`, `-F`, `-S`,
+/// `-t`), because that word is not code.
+pub(crate) fn code_word(lang: Lang, args: &[&str]) -> Option<(usize, usize)> {
     walk(lang, args).code
 }

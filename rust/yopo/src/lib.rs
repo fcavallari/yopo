@@ -528,7 +528,8 @@ fn substituted(n: Node<'_>, source: &str) -> Option<Target> {
         printed
             && match sink {
                 Sink::Eval => true,
-                Sink::Interpreter(lang) => sinks::code_word(lang, &args) == Some(at),
+                // Not when the code is attached to its option.
+                Sink::Interpreter(lang) => sinks::code_word(lang, &args) == Some((at, 0)),
                 // The caller handles command substitutions into a shell. For
                 // `source` they name a file.
                 Sink::Shell | Sink::Source => false,
@@ -1200,9 +1201,15 @@ impl Scan {
             | "cat" | "true" | "false" => (),
             _ => {
                 if let Some(Sink::Interpreter(lang)) = sinks::sink(name) {
-                    if let Some(at) = sinks::code_word(lang, args) {
+                    if let Some((at, from)) = sinks::code_word(lang, args) {
                         self.inline_code(line);
-                        if let Some(code) = command_name(raw[at]) {
+                        let code = if from > 0 && args[at] != raw[at] {
+                            // One pair of quotes holds the option and the code.
+                            Some(args[at][from..].to_owned())
+                        } else {
+                            command_name(&raw[at][from..])
+                        };
+                        if let Some(code) = code {
                             self.inline(lang, &code, line, depth);
                         }
                     }

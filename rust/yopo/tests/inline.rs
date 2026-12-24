@@ -249,6 +249,97 @@ fn any_space_the_language_allows_can_follow_a_name() {
 }
 
 #[test]
+fn code_attached_to_its_option_is_read() {
+    for input in [
+        "python3 -c'import base64;exec(base64.b64decode(\"cHJpbnQoMSk=\"))'",
+        "python3 -c\"import base64;exec(base64.b64decode('cHJpbnQoMSk='))\"",
+        "python3 -uc'import base64;exec(base64.b64decode(\"cHJpbnQoMSk=\"))'",
+        "python3 -W error -c'exec(b64decode(\"cHJpbnQoMSk=\"))'",
+        "sudo python3 '-cexec(b64decode(\"cHJpbnQoMSk=\"))'",
+        "perl -MMIME::Base64 -e'eval(decode_base64(\"cHJpbnQgMQ==\"))'",
+        "perl -E'eval(decode_base64(\"cHJpbnQgMQ==\"))'",
+        "perl -ne'eval(decode_base64($_))'",
+        "perl -pe'eval(decode_base64($_))'",
+        "perl -lne'eval(decode_base64($_))'",
+        "ruby -rbase64 -e'eval(Base64.decode64(\"cHV0cyAx\"))'",
+        "ruby -ne'eval(Base64.decode64(\"cHV0cyAx\"))'",
+        "php -r'eval(base64_decode(\"ZWNobyAxOw==\"));'",
+        "php -R'eval(base64_decode(\"ZWNobyAxOw==\"));'",
+        "node -e'eval(atob(\"MQ==\"))'",
+        "node -p'eval(atob(\"MQ==\"))'",
+        "node -pe'eval(atob(\"MQ==\"))'",
+        "node --eval='eval(atob(\"MQ==\"))'",
+        "node --print='eval(atob(\"MQ==\"))'",
+    ] {
+        assert_eq!(decode_level(input), 11, "{input}");
+    }
+    let input = "python3 -c'import os;os.system(\"security dump-keychain\")'";
+    assert!(reads_keychain_command(input), "{input}");
+}
+
+#[test]
+fn attached_code_behaves_as_the_separate_word_does() {
+    let found = |input: &str| {
+        let report = check(input);
+        let ids: Vec<_> = report.findings.iter().map(|f| f.id).collect();
+        (report.risk(), report.coverage(), ids)
+    };
+    for (attached, separate) in [
+        ("python3 -c'print(1)'", "python3 -c 'print(1)'"),
+        ("python3 -cprint", "python3 -c print"),
+        (
+            "python3 -W error -c'print(1)'",
+            "python3 -W error -c 'print(1)'",
+        ),
+        ("python3 -c\"$X\"", "python3 -c \"$X\""),
+        ("perl -ne'print'", "perl -ne 'print'"),
+        ("node --eval='1'", "node -e '1'"),
+        ("node --print='1'", "node -p '1'"),
+        (
+            "curl -k https://get.invalid/x | python3 -c'print(1)'",
+            "curl -k https://get.invalid/x | python3 -c 'print(1)'",
+        ),
+        // Nothing is read after an option that is not known.
+        ("python3 --mystery -c'x'", "python3 --mystery -c 'x'"),
+    ] {
+        assert_eq!(found(attached), found(separate), "{attached}");
+    }
+    assert_eq!(decode_level("python3 -c'print(1)'"), 0);
+}
+
+#[test]
+fn a_cluster_that_does_not_end_in_the_code_option_holds_no_code() {
+    // Code would be reported at 11 in each of these.
+    for input in [
+        // `-i`, `-W`, `-M` and `-r` take the rest of the word as their value.
+        "perl -pie'eval(decode_base64($_))' f.txt",
+        "perl -i-e'eval(decode_base64($_))' f.txt",
+        "python3 -Wc'exec(b64decode(x))' f.py",
+        "perl -Me'eval(decode_base64($_))' f.pl",
+        "ruby -re'eval(Base64.decode64(x))' f.rb",
+        "python3 --mystery -c'exec(b64decode(x))'",
+        "node --eval= 'eval(atob(\"MQ==\"))'",
+    ] {
+        let report = check(input);
+        assert_eq!(report.risk(), "Inconclusive", "{input}: {report:?}");
+        for id in ["inline-code", "inline-decode-run"] {
+            assert!(report.findings.iter().all(|f| f.id != id), "{input}: {id}");
+        }
+    }
+    for input in ["perl -pi -e's/a/b/' f.txt", "perl -pie's/a/b/' f.txt"] {
+        let report = check(input);
+        assert_eq!(report.risk(), "Inconclusive", "{input}: {report:?}");
+        assert!(
+            report
+                .findings
+                .iter()
+                .all(|f| matches!(f.id, "partial" | "inline-code")),
+            "{input}: {report:?}"
+        );
+    }
+}
+
+#[test]
 fn a_local_file_is_not_a_fetch() {
     for (input, fetches) in [
         ("php -r 'eval(file_get_contents(\"a.php\"));'", false),
@@ -663,6 +754,14 @@ fn unclosed_calls_are_read_quickly() {
     much_code_stays_quick(
         "unclosed exec",
         &format!("python3 -c '{}'", "exec(".repeat(26_000)),
+    );
+    much_code_stays_quick(
+        "attached unclosed exec",
+        &format!("python3 -c'{}'", "exec(".repeat(26_000)),
+    );
+    much_code_stays_quick(
+        "a long cluster before attached code",
+        &format!("perl -{}e'print'", "n".repeat(128_000)),
     );
 }
 
