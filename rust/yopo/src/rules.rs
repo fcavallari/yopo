@@ -1,6 +1,7 @@
 //! Findings that need only a command's name and words, or a redirect's destination.
 
 use super::actions::upload_argument;
+use super::explain::{command_name, normalized_name};
 use super::{Scan, literal, unwrapped};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -141,6 +142,74 @@ fn shell_startup_file(path: &str) -> bool {
 /// Whether the path is one of the shell's network connections.
 fn socket_path(path: &str) -> bool {
     path.starts_with("/dev/tcp/") || path.starts_with("/dev/udp/")
+}
+
+/// How many parts of one statement are read to tell a port check. A fixed bound
+/// keeps a statement with many redirects linear to read. A longer statement is
+/// not a port check.
+const PORT_CHECK_PARTS: usize = 32;
+
+/// Whether the shell passes the word on without expanding anything in it.
+fn literal_word(word: &str) -> bool {
+    literal(word) == Some("")
+        || (command_name(word).is_some() && !word.contains("<(") && !word.contains(">("))
+}
+
+/// Whether `n`, a redirect to or from a socket, only checks that a port
+/// answers: it opens the connection for nothing, or for a command that at most
+/// prints literal text, and no other stream leaves the statement.
+fn port_check(n: Node<'_>, s: &str) -> bool {
+    let plain = n
+        .child(0)
+        .is_some_and(|operator| matches!(operator.kind(), "<" | ">"));
+    // The grammar reads some descriptor numbers as a word in front.
+    if !plain || s[..n.start_byte()].ends_with(|c: char| c.is_ascii_digit()) {
+        return false;
+    }
+    // The nodes that make up one statement. `!` changes only its result.
+    let whole = |kind| matches!(kind, "command" | "redirected_statement" | "negated_command");
+    let mut statement = n;
+    while let Some(parent) = statement.parent().filter(|p| whole(p.kind())) {
+        statement = parent;
+    }
+    if statement.parent().is_some_and(|p| p.kind() == "pipeline") {
+        return false;
+    }
+    // The command's name and arguments, in the order they are written.
+    let mut words = Vec::new();
+    let mut parts = vec![statement];
+    while let Some(part) = parts.pop() {
+        if part.named_child_count() > PORT_CHECK_PARTS {
+            return false;
+        }
+        match part.kind() {
+            kind if whole(kind) => {
+                let inside: Vec<_> = super::children(part).collect();
+                parts.extend(inside.into_iter().rev());
+            }
+            "file_redirect" => {
+                let mut cursor = part.walk();
+                let mut destinations = part.children_by_field_name("destination", &mut cursor);
+                let target = destinations.next().map(|d| path_text(&s[d.byte_range()]));
+                if part.id() != n.id() && target.as_deref() != Some("/dev/null") {
+                    return false;
+                }
+                // The grammar hangs the words after the target here.
+                words.extend(destinations);
+            }
+            "command_name" | "word" | "string" | "raw_string" | "number" | "concatenation" => {
+                words.push(part);
+            }
+            // Another sort of statement, a substitution, a here-document, or an
+            // assignment, which can run a command that reads the socket.
+            _ => return false,
+        }
+    }
+    let mut words = words.iter().map(|word| &s[word.byte_range()]);
+    words.next().is_none_or(|name| {
+        normalized_name(name)
+            .is_some_and(|name| matches!(name.as_str(), "echo" | "printf" | ":" | "true"))
+    }) && words.all(literal_word)
 }
 
 /// Whether the word after this option names how the command proves who it is,
@@ -295,6 +364,25 @@ pub(crate) enum Upload {
     Nothing,
     Data,
     Sensitive,
+}
+
+/// Whether `n` is a redirected statement whose redirects touch only standard
+/// input or standard error, so what the statement prints still goes to the next
+/// stage. False when the deadline passes; the walk of the layer records that.
+pub(crate) fn keeps_output(n: Node<'_>, s: &str, deadline: Instant) -> bool {
+    let mut cursor = n.walk();
+    n.kind() == "redirected_statement"
+        && n.children_by_field_name("redirect", &mut cursor)
+            .all(|redirect| {
+                Instant::now() <= deadline
+                    && redirect.kind() == "file_redirect"
+                    && match redirect.child_by_field_name("descriptor") {
+                        Some(descriptor) => matches!(&s[descriptor.byte_range()], "0" | "2"),
+                        // Without a number, `<` means standard input. The other
+                        // operators mean standard output.
+                        None => s[redirect.byte_range()].starts_with('<'),
+                    }
+            })
 }
 
 /// The name and words of the command that a pipeline stage runs.
@@ -482,7 +570,9 @@ impl Scan {
         };
         let path = path_text(&s[destination.byte_range()]);
         if socket_path(&path) {
-            self.reverse_shell(line);
+            // A substitution in the path can send what it prints.
+            let check = !path.contains('`') && !path.contains("$(") && port_check(n, s);
+            self.reverse_shell(line, if check { 10 } else { 11 });
         }
         if output {
             self.write_destination(&path, line);
@@ -522,7 +612,7 @@ impl Scan {
                 .report
                 .findings
                 .iter()
-                .any(|f| f.id == "reverse-shell" && f.line == line)
+                .any(|f| f.id == "reverse-shell" && f.level == 11 && f.line == line)
             {
                 continue;
             }
@@ -531,7 +621,7 @@ impl Scan {
             if origin.is_none() {
                 self.report.evidence.position.span = Some((offset + at, offset + text.len()));
             }
-            self.reverse_shell(line);
+            self.reverse_shell(line, 11);
         }
     }
 
@@ -575,7 +665,9 @@ impl Scan {
                     "The command requests a password check against the local account directory.",
                 );
             }
-            "nc" | "netcat" | "ncat" if attaches_program(name, args) => self.reverse_shell(line),
+            "nc" | "netcat" | "ncat" if attaches_program(name, args) => {
+                self.reverse_shell(line, 11)
+            }
             "tccutil" if args.first() == Some(&"reset") => self.privacy_permissions(line),
             "tee" => {
                 for word in args.iter().filter(|a| !a.starts_with('-')) {
@@ -610,10 +702,10 @@ impl Scan {
         }
     }
 
-    pub(super) fn reverse_shell(&mut self, line: usize) {
+    fn reverse_shell(&mut self, line: usize, level: i32) {
         self.report.add(
             line,
-            11,
+            level,
             "reverse-shell",
             "The command requests a connection that can attach a shell or program to a network address.",
         );

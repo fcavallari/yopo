@@ -28,3 +28,9 @@ Inconclusive|download-run-,dynamic-shell,inline-code|while read -r x; do :; done
 Inconclusive|inline-fetch,inline-decode|python3 -c "import re,base64;p=re.compile('a');print(base64.b64decode('YQ=='))"
 Inconclusive|inline-fetch,inline-decode|node -e "const m=/a/.exec('a');console.log(atob('YQ=='))"
 Inconclusive|inline-fetch,inline-decode|node -e "console.log(Buffer.from('a').toString('hex'));eval('1')"
+Suspicious|-|echo > /dev/tcp/localhost/5432
+Suspicious|-|(echo > /dev/tcp/localhost/5432) 2>/dev/null && echo open
+Suspicious|-|until (echo > /dev/tcp/db/5432) 2>/dev/null; do sleep 1; done
+Suspicious|-|: < /dev/tcp/127.0.0.1/8080
+Suspicious|-|bash -c '</dev/tcp/localhost/5432'
+Suspicious|-|echo > /dev/tcp/$host/$port 2>/dev/null

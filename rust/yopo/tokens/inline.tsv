@@ -21,6 +21,12 @@ python|decode|call|bytes.fromhex
 python|decode|call|unhexlify
 python|decode|call|zlib.decompress
 python|decode|call|codecs.decode
+python|decode|call|urlsafe_b64decode
+python|decode|call|standard_b64decode
+python|decode|call|b32decode
+python|decode|call|b16decode
+python|decode|call|b85decode
+python|decode|call|a85decode
 perl|shell|bare|system
 perl|shell|bare|exec
 perl|shell|tick|`
@@ -43,6 +49,8 @@ ruby|fetch|mark|Net::HTTP
 ruby|fetch|call|URI.open
 ruby|fetch|mark|TCPSocket
 ruby|decode|call|decode64
+ruby|decode|call|strict_decode64
+ruby|decode|call|urlsafe_decode64
 node|shell|call|execSync
 node|shell|call|spawnSync
 node|shell|mark|child_process

@@ -787,9 +787,16 @@ impl Scan {
             }
         }
         let has = |v: &str| args.contains(&v);
-        let next = n
-            .next_named_sibling()
-            .filter(|_| n.parent().is_some_and(|p| p.kind() == "pipeline"));
+        let piped = |stage: Node<'_>| stage.parent().is_some_and(|p| p.kind() == "pipeline");
+        // The grammar wraps a redirect around its command and the stages before
+        // it. That wrapper is then the stage whose output this command prints.
+        let redirected = n
+            .parent()
+            .filter(|p| p.kind() == "pipeline" && n.next_named_sibling().is_none())
+            .map_or(n.parent(), |pipeline| pipeline.parent())
+            .filter(|p| piped(*p) && rules::keeps_output(*p, s, self.deadline));
+        let stage = redirected.unwrap_or(n);
+        let next = stage.next_named_sibling().filter(|_| piped(stage));
         // The next stage's name, when it runs what this command prints.
         let mut destination = None;
         if let Some((name, words)) = next.and_then(|x| unwrapped(x, s)) {
@@ -813,7 +820,9 @@ impl Scan {
                 _ => (),
             }
         }
-        let to_shell = destination.as_ref().is_some_and(|(name, _)| shell(name));
+        // The installer preview does not look through a redirect.
+        let to_shell =
+            redirected.is_none() && destination.as_ref().is_some_and(|(name, _)| shell(name));
         let mut ancestor = n.parent();
         let mut substitution = false;
         while let Some(p) = ancestor {
@@ -1169,7 +1178,12 @@ impl Scan {
                 }
             }
             "eval" => {
-                let words: Option<Vec<_>> = raw.iter().map(|a| command_name(a)).collect();
+                let words: Option<Vec<_>> = raw
+                    .iter()
+                    // An empty word is static, though it resolves to no text.
+                    .filter(|a| literal(a) != Some(""))
+                    .map(|a| command_name(a))
+                    .collect();
                 match words {
                     Some(words) => {
                         self.unobserved(line, "Text passed to the shell", &words.join(" "), depth)

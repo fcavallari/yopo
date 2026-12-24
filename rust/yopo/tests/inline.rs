@@ -122,6 +122,53 @@ fn only_a_decoder_inside_the_call_is_high_risk() {
 }
 
 #[test]
+fn every_common_name_of_a_decoder_is_read() {
+    for (level, input) in [
+        (
+            11,
+            "python3 -c 'import base64;exec(base64.urlsafe_b64decode(\"cHJpbnQoMSk=\"))'",
+        ),
+        (
+            11,
+            "python3 -c 'import base64;exec(base64.b32decode(\"OBZGS3TUFAYSS===\"))'",
+        ),
+        (
+            11,
+            "ruby -e 'require \"base64\";eval(Base64.strict_decode64(\"cHV0cyAx\"))'",
+        ),
+        // Nothing here executes.
+        (
+            0,
+            "python3 -c 'import base64;print(base64.b32decode(\"ME======\"))'",
+        ),
+    ] {
+        assert_eq!(decode_level(input), level, "{input}");
+    }
+}
+
+/// The module name alone executes, but holds nothing. Only the call to `exec`
+/// after it can hold the decoder.
+#[test]
+fn the_call_after_the_module_name_holds_a_decoder() {
+    for (level, input) in [
+        (
+            11,
+            "node -e \"require('child_process').exec(atob('YQ=='))\"",
+        ),
+        (
+            11,
+            "node -e 'require(\"child_process\").exec(atob(\"YQ==\"))'",
+        ),
+        (
+            10,
+            "node -e \"require('child_process').other(atob('YQ=='))\"",
+        ),
+    ] {
+        assert_eq!(decode_level(input), level, "{input}");
+    }
+}
+
+#[test]
 fn a_call_without_parentheses_holds_only_the_name_it_starts_with() {
     for (level, input) in [
         // The name in prose, in an earlier statement and in a comment.

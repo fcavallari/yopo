@@ -133,6 +133,17 @@ fn a_sink_name_alone_selects_the_shell() {
 }
 
 #[test]
+fn a_decoder_with_silenced_errors_raises_an_alert() {
+    let input = "echo cHJpbnQoMSk= | base64 -d 2>/dev/null | python3";
+    assert_eq!(monitor_classify(input.as_bytes()), 2);
+}
+
+#[test]
+fn a_port_check_raises_the_suspicious_alert() {
+    assert_eq!(monitor_classify(b"echo > /dev/tcp/localhost/5432"), 1);
+}
+
+#[test]
 fn silent_and_byte_limits() {
     for input in [
         "",
