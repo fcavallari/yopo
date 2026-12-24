@@ -66,7 +66,9 @@ fn category(id: &str) -> &'static str {
         "download-vulnerable-version" => "Known vulnerable version",
         "download-run-insecure" => "Insecure download",
         "redirects" => "Redirects",
-        "pipe-shell" | "remote-shell" | "apple-shell" | "apple-shell-unknown" => "Shell execution",
+        "pipe-shell" | "remote-shell" | "apple-shell" | "apple-shell-unknown" | "dynamic-shell" => {
+            "Shell execution"
+        }
         "launch-path" | "launch-service" => "Persistence",
         "browser-data" | "wallet-data" | "keychain-access" | "read-clipboard" => "Sensitive data",
         "automation" | "hidden-answer" | "run-script" => "AppleScript",

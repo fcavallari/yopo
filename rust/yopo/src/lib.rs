@@ -495,6 +495,46 @@ fn unwrapped<'t>(command: Node<'t>, source: &str) -> Option<(String, Vec<Node<'t
     }
     None
 }
+/// The sink that runs what `n` prints, when a substitution around `n` stands
+/// where the enclosing command takes its code.
+fn substituted(n: Node<'_>, source: &str) -> Option<Target> {
+    // `word` ends as the enclosing command's own argument.
+    let (mut word, mut enclosing) = (n, n.parent()?);
+    let mut printed = false;
+    while enclosing.kind() != "command" {
+        // A redirect feeds a stream. It is not an argument.
+        if word.kind() == "process_substitution" && enclosing.kind() == "file_redirect" {
+            return None;
+        }
+        printed |= enclosing.kind() == "command_substitution";
+        (word, enclosing) = (enclosing, enclosing.parent()?);
+    }
+    let (name, args) = unwrapped(enclosing, source)?;
+    let at = args.iter().position(|arg| arg.id() == word.id())?;
+    let args: Vec<_> = args[..=at]
+        .iter()
+        .map(|arg| &source[arg.byte_range()])
+        .map(|arg| literal(arg).unwrap_or(arg))
+        .collect();
+    let sink = sinks::sink(&name)?;
+    let runs = if word.kind() == "process_substitution" {
+        // `>(…)` takes the sink's output and hands it nothing.
+        args[at].starts_with("<(") && sinks::runs_file(sink, &args, at)
+    } else {
+        printed
+            && match sink {
+                Sink::Eval => true,
+                Sink::Interpreter(lang) => sinks::code_word(lang, &args) == Some(at),
+                // The caller handles command substitutions into a shell. For
+                // `source` they name a file.
+                Sink::Shell | Sink::Source => false,
+            }
+    };
+    runs.then_some(match sink {
+        Sink::Interpreter(_) => Target::Interpreter,
+        Sink::Shell | Sink::Eval | Sink::Source => Target::Shell,
+    })
+}
 fn basename(s: &str) -> &str {
     s.rsplit('/').next().unwrap_or(s).trim_start_matches('=')
 }
@@ -746,7 +786,11 @@ impl Scan {
         // The next stage's name, when it runs what this command prints.
         let mut destination = None;
         if let Some((name, words)) = next.and_then(|x| unwrapped(x, s)) {
+            let first = words.first().map(|w| literal(text(*w)).unwrap_or(text(*w)));
             match sinks::sink(&name) {
+                Some(Sink::Source) if first == Some("/dev/stdin") => {
+                    destination = Some((name, Target::Shell));
+                }
                 Some(Sink::Shell) => destination = Some((name, Target::Shell)),
                 Some(Sink::Interpreter(lang)) => {
                     let words: Vec<_> = words
@@ -762,7 +806,7 @@ impl Scan {
                 _ => (),
             }
         }
-        let to_shell = matches!(destination, Some((_, Target::Shell)));
+        let to_shell = destination.as_ref().is_some_and(|(name, _)| shell(name));
         let mut ancestor = n.parent();
         let mut substitution = false;
         while let Some(p) = ancestor {
@@ -778,12 +822,14 @@ impl Scan {
             && ancestor
                 .and_then(|x| unwrapped(x, s))
                 .is_some_and(|(v, _)| shell(&v));
-        // The installer preview describes shells only. Findings use `target`,
-        // which names the closest sink: the pipe before the shell around it.
+        // The installer preview describes pipes and command substitutions into
+        // shells only. Findings use `target`, which names the closest sink: the
+        // pipe before the command around it.
         let shell_run = to_shell || shell_sub;
         let target = match &destination {
             Some((_, target)) => Some(*target),
-            None => shell_run.then_some(Target::Shell),
+            None if shell_run => Some(Target::Shell),
+            None => substituted(n, s),
         };
         // rustup probes TLS backends with version-only commands. Keep checking
         // invocations with additional arguments or output sent to a shell.
@@ -1042,7 +1088,11 @@ impl Scan {
                 {
                     if target == Some(Target::Shell) {
                         layer.decoded_stage = Some(n.id());
-                        self.nested(line, "Decoded Base64", &inner, depth);
+                        if shell_run {
+                            self.nested(line, "Decoded Base64", &inner, depth);
+                        } else {
+                            self.unobserved(line, "Decoded Base64", &inner, depth);
+                        }
                     } else {
                         // Another language, or text that nothing runs.
                         self.report.preview(line, "Decoded Base64", &inner);
@@ -1099,6 +1149,20 @@ impl Scan {
                     self.report.partial(line);
                 }
             }
+            "eval" => {
+                let words: Option<Vec<_>> = raw.iter().map(|a| command_name(a)).collect();
+                match words {
+                    Some(words) => {
+                        self.unobserved(line, "Text passed to the shell", &words.join(" "), depth)
+                    }
+                    None => self.dynamic_shell(line),
+                }
+                self.report.partial(line);
+            }
+            "source" | "." => {
+                self.dynamic_shell(line);
+                self.report.partial(line);
+            }
             "echo" | "printf" | "ls" | "pwd" | "whoami" | "date" | "id" | "uname" | "base64"
             | "cat" | "true" | "false" => (),
             _ => {
@@ -1116,6 +1180,24 @@ impl Scan {
                 self.report.partial(line);
             }
         }
+    }
+
+    /// Analyze a nested layer for its findings only. The installer preview does
+    /// not list the commands inside it.
+    fn unobserved(&mut self, line: usize, kind: &'static str, text: &str, depth: usize) {
+        let seen = std::mem::take(&mut self.report.observations);
+        self.nested(line, kind, text, depth);
+        self.report.observations = seen;
+    }
+
+    /// Note shell text that Yopo cannot read.
+    fn dynamic_shell(&mut self, line: usize) {
+        self.report.add(
+            line,
+            0,
+            "dynamic-shell",
+            "The command asks the shell to run text that exists only at run time (eval or source). Yopo cannot see that text.",
+        );
     }
 
     /// Note an interpreter that reads its program from the previous pipeline stage.

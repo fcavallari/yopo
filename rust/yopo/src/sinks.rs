@@ -2,7 +2,7 @@
 //! its program from. Lexical tables only: nothing here starts a program.
 //!
 //! The option tables hold what the manual pages on macOS document. Entries
-//! marked "controller ruling" are long-standing spellings the pages leave out.
+//! marked "not in the manual page" are long-standing spellings it leaves out.
 //! Any other word is `Unknown`: the caller records partial coverage and does
 //! not raise the verdict.
 
@@ -89,7 +89,7 @@ fn option(lang: Lang, word: &str) -> Word {
     let ending = |set, last: char| word.strip_suffix(last).is_some_and(|w| cluster(w, set));
     match lang {
         Lang::Python => {
-            // Clusters and attached values: controller ruling.
+            // Clusters and attached values: accepted, not in the manual page.
             let alone = "bBdEiIOPqRsSuvx";
             match word {
                 "-c" => Word::Code,
@@ -121,7 +121,7 @@ fn option(lang: Lang, word: &str) -> Word {
             "-e" => Word::Code,
             "-r" | "-I" | "-C" | "-E" => Word::Valued,
             "-W" | "-W0" | "-W1" | "-W2" => Word::Alone,
-            // Controller ruling.
+            // Accepted, not in the manual page.
             _ if ending("anplw", 'e') => Word::Code,
             _ if attached("-r") || attached("-I") => Word::Alone,
             // Not `-v`: on its own it prints the version and quits.
@@ -132,7 +132,7 @@ fn option(lang: Lang, word: &str) -> Word {
             "-e" | "--eval" | "-p" | "--print" => Word::Code,
             "-r" | "--require" | "-C" | "--conditions" => Word::Valued,
             "-i" | "--interactive" => Word::Alone,
-            // Controller ruling, up to the documented names.
+            // Accepted, not in the manual page, up to the documented names.
             "-pe" => Word::Code,
             "--import" => Word::Valued,
             _ if word.starts_with("--import=") => Word::Alone,
@@ -151,7 +151,7 @@ fn option(lang: Lang, word: &str) -> Word {
             "-d" | "-c" => Word::Valued,
             "-n" | "-q" | "-a" => Word::Alone,
             "--" => Word::End,
-            // Controller ruling.
+            // Accepted, not in the manual page.
             "-z" => Word::Valued,
             _ if attached("-d") => Word::Alone,
             _ => Word::Unknown,
@@ -195,31 +195,96 @@ const NODE_SETTINGS: &[&str] = &[
     "--v8-pool-size",
 ];
 
+/// Where an interpreter's words say its program is.
+struct Program {
+    stdin: Stdin,
+    /// Index of the word that holds code.
+    code: Option<usize>,
+    /// Index of the word that names the script file.
+    script: Option<usize>,
+}
+
 /// Read the words in order until one settles where the program comes from.
-fn walk(lang: Lang, args: &[&str]) -> (Stdin, Option<usize>) {
+fn walk(lang: Lang, args: &[&str]) -> Program {
+    let settled = |stdin| Program {
+        stdin,
+        code: None,
+        script: None,
+    };
     let mut at = 0;
     while let Some(word) = args.get(at) {
         if matches!(*word, "-" | "/dev/stdin") {
-            return (Stdin::Program, None);
+            return settled(Stdin::Program);
         }
         if !word.starts_with('-') {
-            return (Stdin::Data, None);
+            return Program {
+                script: Some(at),
+                ..settled(Stdin::Data)
+            };
         }
+        let next = Some(at + 1).filter(|i| *i < args.len());
         at += match option(lang, word) {
-            Word::Code => return (Stdin::Data, Some(at + 1).filter(|i| *i < args.len())),
-            Word::Elsewhere => return (Stdin::Data, None),
-            Word::End => return (Stdin::Program, None),
-            Word::Unknown => return (Stdin::Unknown, None),
+            Word::Code => {
+                return Program {
+                    code: next,
+                    ..settled(Stdin::Data)
+                };
+            }
+            Word::Elsewhere => {
+                let file = lang == Lang::Php && matches!(*word, "-f" | "-F");
+                return Program {
+                    script: next.filter(|_| file),
+                    ..settled(Stdin::Data)
+                };
+            }
+            Word::End => return settled(Stdin::Program),
+            Word::Unknown => return settled(Stdin::Unknown),
             Word::Valued => 2,
             Word::Alone => 1,
         };
     }
-    (Stdin::Program, None)
+    settled(Stdin::Program)
+}
+
+/// Whether a shell runs the file named by word `at`: its script, or the value
+/// of `--rcfile` or `--init-file`.
+fn shell_file(args: &[&str], at: usize) -> bool {
+    let mut i = 0;
+    while i < at {
+        let word = args[i];
+        i += match word {
+            "--rcfile" | "--init-file" if i + 1 == at => return true,
+            "--rcfile" | "--init-file" => 2,
+            // The options end here, so the next word is the script.
+            "-" | "--" => return i + 1 == at,
+            _ if word.starts_with("--") => 1,
+            _ if word.starts_with(['-', '+']) => {
+                // After `-c` or `-s` the program is not in a file.
+                if word.starts_with('-') && word.contains(['c', 's']) {
+                    return false;
+                }
+                // Each `o` or `O` takes one of the next words as its value.
+                1 + word.matches(['o', 'O']).count()
+            }
+            _ => return false,
+        };
+    }
+    i == at
+}
+
+/// Whether the sink runs the file named by word `at`.
+pub(crate) fn runs_file(sink: Sink, args: &[&str], at: usize) -> bool {
+    match sink {
+        Sink::Shell => shell_file(args, at),
+        Sink::Interpreter(lang) => walk(lang, args).script == Some(at),
+        Sink::Source => at == 0,
+        Sink::Eval => false,
+    }
 }
 
 /// Whether an interpreter reads its program from standard input.
 pub(crate) fn stdin(lang: Lang, args: &[&str]) -> Stdin {
-    walk(lang, args).0
+    walk(lang, args).stdin
 }
 
 /// Index of the word that holds code after `-c`, `-e` and the like. None when
@@ -229,5 +294,5 @@ pub(crate) fn stdin(lang: Lang, args: &[&str]) -> Stdin {
 /// - for node's `--eval=…` and `--print=…`, where the code is attached to the
 ///   option word and is not inspected.
 pub(crate) fn code_word(lang: Lang, args: &[&str]) -> Option<usize> {
-    walk(lang, args).1
+    walk(lang, args).code
 }
