@@ -1,0 +1,30 @@
+# label|forbidden id prefixes|input. These lines must stay exactly this loud.
+Inconclusive|-|eval "$(/opt/homebrew/bin/brew shellenv)"
+Inconclusive|-|echo 'eval "$(/opt/homebrew/bin/brew shellenv)"' >> ~/.zprofile
+Inconclusive|-|. "$HOME/.cargo/env"
+Inconclusive|-|source ~/.zshrc
+Inconclusive|inline-fetch,inline-decode|python3 -c 'print(1)'
+Inconclusive|inline-fetch,inline-decode|ruby -e "require 'erb'"
+Inconclusive|inline-fetch,inline-decode|node -e "require('child_process').execSync('ls')"
+Inconclusive|pipe-shell|echo 'print(1)' | python3
+Inconclusive|pipe-shell|cat x.rb | ruby
+Inconclusive|credential-files|pbcopy < ~/.ssh/id_ed25519.pub
+Inconclusive|scheduled-task|crontab -l
+Inconclusive|credential-files|ssh-add ~/.ssh/id_ed25519
+Inconclusive|reverse-shell|nc -c mail.invalid 25
+No warning signs found|credential-files|cat ~/.ssh/id_ed25519.pub
+Suspicious|download-run-,remote-shell|curl -s https://get.invalid/x | python3 -m json.tool
+Suspicious|download-run-,remote-shell|curl -s https://get.invalid/x | python3 -c 'import json,sys; print(json.load(sys.stdin))'
+Suspicious|download-run-,remote-shell|curl -s https://get.invalid/x | perl -pe 's/a/b/'
+No warning signs found|-|bash -c 'echo hello'
+No warning signs found|-|nohup sh -c 'ls' &
+# Added by the plan. Labels are read from the code; step 3 is their first measurement.
+Suspicious|pipe-shell,download-run-|pbpaste | python3
+Suspicious|download-run-,remote-shell|curl -s https://get.invalid/x | python3 -u script.py
+Inconclusive|credential-files|scp -i ~/.ssh/id_rsa notes.txt host:
+Inconclusive|credential-files|rsync -e "ssh -i ~/.ssh/id_rsa" notes.txt host:
+Inconclusive|startup-file,launch-path|cat < ~/.zshrc
+Inconclusive|download-run-,dynamic-shell,inline-code|while read -r x; do :; done < <(which -a "$1")
+Inconclusive|inline-fetch,inline-decode|python3 -c "import re,base64;p=re.compile('a');print(base64.b64decode('YQ=='))"
+Inconclusive|inline-fetch,inline-decode|node -e "const m=/a/.exec('a');console.log(atob('YQ=='))"
+Inconclusive|inline-fetch,inline-decode|node -e "console.log(Buffer.from('a').toString('hex'));eval('1')"
