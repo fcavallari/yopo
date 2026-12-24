@@ -10,6 +10,7 @@ use super::rules::Feeds;
 use super::sinks::{self, Lang, Stdin};
 use super::{Scan, literal};
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::LazyLock;
 use std::time::Instant;
 use tree_sitter::Node;
@@ -27,9 +28,9 @@ pub(crate) struct Tokens {
     pub fetch: bool,
     pub execute: bool,
     pub decode: Decode,
-    /// Shell text that the code hands to a shell.
-    #[expect(dead_code, reason = "always empty: these strings are not read")]
-    pub shell: Vec<String>,
+    /// Where the code holds plain text that it hands to a shell. These are
+    /// places, not copies, because nested calls can share most of their text.
+    pub shell: Vec<Range<usize>>,
 }
 
 #[derive(Clone, Copy)]
@@ -163,6 +164,75 @@ impl<'a> Next<'a> {
     }
 }
 
+/// Finds text that the language hands over exactly as it is written. Like
+/// `Next`, it is asked about places in rising order.
+struct Plain<'a> {
+    code: &'a [u8],
+    single: Next<'a>,
+    double: Next<'a>,
+    escape: Next<'a>,
+    /// What starts an interpolation, except in single quotes.
+    signs: Vec<Next<'a>>,
+}
+
+impl<'a> Plain<'a> {
+    fn new(lang: Lang, code: &'a [u8]) -> Self {
+        let signs: &[&[u8]] = match lang {
+            Lang::Perl => &[b"$", b"@"],
+            Lang::Ruby => &[b"#{", b"#$", b"#@"],
+            Lang::Php => &[b"$"],
+            Lang::Python | Lang::Node | Lang::Osascript => &[],
+        };
+        Self {
+            code,
+            single: Next::new(code, b"'"),
+            double: Next::new(code, b"\""),
+            escape: Next::new(code, b"\\"),
+            signs: signs.iter().map(|sign| Next::new(code, sign)).collect(),
+        }
+    }
+
+    /// The text, unless the language would change it first.
+    fn text(&mut self, text: Range<usize>, interpolates: bool) -> Option<Range<usize>> {
+        let absent = |next: &mut Next<'_>| next.from(text.start) >= text.end;
+        let plain =
+            absent(&mut self.escape) && (!interpolates || self.signs.iter_mut().all(absent));
+        plain.then_some(text)
+    }
+
+    /// The text of the quoted string that opens at `open`.
+    fn quoted(&mut self, open: usize) -> Option<Range<usize>> {
+        let (next, interpolates) = match self.code.get(open)? {
+            b'\'' => (&mut self.single, false),
+            b'"' => (&mut self.double, true),
+            _ => return None,
+        };
+        let close = next.from(open + 1);
+        if close == self.code.len() {
+            return None;
+        }
+        self.text(open + 1..close, interpolates)
+    }
+}
+
+/// Whether a Perl or Ruby argument is complete when `rest` follows it, after
+/// any blanks. Only what surely ends it counts: anything else can join more
+/// text to the argument.
+fn ends_argument(lang: Lang, rest: &[u8]) -> bool {
+    match rest.first() {
+        None | Some(b';' | b')' | b'}' | b'#') => true,
+        Some(b'\n') => lang == Lang::Ruby,
+        Some(_) if rest.starts_with(b"||") || rest.starts_with(b"&&") => true,
+        Some(_) => [b"if" as &[u8], b"unless", b"while", b"until", b"or", b"and"]
+            .iter()
+            .filter_map(|word| rest.strip_prefix(*word))
+            .any(|rest| {
+                rest.first()
+                    .is_some_and(|b| !b.is_ascii_alphanumeric() && *b != b'_')
+            }),
+    }
+}
+
 /// Find the names of `lang` in `code`. `None` when the deadline passes first.
 pub(crate) fn scan(lang: Lang, code: &str, deadline: Instant) -> Option<Tokens> {
     let tokens = &TOKENS[match lang {
@@ -182,7 +252,10 @@ pub(crate) fn scan(lang: Lang, code: &str, deadline: Instant) -> Option<Tokens> 
         Lang::Perl | Lang::Node | Lang::Osascript | Lang::Php => b" \t\n\r",
     };
     let code = code.as_bytes();
+    let past_gap = |at: usize| at + run(&code[at..], |b| gap.contains(&b));
     let closing = closing(code, deadline)?;
+    let mut plain = Plain::new(lang, code);
+    let mut shell = Vec::new();
     let mut brace = Next::new(code, b"}");
     let mut tick = Next::new(code, b"`");
     let mut address = Next::new(code, b"http");
@@ -201,19 +274,29 @@ pub(crate) fn scan(lang: Lang, code: &str, deadline: Instant) -> Option<Tokens> 
                 continue;
             }
             let after = at + name.len();
-            // Where the call or the delimited text that starts here ends.
-            let end = match token.form {
-                Form::Mark => at,
+            // Where the call or the delimited text that starts here ends, and
+            // the plain text it is given.
+            let (end, text) = match token.form {
+                Form::Mark => (at, None),
                 Form::Tick => {
                     let close = tick.from(at + 1);
                     if at < unpaired || close == code.len() {
                         continue;
                     }
                     unpaired = close + 1;
-                    close
+                    (close, plain.text(after..close, true))
                 }
-                Form::Raw if name.ends_with(b"(") => closing[after],
-                Form::Raw => brace.from(at),
+                Form::Raw => {
+                    let close = if name.ends_with(b"(") {
+                        closing[after]
+                    } else {
+                        brace.from(at)
+                    };
+                    let text = (close < code.len())
+                        .then(|| plain.text(after..close, true))
+                        .flatten();
+                    (close, text)
+                }
                 Form::Call | Form::Bare => {
                     let before = &code[..at];
                     let last = before.last().copied().unwrap_or_default();
@@ -226,23 +309,44 @@ pub(crate) fn scan(lang: Lang, code: &str, deadline: Instant) -> Option<Tokens> 
                     {
                         continue;
                     }
-                    let argument = after + run(&code[after..], |b| gap.contains(&b));
+                    let argument = past_gap(after);
                     match code.get(argument) {
-                        Some(b'(') => closing[argument + 1],
+                        Some(b'(') => {
+                            let text = plain.quoted(past_gap(argument + 1)).filter(|text| {
+                                let next = code.get(past_gap(text.end + 1));
+                                matches!(next, Some(b')' | b','))
+                            });
+                            (closing[argument + 1], text)
+                        }
                         // A block or a hash key is not an argument.
                         Some(b'{' | b'=') | None => continue,
                         // Where the argument ends is not known, so the call
                         // holds only the name that the argument starts with.
-                        Some(_) if open_calls && argument > after => {
-                            argument
+                        // A quote can follow the name without a space, but the
+                        // same quote on both sides makes a quoted word.
+                        Some(first)
+                            if open_calls
+                                && (argument > after
+                                    || (token.form == Form::Bare
+                                        && matches!(first, b'\'' | b'"')
+                                        && last != *first)) =>
+                        {
+                            let end = argument
                                 + run(&code[argument..], |b| {
                                     b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'.')
-                                })
+                                });
+                            let text = plain.quoted(argument).filter(|text| {
+                                ends_argument(lang, &code[past_gap(text.end + 1)..])
+                            });
+                            (end, text)
                         }
                         Some(_) => continue,
                     }
                 }
             };
+            if matches!(token.class, Class::Shell) {
+                shell.extend(text);
+            }
             match token.class {
                 Class::Shell | Class::Execute => {
                     execute = true;
@@ -268,7 +372,7 @@ pub(crate) fn scan(lang: Lang, code: &str, deadline: Instant) -> Option<Tokens> 
             (true, false) => Decode::Beside,
             (true, true) => Decode::Nested,
         },
-        shell: Vec::new(),
+        shell,
     })
 }
 
@@ -298,9 +402,10 @@ fn javascript_words(words: &[&str]) -> Option<Vec<usize>> {
 }
 
 impl Scan {
-    /// Report what the names in static code suggest it does. The caller also
-    /// records partial coverage, because the language is not parsed.
-    pub(super) fn inline(&mut self, lang: Lang, code: &str, line: usize, _depth: usize) {
+    /// Report what the names in static code suggest it does, and analyze the
+    /// plain text it hands to a shell. The caller also records partial
+    /// coverage, because the language is not parsed.
+    pub(super) fn inline(&mut self, lang: Lang, code: &str, line: usize, depth: usize) {
         let Some(tokens) = scan(lang, code, self.deadline) else {
             self.report.partial(line);
             return;
@@ -313,17 +418,21 @@ impl Scan {
                 "Inline code appears to fetch remote content and execute it. Yopo does not parse this language.",
             );
         }
-        let level = match tokens.decode {
-            Decode::None => return,
-            Decode::Beside => 10,
-            Decode::Nested => 11,
-        };
-        self.report.add(
-            line,
-            level,
-            "inline-decode-run",
-            "Inline code appears to decode text and execute it. Yopo does not parse this language.",
-        );
+        if tokens.decode != Decode::None {
+            self.report.add(
+                line,
+                if tokens.decode == Decode::Nested {
+                    11
+                } else {
+                    10
+                },
+                "inline-decode-run",
+                "Inline code appears to decode text and execute it. Yopo does not parse this language.",
+            );
+        }
+        for text in tokens.shell {
+            self.unobserved(line, "Shell text in inline code", &code[text], depth);
+        }
     }
 
     /// Note and read the JavaScript that `osascript` is given as `-e` words.

