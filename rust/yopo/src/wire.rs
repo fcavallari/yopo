@@ -27,6 +27,8 @@ pub const MESSAGES: &[(&str, &str)] = &[
     ("background", "The command requests that a program keep running after the terminal closes."),
     ("browser-data", "A file argument resembles a browser credential or cookie store. Access is unconfirmed."),
     ("wallet-data", "A file argument references a possible cryptocurrency wallet."),
+    ("credential-files", "A file argument resembles a credential or key store. Access is unconfirmed."),
+    ("startup-file", "The command references a shell startup file as a write destination."),
     ("zsh-pipe", "The | zsh pipeline sends the output to the Zsh interpreter."),
     ("download-listed", "Known installation source. The response may run in a shell. Yopo hasn't checked the remote content."),
     ("download-listed", "Known installation source. The command requests a download. Yopo hasn't checked the remote content."),

@@ -661,6 +661,11 @@ impl Scan {
                 | "raw_string"
                 | "number"
                 | "command_substitution" => (),
+                // Every redirect is read, wherever it hangs.
+                "file_redirect" => {
+                    self.redirect(n, s, at);
+                    self.report.partial(at);
+                }
                 _ => self.report.partial(at),
             }
             let nodes = children(n).collect::<Vec<_>>();
@@ -668,6 +673,9 @@ impl Scan {
         }
         if self.commands == before {
             self.report.partial(line);
+        }
+        if root.has_error() {
+            self.read_write_redirects(s, origin);
         }
         if let Some((at, position)) = layer.quarantine {
             self.report.evidence.position = position;
@@ -771,29 +779,44 @@ impl Scan {
                 | "curl"
                 | "find"
         ) {
-            for arg in args {
-                if [
-                    "Login Data",
-                    "Cookies",
-                    "logins.json",
-                    "key4.db",
-                    "Cookies.binarycookies",
-                ]
-                .iter()
-                .any(|file| arg.ends_with(&format!("/{file}")))
-                {
+            let identity = |i: usize| i > 0 && rules::takes_identity(name, args[i - 1]);
+            // The last operand of a copy is written to, not read.
+            let destination = if matches!(name, "cp" | "mv" | "scp" | "rsync" | "ditto") {
+                let operands: Vec<_> = (0..args.len())
+                    .filter(|&i| !args[i].starts_with('-') && !identity(i))
+                    .collect();
+                operands.get(1..).and_then(|others| others.last()).copied()
+            } else {
+                None
+            };
+            for (i, (arg, word)) in args.iter().zip(&raw).enumerate() {
+                let path = rules::path_text(word);
+                if rules::browser_file(arg) || rules::browser_file(&path) {
                     self.report.add(line,10,"browser-data","A file argument resembles a browser credential or cookie store. Access is unconfirmed.");
                 }
-                if arg.ends_with("/wallet.dat")
-                    || arg.contains("/Electrum/wallets/")
-                    || arg.contains("/Exodus/exodus.wallet/")
-                {
+                if rules::wallet_file(arg) || rules::wallet_file(&path) {
                     self.report.add(
                         line,
                         10,
                         "wallet-data",
                         "A file argument references a possible cryptocurrency wallet.",
                     );
+                }
+                // A file argument is written as a path, which leaves out options
+                // and command strings such as `rsync -e "ssh -i …"`.
+                if !path.starts_with(['/', '~', '.', '$']) {
+                    continue;
+                }
+                if destination != Some(i) && !identity(i) && rules::credential_file(&path) {
+                    self.report.add(
+                        line,
+                        10,
+                        "credential-files",
+                        "A file argument resembles a credential or key store. Access is unconfirmed.",
+                    );
+                }
+                if path.ends_with("/TCC.db") {
+                    self.privacy_permissions(line);
                 }
             }
         }
@@ -948,16 +971,12 @@ impl Scan {
                 self.report.add(line,10,"launch-service","The command requests that macOS load or enable a service. Check whether it can start automatically.");
             }
             "cp" | "mv" | "install"
-                if args
-                    .iter()
-                    .any(|a| a.contains("/LaunchAgents/") || a.contains("/LaunchDaemons/")) =>
+                if args.iter().any(|a| rules::launch_folder(a))
+                    || raw
+                        .iter()
+                        .any(|a| rules::launch_folder(&rules::path_text(a))) =>
             {
-                self.report.add(
-                    line,
-                    10,
-                    "launch-path",
-                    "A file operation references a macOS startup folder.",
-                );
+                self.launch_path(line);
             }
             "chmod" if args.iter().any(|a| a.contains("+x")) => {
                 self.report.add(

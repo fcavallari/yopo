@@ -102,7 +102,16 @@ fn fallback_word(name: &str) -> bool {
     super::sinks::sink(name).is_some()
         || matches!(
             name,
-            "dscl" | "tccutil" | "crontab" | "nc" | "ncat" | "netcat" | "system_profiler" | "ioreg"
+            "dscl"
+                | "tccutil"
+                | "crontab"
+                | "nc"
+                | "ncat"
+                | "netcat"
+                | "tee"
+                | "sqlite3"
+                | "system_profiler"
+                | "ioreg"
         )
 }
 

@@ -69,8 +69,9 @@ fn category(id: &str) -> &'static str {
         "pipe-shell" | "remote-shell" | "apple-shell" | "apple-shell-unknown" | "dynamic-shell" => {
             "Shell execution"
         }
-        "launch-path" | "launch-service" => "Persistence",
-        "browser-data" | "wallet-data" | "keychain-access" | "read-clipboard" => "Sensitive data",
+        "launch-path" | "launch-service" | "startup-file" => "Persistence",
+        "browser-data" | "wallet-data" | "credential-files" | "keychain-access"
+        | "read-clipboard" => "Sensitive data",
         "automation" | "hidden-answer" | "run-script" => "AppleScript",
         "delete" | "destructive" => "File deletion",
         "executable" | "sudo" => "Permissions",

@@ -82,6 +82,8 @@ fn prose_that_starts_with_a_command_name_stays_silent() {
         "dscl is a directory utility",
         "ioreg shows the registry",
         "system_profiler lists hardware",
+        "tee is a pipe fitting",
+        "sqlite3 is a database engine",
     ] {
         assert_eq!(monitor_classify(input.as_bytes()), 0, "{input}");
     }

