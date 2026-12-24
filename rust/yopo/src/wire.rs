@@ -37,6 +37,8 @@ pub const MESSAGES: &[(&str, &str)] = &[
     ("download-run-insecure", "The command links an unencrypted HTTP download to an interpreter."),
     ("download-run-unlisted", "The command links a download from an unfamiliar source to an interpreter. Yopo hasn't checked the remote content."),
     ("download-unlisted", "The command downloads content from an unfamiliar source."),
+    ("upload", "The command requests sending data to an unfamiliar destination."),
+    ("upload-sensitive", "The command names a credential or key store as data to send to a network address."),
     ("launch-service", "The command requests that macOS load or enable a service. Check whether it can start automatically."),
     ("launch-path", "A file operation references a macOS startup folder."),
     ("executable", "The +x option requests permission to execute a file."),

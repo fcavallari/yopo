@@ -1,7 +1,9 @@
 //! Findings that need only a command's name and words, or a redirect's destination.
 
-use super::Scan;
+use super::actions::upload_argument;
+use super::{Scan, literal, unwrapped};
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::time::Instant;
 use tree_sitter::Node;
 
@@ -166,7 +168,276 @@ pub(crate) fn takes_identity(name: &str, option: &str) -> bool {
     }
 }
 
+/// A sort of sensitive file that a command's words name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Named {
+    Browser,
+    Wallet,
+    Credential,
+    /// The database of macOS privacy permissions.
+    Privacy,
+}
+
+/// The sorts of sensitive file named by a command that reads or copies files,
+/// each once, in the order the words name them. `args` and `raw` are the same
+/// words, with and without their surrounding quotes removed.
+pub(crate) fn sensitive_files(name: &str, args: &[&str], raw: &[&str]) -> Vec<Named> {
+    let mut found = Vec::new();
+    if !matches!(
+        name,
+        "cat"
+            | "cp"
+            | "mv"
+            | "tar"
+            | "zip"
+            | "ditto"
+            | "rsync"
+            | "sqlite3"
+            | "scp"
+            | "curl"
+            | "find"
+    ) {
+        return found;
+    }
+    let mut note = |sort| {
+        if !found.contains(&sort) {
+            found.push(sort);
+        }
+    };
+    let identity = |i: usize| i > 0 && takes_identity(name, args[i - 1]);
+    // The last operand of a copy is written to, not read.
+    let destination = if matches!(name, "cp" | "mv" | "scp" | "rsync" | "ditto") {
+        let operands: Vec<_> = (0..args.len())
+            .filter(|&i| !args[i].starts_with('-') && !identity(i))
+            .collect();
+        operands.get(1..).and_then(|others| others.last()).copied()
+    } else {
+        None
+    };
+    for (i, (arg, word)) in args.iter().zip(raw).enumerate() {
+        let path = path_text(word);
+        if browser_file(arg) || browser_file(&path) {
+            note(Named::Browser);
+        }
+        if wallet_file(arg) || wallet_file(&path) {
+            note(Named::Wallet);
+        }
+        // A file argument is written as a path, which leaves out options
+        // and command strings such as `rsync -e "ssh -i …"`.
+        if !path.starts_with(['/', '~', '.', '$']) {
+            continue;
+        }
+        if destination != Some(i) && !identity(i) && credential_file(&path) {
+            note(Named::Credential);
+        }
+        if path.ends_with("/TCC.db") {
+            note(Named::Privacy);
+        }
+    }
+    found
+}
+
+/// `curl`'s short options that take no value.
+const CURL_FLAGS: &str = "012346:#aBfgGiIjJklLMnNOpqRsSvVZ";
+
+/// A cluster of `curl` options such as `-sTfile` as the upload option in it,
+/// with what follows attached: `-Tfile`. The cluster is read as `getopt` reads
+/// it, so a letter that takes a value ends it. Any other word is unchanged.
+fn upload_option(word: String) -> String {
+    let Some(letters) = word.strip_prefix('-').filter(|l| !l.starts_with('-')) else {
+        return word;
+    };
+    match letters
+        .char_indices()
+        .find(|&(_, c)| !CURL_FLAGS.contains(c))
+    {
+        Some((at, 'T' | 'd' | 'F')) if at > 0 => format!("-{}", &letters[at..]),
+        _ => word,
+    }
+}
+
+fn is_form(option: &str) -> bool {
+    option.starts_with("-F") || option.starts_with("--form")
+}
+
+/// The file that the value of an upload option names, if it names one. Some
+/// options take a path. `--data-raw` sends its value as written. In any other
+/// value the path follows `@`, or `<` in a form field, up to the settings that
+/// follow a `;`.
+fn named_file<'a>(option: &str, value: &'a str) -> Option<&'a str> {
+    if ["-T", "--upload-file", "--post-file", "--body-file"]
+        .iter()
+        .any(|takes_path| option.starts_with(takes_path))
+    {
+        return Some(value);
+    }
+    if option.starts_with("--data-raw") {
+        return None;
+    }
+    let marks: &[char] = if is_form(option) { &['@', '<'] } else { &['@'] };
+    let (_, named) = value.split_once(marks)?;
+    named.split(';').next()
+}
+
+/// Whether the value of an upload option reads standard input in a way that
+/// `upload_argument` does not report.
+fn reads_stdin(option: &str, value: &str) -> bool {
+    if option.starts_with("--data-urlencode") {
+        return value.ends_with("@-");
+    }
+    (is_form(option) || option.starts_with("--post-file") || option.starts_with("--body-file"))
+        && named_file(option, value) == Some("-")
+}
+
+/// What a `curl` or `wget` command sends.
+pub(crate) enum Upload {
+    Nothing,
+    Data,
+    Sensitive,
+}
+
+/// Whether a pipeline stage reads a credential, browser or wallet store, or the
+/// Keychain.
+fn reads_store(mut stage: Node<'_>, s: &str) -> bool {
+    // A redirect wraps the command it belongs to.
+    if stage.kind() == "redirected_statement" {
+        stage = stage.child_by_field_name("body").unwrap_or(stage);
+    }
+    let Some((name, words)) = Some(stage)
+        .filter(|p| p.kind() == "command")
+        .and_then(|command| unwrapped(command, s))
+    else {
+        return false;
+    };
+    let raw: Vec<_> = words.iter().map(|w| &s[w.byte_range()]).collect();
+    let args: Vec<_> = raw.iter().map(|a| literal(a).unwrap_or(a)).collect();
+    let keychain = name == "security"
+        && args.iter().any(|a| {
+            matches!(
+                *a,
+                "find-generic-password" | "find-internet-password" | "dump-keychain"
+            )
+        });
+    keychain
+        || sensitive_files(&name, &args, &raw)
+            .iter()
+            .any(|sort| *sort != Named::Privacy)
+}
+
+/// The pipeline stages of one parsed layer that are fed by a command reading a
+/// store.
+#[derive(Default)]
+pub(crate) struct Feeds {
+    read: HashSet<usize>,
+    fed: HashSet<usize>,
+}
+
+impl Feeds {
+    /// Whether the stage just before the command `n` reads a store. Each
+    /// pipeline is walked once, because asking a node for its neighbor walks
+    /// the pipeline again each time. `None` when the deadline passes during
+    /// the walk; the stages not reached are then not counted as fed.
+    fn feeds(&mut self, n: Node<'_>, s: &str, deadline: Instant) -> Option<bool> {
+        let mut stage = n;
+        while let Some(parent) = stage
+            .parent()
+            .filter(|p| p.kind() == "redirected_statement")
+        {
+            stage = parent;
+        }
+        let Some(pipeline) = stage.parent().filter(|p| p.kind() == "pipeline") else {
+            return Some(false);
+        };
+        if self.read.insert(pipeline.id()) {
+            let mut cursor = pipeline.walk();
+            let mut previous = None;
+            for child in pipeline.named_children(&mut cursor) {
+                if Instant::now() > deadline {
+                    return None;
+                }
+                if child.kind() == "comment" {
+                    continue;
+                }
+                if previous.is_some_and(|stage| reads_store(stage, s)) {
+                    self.fed.insert(child.id());
+                }
+                previous = Some(child);
+            }
+        }
+        Some(self.fed.contains(&stage.id()))
+    }
+}
+
 impl Scan {
+    /// Report a `curl` or `wget` upload of a sensitive store: a file the option
+    /// names, or standard input fed by a command that reads one. Returns what
+    /// the command sends, so that the caller can report any other upload.
+    pub(super) fn uploads(
+        &mut self,
+        n: Node<'_>,
+        s: &str,
+        name: &str,
+        raw: &[&str],
+        line: usize,
+        feeds: &mut Feeds,
+    ) -> Upload {
+        let words: Vec<_> = raw.iter().map(|word| path_text(word)).collect();
+        let words: Vec<_> = words.iter().map(String::as_str).collect();
+        // The words again, with the upload option taken out of each cluster.
+        let options: Vec<_> = words
+            .iter()
+            .map(|word| match name {
+                "curl" => upload_option((*word).to_owned()),
+                _ => (*word).to_owned(),
+            })
+            .collect();
+        let (mut uploads, mut stdin, mut sensitive) = (false, false, false);
+        // Every upload option counts, so each is asked about on its own.
+        for (at, option) in options.iter().map(String::as_str).enumerate() {
+            if option == "--" {
+                break;
+            }
+            if Instant::now() > self.deadline {
+                self.report.partial(line);
+                break;
+            }
+            if upload_argument(name, &[option]).is_none() {
+                continue;
+            }
+            let next = words.get(at + 1).copied().unwrap_or_default();
+            if let Some((value, from_stdin)) = upload_argument(name, &[option, next]) {
+                uploads = true;
+                stdin |= from_stdin || reads_stdin(option, value);
+                sensitive |= named_file(option, value).is_some_and(|path| {
+                    credential_file(path) || browser_file(path) || wallet_file(path)
+                });
+            }
+        }
+        if stdin && !sensitive {
+            match feeds.feeds(n, s, self.deadline) {
+                Some(fed) => sensitive = fed,
+                None => self.report.partial(line),
+            }
+        }
+        if sensitive {
+            self.upload_sensitive(line);
+            Upload::Sensitive
+        } else if uploads {
+            Upload::Data
+        } else {
+            Upload::Nothing
+        }
+    }
+
+    fn upload_sensitive(&mut self, line: usize) {
+        self.report.add(
+            line,
+            11,
+            "upload-sensitive",
+            "The command names a credential or key store as data to send to a network address.",
+        );
+    }
+
     /// `n` is a `file_redirect` node.
     pub(super) fn redirect(&mut self, n: Node<'_>, s: &str, line: usize) {
         let mut cursor = n.walk();

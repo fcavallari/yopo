@@ -147,7 +147,7 @@ fn guard<'a>(mut node: Node<'_>, source: &'a str) -> (&'static str, &'a str) {
 
 // Only classify a direct pipe as a sensitive transfer when the network
 // operation explicitly reads stdin. Never put the upload argument in a label.
-fn upload_argument<'a>(name: &str, args: &[&'a str]) -> Option<(&'a str, bool)> {
+pub(crate) fn upload_argument<'a>(name: &str, args: &[&'a str]) -> Option<(&'a str, bool)> {
     let options: &[&str] = match name {
         "curl" => &[
             "--upload-file",

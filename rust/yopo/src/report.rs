@@ -83,6 +83,7 @@ fn category(id: &str) -> &'static str {
         "scheduled-task" => "Persistence",
         "blockchain-lookup" => "Network request",
         "background" => "Background run",
+        "upload" | "upload-sensitive" => "Upload",
         _ => "Download",
     }
 }
@@ -185,10 +186,10 @@ impl Report {
         {
             "Partial"
         } else if self.is_url()
-            || self
-                .findings
-                .iter()
-                .any(|f| f.id.starts_with("download-") || f.id == "remote-shell")
+            || self.findings.iter().any(|f| {
+                f.id.starts_with("download-")
+                    || matches!(f.id, "remote-shell" | "upload" | "upload-sensitive")
+            })
         {
             "Limited"
         } else {
