@@ -100,6 +100,10 @@ fn language(input: &str) -> Option<Language> {
 /// They select the shell only when no other line selects an analyzer.
 fn fallback_word(name: &str) -> bool {
     super::sinks::sink(name).is_some()
+        || matches!(
+            name,
+            "dscl" | "tccutil" | "crontab" | "nc" | "ncat" | "netcat" | "system_profiler" | "ioreg"
+        )
 }
 
 fn classify(bytes: &[u8]) -> Alert {

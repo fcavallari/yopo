@@ -73,6 +73,21 @@ fn prose_that_starts_with_a_sink_name_stays_silent() {
 }
 
 #[test]
+fn prose_that_starts_with_a_command_name_stays_silent() {
+    for input in [
+        "crontab is a scheduler",
+        "tccutil can reset permissions",
+        "nc is a networking tool",
+        "netcat is a networking tool",
+        "dscl is a directory utility",
+        "ioreg shows the registry",
+        "system_profiler lists hardware",
+    ] {
+        assert_eq!(monitor_classify(input.as_bytes()), 0, "{input}");
+    }
+}
+
+#[test]
 fn prose_before_a_shell_script_statement_keeps_the_alert() {
     let input = "source code below\ndo shell script \"echo hello\"";
     assert_eq!(monitor_classify(input.as_bytes()), 4);

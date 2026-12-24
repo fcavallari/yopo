@@ -75,7 +75,13 @@ fn category(id: &str) -> &'static str {
         "delete" | "destructive" => "File deletion",
         "executable" | "sudo" => "Permissions",
         "quarantine-removal-download" | "protection-weakened" => "System protection",
-        "archive" => "Data collection",
+        "archive" | "host-profile" => "Data collection",
+        "password-validation" => "Password check",
+        "reverse-shell" => "Remote access",
+        "privacy-permissions" => "System protection",
+        "scheduled-task" => "Persistence",
+        "blockchain-lookup" => "Network request",
+        "background" => "Background run",
         _ => "Download",
     }
 }

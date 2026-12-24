@@ -10,6 +10,7 @@ fn scanner_messages() -> Vec<(String, String)> {
         include_str!("../src/applescript.rs"),
         include_str!("../src/explain.rs"),
         include_str!("../src/sinks.rs"),
+        include_str!("../src/rules.rs"),
     ] {
         for (start, _) in source.match_indices(".add(") {
             let mut strings = Vec::new();

@@ -30,6 +30,7 @@ const SOURCES: &[(&str, &str)] = &[
     ("remote.rs", include_str!("../src/remote.rs")),
     ("report.rs", include_str!("../src/report.rs")),
     ("route.rs", include_str!("../src/route.rs")),
+    ("rules.rs", include_str!("../src/rules.rs")),
     ("sinks.rs", include_str!("../src/sinks.rs")),
     ("slack.h", include_str!("../src/slack.h")),
     ("snippets.rs", include_str!("../src/snippets.rs")),

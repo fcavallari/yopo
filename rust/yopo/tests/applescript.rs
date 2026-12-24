@@ -123,3 +123,15 @@ fn control_characters_are_visible_in_unresolved_text() {
         );
     }
 }
+
+#[test]
+fn a_literal_shell_argument_reaches_the_new_rules() {
+    let report = scan("do shell script \"dscl . -authonly u p\"");
+    assert_eq!(report.code(), 11);
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.id == "password-validation")
+    );
+}

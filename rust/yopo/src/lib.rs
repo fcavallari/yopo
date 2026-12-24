@@ -9,6 +9,7 @@ pub use monitor::{monitor_classify, selection_is_applescript};
 pub mod remote;
 mod report;
 pub mod route;
+mod rules;
 mod sinks;
 pub mod snippets;
 pub mod wire;
@@ -535,6 +536,17 @@ fn substituted(n: Node<'_>, source: &str) -> Option<Target> {
         Sink::Shell | Sink::Eval | Sink::Source => Target::Shell,
     })
 }
+/// Whether `&` directly follows the command, or the pipeline or redirected
+/// statement that contains it.
+fn backgrounded(mut n: Node<'_>) -> bool {
+    while let Some(parent) = n
+        .parent()
+        .filter(|p| matches!(p.kind(), "pipeline" | "redirected_statement"))
+    {
+        n = parent;
+    }
+    n.next_sibling().is_some_and(|next| next.kind() == "&")
+}
 fn basename(s: &str) -> &str {
     s.rsplit('/').next().unwrap_or(s).trim_start_matches('=')
 }
@@ -688,6 +700,7 @@ impl Scan {
             .chain(n.children_by_field_name("argument", &mut cursor).map(text));
         let mut resolved = String::new();
         let mut elevated = false;
+        let mut nohup = false;
         let mut disguised = false;
         let mut value = false;
         for word in words.by_ref() {
@@ -724,6 +737,7 @@ impl Scan {
                 self.report
                     .add(line, 0, "sudo", "The command requests elevated privileges.");
             }
+            nohup |= name == "nohup";
             if !wrapper(name) {
                 break;
             }
@@ -739,6 +753,10 @@ impl Scan {
             self.report.partial(line);
         }
         self.report.evidence.indicators(name, args, line);
+        self.command_rules(name, args, line);
+        if nohup && backgrounded(n) {
+            self.background(line);
+        }
         if matches!(
             name,
             "cat"
