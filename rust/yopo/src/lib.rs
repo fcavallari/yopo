@@ -363,6 +363,227 @@ fn children(n: Node<'_>) -> impl Iterator<Item = Node<'_>> {
         .collect::<Vec<_>>()
         .into_iter()
 }
+/// How many times one layer is parsed again after a `;` is put where the
+/// grammar joined two lines. One pass finds every such place in the tree it is
+/// given, so a later pass is needed only when that changes how the rest reads.
+const LINE_REPAIRS: usize = 4;
+
+/// Whether the space between two parts of a statement holds a line break that
+/// no backslash escapes.
+fn line_break(gap: &str) -> bool {
+    let mut escaped = false;
+    for c in gap.chars() {
+        if c == '\n' && !escaped {
+            return true;
+        }
+        // The grammar lets a carriage return sit between the two.
+        escaped = c == '\\' || (escaped && c == '\r');
+    }
+    false
+}
+
+/// Where the grammar read a line break as a space. The shell ends a command at
+/// a line break that no backslash escapes. After a pipeline of three or more
+/// stages the grammar can read on instead: it takes the next lines as more
+/// arguments of the last stage, or as a redirect of the pipeline, until a
+/// redirect closes the statement. Each offset is the end of the last part
+/// before such a break, in order. `None` when the deadline passes.
+fn joined_lines(root: Node<'_>, s: &str, deadline: Instant) -> Option<Vec<usize>> {
+    let mut ends = Vec::new();
+    gaps(root, s, deadline, false, |last, _, gap| {
+        // A `;` after the word that closes a here-document would keep it open,
+        // so that break is left as the grammar read it.
+        if last.kind() != "heredoc_redirect" && line_break(gap) {
+            ends.push(last.end_byte());
+        }
+    })?;
+    ends.sort_unstable();
+    ends.dedup();
+    Some(ends)
+}
+
+/// A backslash before a Windows line ending. A shell that reads the three from
+/// a file takes the backslash for the carriage return, so the line feed ends
+/// the command. The grammar reads them as a space, and so can a terminal that
+/// is given them as pasted text.
+const ESCAPED_RETURN: &str = "\\\r\n";
+
+/// Where a line starts after an `ESCAPED_RETURN` that the grammar read as a
+/// space between two parts of a statement, in order. The words after a redirect
+/// count as parts: the grammar hangs them on the redirect. `None` when the
+/// deadline passes.
+fn escaped_returns(root: Node<'_>, s: &str, deadline: Instant) -> Option<Vec<usize>> {
+    let mut starts = Vec::new();
+    gaps(root, s, deadline, true, |_, from, gap| {
+        let found = gap.match_indices(ESCAPED_RETURN);
+        starts.extend(found.map(|(at, _)| from + at + ESCAPED_RETURN.len()));
+    })?;
+    starts.sort_unstable();
+    starts.dedup();
+    Some(starts)
+}
+
+/// Where the line that starts at `from` ends, as a shell reads lines from a
+/// file: at the first line feed that no backslash escapes, or before the
+/// backslash of the next `ESCAPED_RETURN`.
+fn line_end(s: &str, from: usize) -> usize {
+    let bytes = s.as_bytes();
+    // Whether an odd number of backslashes ends at `to`: the last one escapes.
+    let escapes = |to: usize| {
+        let run = bytes[from..to].iter().rev().take_while(|b| **b == b'\\');
+        run.count() % 2 == 1
+    };
+    let mut at = from;
+    while let Some(feed) = s[at..].find('\n').map(|found| at + found) {
+        if escapes(feed) {
+            at = feed + 1;
+        } else if bytes[from..feed].last() == Some(&b'\r') && escapes(feed - 1) {
+            return feed - 2;
+        } else {
+            return feed;
+        }
+    }
+    s.len()
+}
+
+/// Calls `each` for the space between two parts of a statement that spans
+/// lines: with the part before it that is not a comment, where the space
+/// starts, and its text. With `redirects`, the parts of a redirect are visited
+/// as well. `None` when the deadline passes.
+fn gaps<'t>(
+    root: Node<'t>,
+    s: &str,
+    deadline: Instant,
+    redirects: bool,
+    mut each: impl FnMut(Node<'t>, usize, &str),
+) -> Option<()> {
+    let mut cursor = root.walk();
+    loop {
+        if Instant::now() > deadline {
+            return None;
+        }
+        let n = cursor.node();
+        // A node on one line holds no line break, and neither do its parts.
+        let lines = n.start_position().row != n.end_position().row;
+        // A declaration (`export`, `declare`, `typeset`, `local`, `readonly`)
+        // and `unset` take words as a command does.
+        if lines
+            && match n.kind() {
+                "command" | "declaration_command" | "unset_command" | "redirected_statement" => {
+                    true
+                }
+                "file_redirect" => redirects,
+                _ => false,
+            }
+        {
+            // The last part that is not a comment, and where the part before
+            // the current one ends.
+            let (mut last, mut from) = (None::<Node<'t>>, n.start_byte());
+            let mut parts = n.walk();
+            for part in n.children(&mut parts) {
+                if let Some(last) = last
+                    && let Some(gap) = s.get(from..part.start_byte())
+                {
+                    each(last, from, gap);
+                }
+                from = part.end_byte();
+                if part.kind() != "comment" {
+                    last = Some(part);
+                }
+            }
+        }
+        if lines && cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return Some(());
+            }
+        }
+    }
+}
+
+/// A layer as parsed. Where the grammar joined two lines, the text is parsed
+/// again with a `;` at the end of the first, which is how the shell reads it.
+struct Parsed {
+    tree: tree_sitter::Tree,
+    /// The text the tree was parsed from, when it is not the text as given.
+    text: Option<String>,
+    /// Where each added `;` is in `text`, in order.
+    inserted: Vec<usize>,
+    /// The first line that the grammar joined to the next, counted from one.
+    joined: Option<usize>,
+}
+
+impl Parsed {
+    /// A place in the parsed text, as a place in the text as given.
+    fn place(&self, at: usize) -> usize {
+        at - self.inserted.partition_point(|&before| before < at)
+    }
+}
+
+/// Parse a layer. `None` when the parser gives no tree, as it does when the
+/// deadline passes.
+fn parse(s: &str, deadline: Instant) -> Option<Parsed> {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&tree_sitter_bash::LANGUAGE.into())
+        .ok()?;
+    let mut tree_of = |text: &str| {
+        let mut expired = |_: &tree_sitter::ParseState| Instant::now() > deadline;
+        parser.parse_with_options(
+            &mut |i, _| &text.as_bytes()[i..],
+            None,
+            Some(ParseOptions::new().progress_callback(&mut expired)),
+        )
+    };
+    let mut parsed = Parsed {
+        tree: tree_of(s)?,
+        text: None,
+        inserted: Vec::new(),
+        joined: None,
+    };
+    if !s.contains('\n') {
+        return Some(parsed);
+    }
+    // Where the grammar joined lines, as places in the text as given.
+    let mut breaks = Vec::new();
+    for pass in 0..=LINE_REPAIRS {
+        let text = parsed.text.as_deref().unwrap_or(s);
+        // Past the deadline, the walk of the layer records partial coverage.
+        let Some(joined) = joined_lines(parsed.tree.root_node(), text, deadline) else {
+            break;
+        };
+        let Some(&first) = joined.first() else {
+            break;
+        };
+        parsed
+            .joined
+            .get_or_insert(1 + text[..first].matches('\n').count());
+        let known = breaks.len();
+        breaks.extend(joined.into_iter().map(|at| parsed.place(at)));
+        breaks.sort_unstable();
+        breaks.dedup();
+        // Give up when a pass finds nothing new. The tree stays as it is.
+        if pass == LINE_REPAIRS || breaks.len() == known {
+            break;
+        }
+        let mut repaired = String::with_capacity(s.len() + breaks.len());
+        parsed.inserted.clear();
+        let mut from = 0;
+        for &at in &breaks {
+            repaired.push_str(&s[from..at]);
+            parsed.inserted.push(repaired.len());
+            repaired.push(';');
+            from = at;
+        }
+        repaired.push_str(&s[from..]);
+        parsed.tree = tree_of(&repaired)?;
+        parsed.text = Some(repaired);
+    }
+    Some(parsed)
+}
+
 fn literal(s: &str) -> Option<&str> {
     if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') && !s[1..s.len() - 1].contains('\'')
     {
@@ -379,12 +600,43 @@ fn shell(name: &str) -> bool {
 }
 /// Commands that run the command named after them.
 fn wrapper(name: &str) -> bool {
-    matches!(name, "sudo" | "env" | "command" | "exec" | "nohup")
+    matches!(name, "sudo" | "env" | "command" | "exec" | "nohup") || prefix(name) || sets_run(name)
+}
+/// The shell's own words in front of a command: zsh's `noglob` and `nocorrect`,
+/// and `builtin`, which runs a command that the shell has built in. They take
+/// no options, so the word after one is the command.
+fn prefix(name: &str) -> bool {
+    matches!(name, "noglob" | "nocorrect" | "builtin")
+}
+/// Wrappers that also set how the command runs: a time limit, a priority, an
+/// architecture, whether the Mac may sleep, or arguments read from standard
+/// input. Yopo does not describe that, so the command keeps partial coverage.
+fn sets_run(name: &str) -> bool {
+    matches!(
+        name,
+        "timeout" | "time" | "nice" | "caffeinate" | "arch" | "xargs"
+    )
+}
+/// How many words a wrapper takes after its options and before the command it
+/// runs: the duration of `timeout`.
+fn wrapper_operands(name: &str) -> usize {
+    usize::from(name == "timeout")
 }
 /// How many words a wrapper's own setting takes up: one for an option or a
 /// `NAME=value` (`sudo -E`, `env X=1`), two for an option with a separate value
-/// (`sudo -u root`), none when the word is the command to run.
+/// (`sudo -u root`), none when the word is the command to run. The tables hold
+/// what the manual pages on macOS document.
 fn wrapper_setting(wrapper: &str, word: &str) -> usize {
+    // The options of `arch` are whole words, and an architecture is one too.
+    if wrapper == "arch" {
+        return match word {
+            "-arch" | "-d" | "-e" => 2,
+            "-32" | "-64" | "-c" | "-h" | "-i386" | "-x86_64" | "-x86_64h" | "-arm64"
+            | "-arm64e" => 1,
+            _ if word.starts_with('-') => usize::MAX,
+            _ => 0,
+        };
+    }
     // Short options that take a value, and the long forms that take one as a
     // separate word. Short options can be bundled (`-Eu root`); a value can
     // also be attached (`-uroot`), which is then a single word.
@@ -407,6 +659,11 @@ fn wrapper_setting(wrapper: &str, word: &str) -> usize {
         ),
         "env" => ("uCP", &["--unset", "--chdir"]),
         "exec" => ("a", &[]),
+        "timeout" => ("ks", &["--kill-after", "--signal"]),
+        "time" => ("o", &[]),
+        "nice" => ("n", &[]),
+        "caffeinate" => ("tw", &[]),
+        "xargs" => ("EIJLnPRSs", &[]),
         _ => ("", &[]),
     };
     let valued = match word.strip_prefix('-') {
@@ -445,6 +702,9 @@ fn wrapper_setting(wrapper: &str, word: &str) -> usize {
                 ) | (
                     "env",
                     "--ignore-environment" | "--null" | "--help" | "--version"
+                ) | (
+                    "timeout",
+                    "--foreground" | "--preserve-status" | "--verbose"
                 )
             )
     } else if let Some(cluster) = word.strip_prefix('-') {
@@ -454,6 +714,12 @@ fn wrapper_setting(wrapper: &str, word: &str) -> usize {
             "command" => "pVv",
             "exec" => "cla",
             "nohup" => "",
+            "timeout" => "fpvks",
+            "time" => "alhpo",
+            // `-5` is the older way to write `-n 5`.
+            "nice" => "n0123456789",
+            "caffeinate" => "dimsutw",
+            "xargs" => "0oprtxEIJLnPRSs",
             _ => "",
         };
         cluster
@@ -473,37 +739,377 @@ fn wrapper_setting(wrapper: &str, word: &str) -> usize {
         _ => 0,
     }
 }
+/// The words that the grammar hangs on the redirect `n` and that the shell
+/// hands to the command: `dump-keychain` in `security 2>/dev/null dump-keychain`.
+/// A redirect has one target, which is not among them.
+fn hung<'t>(n: Node<'t>, s: &str) -> Vec<Node<'t>> {
+    match n.kind() {
+        "file_redirect" => {
+            let mut cursor = n.walk();
+            // `2>&-` closes a descriptor and has no target. The grammar takes
+            // one word after it and reads any others as errors.
+            if n.children(&mut cursor)
+                .any(|part| matches!(part.kind(), "<&-" | ">&-"))
+            {
+                return n
+                    .named_children(&mut cursor)
+                    .filter(|part| part.kind() != "file_descriptor")
+                    .collect();
+            }
+            let mut words: Vec<_> = n
+                .children_by_field_name("destination", &mut cursor)
+                .skip(1)
+                .collect();
+            // The grammar reads the descriptor number of the redirect that
+            // follows as a word here: the `0` in `>& /dev/tcp/… 0>&1`.
+            if words.last().is_some_and(|word| {
+                word.kind() == "number" && s[word.end_byte()..].starts_with(['<', '>'])
+            }) {
+                words.pop();
+            }
+            words
+        }
+        // The words after the opening of a here-document, and those hung on a
+        // redirect written there.
+        "heredoc_redirect" => {
+            let mut cursor = n.walk();
+            let mut words = Vec::new();
+            let mut more = cursor.goto_first_child();
+            while more {
+                let part = cursor.node();
+                if part.kind() == "file_redirect" {
+                    words.extend(hung(part, s));
+                } else if cursor.field_name() == Some("argument") {
+                    words.push(part);
+                }
+                more = cursor.goto_next_sibling();
+            }
+            words
+        }
+        _ => Vec::new(),
+    }
+}
+/// Whether a pipe comes next after the command `n`. Its output then goes to
+/// the next stage, and no redirect starts where the command ends, so the
+/// grammar hangs no words on it. `||` is not a pipe.
+fn piped_on(n: Node<'_>, s: &str) -> bool {
+    let rest = s[n.end_byte()..].trim_start_matches([' ', '\t']);
+    rest.starts_with('|') && !rest.starts_with("||")
+}
+/// The words of the command `n` that the grammar hangs on the redirects after
+/// it, in the order they are written. A redirect around a pipeline hands its
+/// words to the last stage.
+fn hung_words<'t>(n: Node<'t>, s: &str) -> Vec<Node<'t>> {
+    let mut words = Vec::new();
+    // Finding a node's parent or sibling walks the stages before it. That is
+    // slow when done for every stage of a long pipeline, so the text is asked
+    // first.
+    if piped_on(n, s) {
+        return words;
+    }
+    let mut stage = n;
+    while let Some(parent) = stage.parent() {
+        match parent.kind() {
+            "redirected_statement" => {
+                let mut cursor = parent.walk();
+                for redirect in parent.children_by_field_name("redirect", &mut cursor) {
+                    words.extend(hung(redirect, s));
+                }
+            }
+            "pipeline" if stage.next_named_sibling().is_none() => (),
+            "negated_command" => (),
+            _ => break,
+        }
+        stage = parent;
+    }
+    words
+}
+/// The last stage of a pipeline, which prints what the pipeline prints.
+fn last_stage(pipeline: Node<'_>) -> Option<Node<'_>> {
+    pipeline.named_child(pipeline.named_child_count().checked_sub(1)?)
+}
+/// The command that takes `word`, when `word` is one that the grammar hung on
+/// the redirect `n`.
+fn taker<'t>(n: Node<'t>, word: Node<'_>, s: &str) -> Option<Node<'t>> {
+    if !hung(n, s).iter().any(|hung| hung.id() == word.id()) {
+        return None;
+    }
+    owner(n)
+}
+/// The command that the redirect `n` belongs to. A redirect around a pipeline
+/// belongs to the last stage.
+fn owner(n: Node<'_>) -> Option<Node<'_>> {
+    let mut statement = n.parent()?;
+    if statement.kind() == "heredoc_redirect" {
+        statement = statement.parent()?;
+    }
+    if statement.kind() != "redirected_statement" {
+        return None;
+    }
+    let mut stage = statement.child_by_field_name("body")?;
+    loop {
+        stage = match stage.kind() {
+            "command" => return Some(stage),
+            "redirected_statement" => stage.child_by_field_name("body")?,
+            "pipeline" => last_stage(stage)?,
+            "negated_command" => stage.named_child(0)?,
+            _ => return None,
+        };
+    }
+}
 /// A command's name and arguments with wrappers skipped, so `curl … | sudo sh`
 /// still reads as a shell.
 fn unwrapped<'t>(command: Node<'t>, source: &str) -> Option<(String, Vec<Node<'t>>)> {
+    unwrapped_stage(command, source).map(|stage| (stage.name, stage.words))
+}
+/// A command with the wrappers in front of it skipped.
+pub(crate) struct Stage<'t> {
+    pub(crate) name: String,
+    /// The words after the name.
+    pub(crate) words: Vec<Node<'t>>,
+    /// Whether a wrapper in front reads the pipe itself. `xargs` does: it hands
+    /// the words it reads to its command as arguments, so that command does not
+    /// read the stage before as its program.
+    pub(crate) reads_pipe: bool,
+    /// The text that `xargs` replaces with what it reads, when `-I` or `-J`
+    /// sets one. Without one, `xargs` appends what it reads after `words`.
+    placeholder: Option<Placeholder>,
+    /// How many of `words` are written before any redirect. All of them when
+    /// the name is itself written after one: the command then reads as it does
+    /// written first.
+    pub(crate) own: usize,
+}
+/// The replacement text that an option of `xargs` sets: the `{}` of `-I{}`,
+/// `-I {}` or `-0I {}`. `next` is the word after the option.
+fn xargs_placeholder(option: &str, next: Option<&str>) -> Option<Placeholder> {
+    let letters = option.strip_prefix('-').filter(|l| !l.starts_with('-'))?;
+    // The first letter that takes a value ends the cluster, as `getopt` reads it.
+    let (at, letter) = letters
+        .char_indices()
+        .find(|(_, c)| "EIJLnPRSs".contains(*c))?;
+    if !matches!(letter, 'I' | 'J') {
+        return None;
+    }
+    let attached = &letters[at + 1..];
+    let value = if attached.is_empty() { next? } else { attached };
+    let text = literal(value).unwrap_or(value).to_owned();
+    (!text.is_empty()).then_some(Placeholder {
+        text,
+        whole: letter == 'J',
+    })
+}
+/// The text that `xargs` replaces with what it reads.
+struct Placeholder {
+    text: String,
+    /// Whether it is replaced only where it is a whole argument, as `-J` does.
+    /// `-I` replaces it inside an argument too.
+    whole: bool,
+}
+/// The word that a shell given `words` reads as its code, if any is written:
+/// the first word that is not an option, once `-c` stands among the options,
+/// alone or in a cluster such as `-ec`. A shell reads options after `-c` too,
+/// as in `sh -c -e code`. The outer value is `None` when no `-c` stands before
+/// the first word that is not an option.
+fn shell_code<'a>(words: &[&'a str]) -> Option<Option<&'a str>> {
+    let mut coded = false;
+    let mut words = words.iter().copied();
+    while let Some(word) = words.next() {
+        match word {
+            "-" | "--" => return coded.then(|| words.next()),
+            _ if word.starts_with("--") => (),
+            _ if word.starts_with(['-', '+']) => {
+                coded |= word.starts_with('-') && word.contains('c');
+                // `o` and `O` take a name, as in `-o pipefail` or `-eo pipefail`.
+                if word.contains(['o', 'O']) {
+                    words.next();
+                }
+            }
+            _ => return coded.then_some(Some(word)),
+        }
+    }
+    coded.then_some(None)
+}
+/// The kind of sink that runs what `xargs` hands `stage` as an argument, if
+/// that argument is its code: `sh -c` with nothing after it, which takes the
+/// first word that `xargs` appends, or code that holds the placeholder.
+fn argument_target(stage: &Stage<'_>, s: &str) -> Option<Target> {
+    let words: Vec<_> = stage
+        .words
+        .iter()
+        .map(|word| &s[word.byte_range()])
+        .map(|word| literal(word).unwrap_or(word))
+        .collect();
+    // Whether `xargs` puts what it reads into `code`, which starts at `from` in
+    // its argument.
+    let placed = |code: &str, from: usize| {
+        stage.placeholder.as_ref().is_some_and(|placeholder| {
+            if placeholder.whole {
+                from == 0 && code == placeholder.text
+            } else {
+                code.contains(&placeholder.text)
+            }
+        })
+    };
+    // With a placeholder set, `xargs` appends nothing.
+    let appends = stage.placeholder.is_none();
+    match sinks::sink(&stage.name)? {
+        Sink::Shell => shell_code(&words)?
+            .map_or(appends, |code| placed(code, 0))
+            .then_some(Target::Shell),
+        Sink::Interpreter(lang) => match sinks::code_word(lang, &words) {
+            Some((at, from)) => placed(&words[at][from..], from),
+            // Whether one more word would be the code.
+            None => {
+                let mut more = words.clone();
+                more.push("x");
+                appends && sinks::code_word(lang, &more) == Some((words.len(), 0))
+            }
+        }
+        .then_some(Target::Interpreter),
+        Sink::Eval | Sink::Source => None,
+    }
+}
+/// The words that say where an interpreter's program comes from. `own` counts
+/// those written before any redirect. A word after a redirect can leave that
+/// open: an option that Yopo does not know, or a word that exists only at run
+/// time, which may name a script or be `-`. The words before the redirect then
+/// decide, as they did before the words after a redirect were read.
+fn placed<'a, 'b>(lang: Lang, words: &'a [&'b str], own: usize) -> &'a [&'b str] {
+    if own >= words.len() {
+        return words;
+    }
+    let dynamic = |word: &&str| word.contains(['$', '`']);
+    let open = match words[own..].iter().position(dynamic) {
+        // Unless the words before it already name the program.
+        Some(at) => sinks::stdin(lang, &words[..own + at]) != Stdin::Data,
+        None => sinks::stdin(lang, words) == Stdin::Unknown,
+    };
+    if open { &words[..own] } else { words }
+}
+/// The kind of sink that runs what `stage` reads on standard input, if it runs
+/// that. The second value says whether an option that Yopo does not know
+/// leaves that open.
+fn stdin_target(stage: &Stage<'_>, s: &str) -> (Option<Target>, bool) {
+    let text = |word: &Node<'_>| {
+        let word = &s[word.byte_range()];
+        literal(word).unwrap_or(word)
+    };
+    match sinks::sink(&stage.name) {
+        Some(Sink::Shell) => (Some(Target::Shell), false),
+        Some(Sink::Source) if stage.words.first().map(text) == Some("/dev/stdin") => {
+            (Some(Target::Shell), false)
+        }
+        Some(Sink::Interpreter(lang)) => {
+            let words: Vec<_> = stage.words.iter().map(text).collect();
+            match sinks::stdin(lang, placed(lang, &words, stage.own)) {
+                Stdin::Program => (Some(Target::Interpreter), false),
+                Stdin::Data => (None, false),
+                Stdin::Unknown => (None, true),
+            }
+        }
+        _ => (None, false),
+    }
+}
+/// The kind of sink that runs what `stage` is fed on standard input: read by
+/// the command itself, or by `xargs` in front of it. The second value is as
+/// for `stdin_target`.
+fn fed_target(stage: &Stage<'_>, s: &str) -> (Option<Target>, bool) {
+    if stage.reads_pipe {
+        (argument_target(stage, s), false)
+    } else {
+        stdin_target(stage, s)
+    }
+}
+/// The kind of sink that reads the process substitution `target` as its
+/// program, when the redirect `n` sets `target` as standard input: the `bash`
+/// in `bash < <(…)`, which reads what `… | bash` does.
+fn fed_by_redirect(n: Node<'_>, target: Node<'_>, s: &str) -> Option<Target> {
+    let mut cursor = n.walk();
+    let reads = n.children(&mut cursor).any(|part| part.kind() == "<");
+    let standard_input = n
+        .child_by_field_name("descriptor")
+        .is_none_or(|descriptor| &s[descriptor.byte_range()] == "0");
+    // Not a word that the grammar hung on the redirect, and not `>(…)`.
+    let is_target = n
+        .child_by_field_name("destination")
+        .is_some_and(|first| first.id() == target.id())
+        && s[target.byte_range()].starts_with("<(");
+    if !(reads && standard_input && is_target) {
+        return None;
+    }
+    // A redirect written before the command's name is part of the command.
+    let command = match n.parent() {
+        Some(command) if command.kind() == "command" => command,
+        _ => owner(n)?,
+    };
+    fed_target(&unwrapped_stage(command, s)?, s).0
+}
+/// As `unwrapped`, with what a reader of the stage needs to know about it.
+fn unwrapped_stage<'t>(command: Node<'t>, source: &str) -> Option<Stage<'t>> {
     let mut cursor = command.walk();
     let words: Vec<_> = std::iter::once(command.child_by_field_name("name")?)
         .chain(command.children_by_field_name("argument", &mut cursor))
+        .chain(hung_words(command, source))
         .collect();
     let name = |word: &Node| normalized_name(&source[word.byte_range()]);
-    if !wrapper(&name(&words[0])?) {
-        return Some((name(&words[0])?, words[1..].to_vec()));
+    // The command is the word `at`. The words that the grammar hung on a
+    // redirect start where the command's node ends.
+    let stage = |name: String, at: usize, reads_pipe: bool, placeholder: Option<Placeholder>| {
+        let before = |word: &&Node<'_>| word.start_byte() < command.end_byte();
+        let rest = &words[at + 1..];
+        Stage {
+            name,
+            own: if before(&&words[at]) {
+                rest.iter().take_while(before).count()
+            } else {
+                rest.len()
+            },
+            words: rest.to_vec(),
+            reads_pipe,
+            placeholder,
+        }
+    };
+    let mut current = name(&words[0])?;
+    if !wrapper(&current) {
+        return Some(stage(current, 0, false, None));
     }
     // An option may take a value (`sudo -u root sh`), so which word the wrapper
     // runs is not always knowable. Any shell after a wrapper counts as the
-    // command: that can only raise a verdict.
-    if let Some(at) = words
-        .iter()
-        .position(|word| name(word).is_some_and(|n| shell(&n)))
+    // command: that can only raise a verdict. A wrapper that sets how the
+    // command runs is read word by word instead, so `timeout 5 grep bash` stays
+    // a `grep`. So is one of the shell's own prefixes, which takes no options.
+    if !sets_run(&current)
+        && !prefix(&current)
+        && let Some(at) = words
+            .iter()
+            .position(|word| name(word).is_some_and(|n| shell(&n)))
     {
-        return Some((name(&words[at])?, words[at + 1..].to_vec()));
+        return Some(stage(name(&words[at])?, at, false, None));
     }
-    let (mut at, mut current) = (1, name(&words[0])?);
+    let mut reads_pipe = current == "xargs";
+    let mut placeholder = None;
+    // The words the wrapper takes before the command it runs.
+    let mut operands = wrapper_operands(&current);
+    let mut at = 1;
     while let Some(word) = words.get(at) {
-        let skipped = wrapper_setting(&current, &source[word.byte_range()]);
+        let text = &source[word.byte_range()];
+        let skipped = wrapper_setting(&current, text);
         if skipped == usize::MAX {
             return None;
         }
-        if skipped == 0 {
+        if current == "xargs" && skipped > 0 {
+            let next = words.get(at + 1).map(|next| &source[next.byte_range()]);
+            placeholder = xargs_placeholder(text, next).or(placeholder);
+        }
+        if skipped == 0 && operands > 0 {
+            operands -= 1;
+        } else if skipped == 0 {
             current = name(word)?;
             if !wrapper(&current) {
-                return Some((current, words[at + 1..].to_vec()));
+                return Some(stage(current, at, reads_pipe, placeholder));
             }
+            reads_pipe |= current == "xargs";
+            operands = wrapper_operands(&current);
         }
         at += skipped.max(1);
     }
@@ -516,9 +1122,15 @@ fn substituted(n: Node<'_>, source: &str) -> Option<Target> {
     let (mut word, mut enclosing) = (n, n.parent()?);
     let mut printed = false;
     while enclosing.kind() != "command" {
-        // A redirect feeds a stream. It is not an argument.
+        // A word that the grammar hung on a redirect is the command's argument.
+        if let Some(command) = taker(enclosing, word, source) {
+            enclosing = command;
+            break;
+        }
+        // The target of a redirect feeds a stream. It is not an argument. The
+        // stream can be the standard input of a sink.
         if word.kind() == "process_substitution" && enclosing.kind() == "file_redirect" {
-            return None;
+            return fed_by_redirect(enclosing, word, source);
         }
         printed |= enclosing.kind() == "command_substitution";
         (word, enclosing) = (enclosing, enclosing.parent()?);
@@ -636,24 +1248,19 @@ impl Scan {
             );
         }
         self.report.evidence.position.row = 1;
-        let mut parser = Parser::new();
-        if parser
-            .set_language(&tree_sitter_bash::LANGUAGE.into())
-            .is_err()
-        {
-            self.report.partial(line);
-            return;
-        }
-        let mut expired = |_: &tree_sitter::ParseState| Instant::now() > self.deadline;
-        let Some(tree) = parser.parse_with_options(
-            &mut |i, _| &s.as_bytes()[i..],
-            None,
-            Some(ParseOptions::new().progress_callback(&mut expired)),
-        ) else {
+        let Some(parsed) = parse(s, self.deadline) else {
             self.report.partial(line);
             return;
         };
-        let root = tree.root_node();
+        // The grammar misread this text, so its reading stays partial.
+        if let Some(row) = parsed.joined {
+            self.report.evidence.position.row = row;
+            self.report.partial(origin.unwrap_or(row));
+            self.report.evidence.position.row = 1;
+        }
+        let given = s;
+        let s = parsed.text.as_deref().unwrap_or(given);
+        let root = parsed.tree.root_node();
         let before = self.commands;
         if root.has_error() {
             self.report.partial(line);
@@ -663,17 +1270,33 @@ impl Scan {
         while let Some((n, d)) = stack.pop() {
             self.report.evidence.position.row = n.start_position().row + 1;
             if depth == 0 {
-                self.report.evidence.position.span = Some((n.start_byte(), n.end_byte()));
+                self.report.evidence.position.span =
+                    Some((parsed.place(n.start_byte()), parsed.place(n.end_byte())));
             }
             let at = origin.unwrap_or(n.start_position().row + 1);
-            if d > 96 || Instant::now() > self.deadline {
+            if Instant::now() > self.deadline {
                 self.report.partial(at);
                 break;
+            }
+            // A node this deep is not read, and neither is what it holds. The
+            // walk goes on with what comes after it.
+            if d > 96 {
+                self.report.partial(at);
+                continue;
             }
             match n.kind() {
                 "command" => {
                     self.commands += 1;
-                    self.command(n, s, at, depth, &mut layer);
+                    // `security 2>/dev/null dump-keychain`: the grammar hangs
+                    // the argument on the redirect. The evidence runs to it.
+                    let hung = hung_words(n, s);
+                    if depth == 0
+                        && let Some(last) = hung.last()
+                    {
+                        self.report.evidence.position.span =
+                            Some((parsed.place(n.start_byte()), parsed.place(last.end_byte())));
+                    }
+                    self.command(n, &hung, s, at, depth, &mut layer);
                 }
                 "concatenation"
                     if n.parent().is_some_and(|p| p.kind() == "command_name")
@@ -709,7 +1332,7 @@ impl Scan {
             self.report.partial(line);
         }
         if root.has_error() {
-            self.read_write_redirects(s, origin);
+            self.read_write_redirects(given, origin);
         }
         if let Some((at, position)) = layer.quarantine {
             self.report.evidence.position = position;
@@ -729,9 +1352,86 @@ impl Scan {
                 );
             }
         }
+        if s.contains(ESCAPED_RETURN) {
+            self.lines_after_escaped_returns(&parsed, given, depth, origin);
+        }
     }
 
-    fn command(&mut self, n: Node<'_>, s: &str, line: usize, depth: usize, layer: &mut Layer) {
+    /// Read each line that follows an `ESCAPED_RETURN` as a line of its own, as
+    /// a shell reads it from a file. This adds to the grammar's reading, which
+    /// joins that line to the one before. A line with no finding of its own
+    /// adds no layer, so a command that is only wrapped over lines is reported
+    /// as it was.
+    fn lines_after_escaped_returns(
+        &mut self,
+        parsed: &Parsed,
+        given: &str,
+        depth: usize,
+        origin: Option<usize>,
+    ) {
+        let text = parsed.text.as_deref().unwrap_or(given);
+        let Some(starts) = escaped_returns(parsed.tree.root_node(), text, self.deadline) else {
+            self.report.partial(origin.unwrap_or(1));
+            return;
+        };
+        // The row of `counted`, a place in `given`.
+        let (mut row, mut counted) = (1, 0);
+        for start in starts.into_iter().map(|at| parsed.place(at)) {
+            row += given[counted..start].matches('\n').count();
+            counted = start;
+            let at = origin.unwrap_or(row);
+            if Instant::now() > self.deadline {
+                self.report.partial(at);
+                return;
+            }
+            let end = line_end(given, start);
+            let line = given[start..end].trim();
+            if line.is_empty() {
+                continue;
+            }
+            // Read apart first, to learn whether the line has a finding.
+            let mut apart = Scan {
+                installer: self.installer,
+                report: Report::default(),
+                remaining: self.remaining,
+                deadline: self.deadline,
+                commands: 0,
+                shadowed: self.shadowed,
+                own_shell: self.own_shell,
+            };
+            apart.layer(line, depth + 1, Some(at));
+            // The words after a break are most often the options of the command
+            // before it, which do not read as a command. That alone says
+            // nothing about the text.
+            if apart.report.findings.iter().all(|f| f.id == "partial") {
+                continue;
+            }
+            self.report.evidence.position.row = row;
+            if depth == 0 {
+                self.report.evidence.position.span = Some((start, end));
+            }
+            let own_shell = self.own_shell;
+            self.derived(
+                at,
+                "Line after an escaped line ending",
+                line,
+                depth,
+                own_shell,
+            );
+        }
+    }
+
+    /// `hung` holds the words of the command `n` that the grammar hung on the
+    /// redirects after it.
+    fn command(
+        &mut self,
+        n: Node<'_>,
+        hung: &[Node<'_>],
+        s: &str,
+        line: usize,
+        depth: usize,
+        layer: &mut Layer,
+    ) {
         let text = |node: Node<'_>| &s[node.byte_range()];
         let Some(cmd) = n.child_by_field_name("name") else {
             self.report.partial(line);
@@ -739,12 +1439,18 @@ impl Scan {
         };
         let mut cursor = n.walk();
         let mut words = std::iter::once(text(cmd))
-            .chain(n.children_by_field_name("argument", &mut cursor).map(text));
+            .chain(n.children_by_field_name("argument", &mut cursor).map(text))
+            .chain(hung.iter().map(|word| text(*word)));
         let mut resolved = String::new();
         let mut elevated = false;
         let mut nohup = false;
         let mut disguised = false;
         let mut value = false;
+        // Whether `xargs` is in front. It reads the pipe itself and hands the
+        // words to its command as arguments.
+        let mut xargs = false;
+        // Words the wrapper takes before its command, such as a duration.
+        let mut operands = 0;
         for word in words.by_ref() {
             if std::mem::take(&mut value) {
                 continue;
@@ -757,6 +1463,10 @@ impl Scan {
                     return;
                 }
                 value = setting == 2;
+                continue;
+            }
+            if operands > 0 {
+                operands -= 1;
                 continue;
             }
             let Some(v) = command_name(word) else {
@@ -780,14 +1490,24 @@ impl Scan {
                     .add(line, 0, "sudo", "The command requests elevated privileges.");
             }
             nohup |= name == "nohup";
+            xargs |= name == "xargs";
             if !wrapper(name) {
                 break;
             }
+            if sets_run(name) {
+                self.report.partial(line);
+            }
+            operands = wrapper_operands(name);
         }
         let name = basename(&resolved);
         let raw: Vec<_> = words.collect();
         let args: Vec<_> = raw.iter().map(|a| literal(a).unwrap_or(a)).collect();
         let args = args.as_slice();
+        // How many of the arguments are written before any redirect. The words
+        // after one come last. Fewer are left than there are when the name is
+        // itself among them, and the command then reads as it does written
+        // first.
+        let own = raw.len().checked_sub(hung.len()).unwrap_or(raw.len());
         if raw
             .iter()
             .any(|a| literal(a).is_none() && !a.contains("$("))
@@ -830,31 +1550,18 @@ impl Scan {
         let next = stage.next_named_sibling().filter(|_| piped(stage));
         // The next stage's name, when it runs what this command prints.
         let mut destination = None;
-        if let Some((name, words)) = next.and_then(|x| unwrapped(x, s)) {
-            let first = words.first().map(|w| literal(text(*w)).unwrap_or(text(*w)));
-            match sinks::sink(&name) {
-                Some(Sink::Source) if first == Some("/dev/stdin") => {
-                    destination = Some((name, Target::Shell));
-                }
-                Some(Sink::Shell) => destination = Some((name, Target::Shell)),
-                Some(Sink::Interpreter(lang)) => {
-                    let words: Vec<_> = words
-                        .iter()
-                        .map(|w| literal(text(*w)).unwrap_or(text(*w)))
-                        .collect();
-                    match sinks::stdin(lang, &words) {
-                        Stdin::Program => destination = Some((name, Target::Interpreter)),
-                        Stdin::Data => (),
-                        Stdin::Unknown => self.report.partial(line),
-                    }
-                }
-                _ => (),
+        // Behind `xargs`, the next stage takes this output as arguments.
+        if let Some(stage) = next.and_then(|x| unwrapped_stage(x, s)) {
+            let (target, open) = fed_target(&stage, s);
+            if open {
+                self.report.partial(line);
             }
+            destination = target.map(|target| (stage.name, target));
         }
         // The installer preview does not look through a redirect.
         let to_shell =
             redirected.is_none() && destination.as_ref().is_some_and(|(name, _)| shell(name));
-        let mut ancestor = n.parent();
+        let (mut inner, mut ancestor) = (n, n.parent());
         let mut substitution = false;
         while let Some(p) = ancestor {
             if p.kind() == "command_substitution" {
@@ -863,7 +1570,12 @@ impl Scan {
             if p.kind() == "command" {
                 break;
             }
-            ancestor = p.parent();
+            // A word hung on a redirect belongs to the command before it.
+            if let Some(command) = taker(p, inner, s) {
+                ancestor = Some(command);
+                break;
+            }
+            (inner, ancestor) = (p, p.parent());
         }
         let shell_sub = substitution
             && ancestor
@@ -1014,8 +1726,9 @@ impl Scan {
             }
             "osascript" => {
                 let lang = Lang::Osascript;
-                self.piped_code(n, lang, args, line);
-                if let Some(code) = self.piped_program(n, s, lang, args, line, &mut layer.feeds) {
+                if !xargs
+                    && let Some(code) = self.piped(n, s, lang, (args, own), line, &mut layer.feeds)
+                {
                     self.inline(lang, &code, line, depth);
                 }
                 self.javascript(&raw, line, depth);
@@ -1134,6 +1847,7 @@ impl Scan {
                     .prev_named_sibling()
                     .filter(|p| {
                         name == "base64"
+                            && !xargs
                             && n.parent().is_some_and(|par| par.kind() == "pipeline")
                             && p.children_by_field_name("argument", &mut p.walk()).count() == 1
                             && p.child_by_field_name("name")
@@ -1181,10 +1895,22 @@ impl Scan {
                     }
                 } else if let Some(prev) = n
                     .prev_named_sibling()
-                    .filter(|_| n.parent().is_some_and(|p| p.kind() == "pipeline"))
+                    .filter(|_| !xargs && n.parent().is_some_and(|p| p.kind() == "pipeline"))
                 {
                     let (source, piped) = unwrapped(prev, s).unwrap_or_default();
                     if !matches!(source.as_str(), "curl" | "wget") {
+                        // An `echo` that redirects only its errors or its input
+                        // still prints to the pipe. The grammar wraps such a
+                        // redirect around the stages before the `echo` too.
+                        let (source, piped) = Some(prev)
+                            .filter(|p| rules::keeps_output(*p, s, self.deadline))
+                            .and_then(|p| p.child_by_field_name("body"))
+                            .and_then(|body| match body.kind() {
+                                "pipeline" => last_stage(body),
+                                _ => Some(body),
+                            })
+                            .and_then(|body| unwrapped(body, s))
+                            .unwrap_or((source, piped));
                         self.report.add(
                             line,
                             10,
@@ -1210,17 +1936,23 @@ impl Scan {
                 }
             }
             "eval" => {
-                let words: Option<Vec<_>> = raw
-                    .iter()
-                    // An empty word is static, though it resolves to no text.
-                    .filter(|a| literal(a) != Some(""))
-                    .map(|a| command_name(a))
-                    .collect();
-                match words {
-                    Some(words) => {
-                        self.unobserved(line, "Text passed to the shell", &words.join(" "), depth)
-                    }
-                    None => self.dynamic_shell(line),
+                let resolved = |words: &[&str]| -> Option<Vec<String>> {
+                    words
+                        .iter()
+                        // An empty word is static, though it resolves to no text.
+                        .filter(|a| literal(a) != Some(""))
+                        .map(|a| command_name(a))
+                        .collect()
+                };
+                let all = resolved(&raw);
+                if all.is_none() {
+                    self.dynamic_shell(line);
+                }
+                // A word after a redirect that exists only at run time leaves
+                // the words before the redirect to read.
+                let read = all.or_else(|| resolved(&raw[..own]).filter(|words| !words.is_empty()));
+                if let Some(words) = read {
+                    self.unobserved(line, "Text passed to the shell", &words.join(" "), depth);
                 }
                 self.report.partial(line);
             }
@@ -1244,8 +1976,9 @@ impl Scan {
                             self.inline(lang, &code, line, depth);
                         }
                     }
-                    self.piped_code(n, lang, args, line);
-                    if let Some(code) = self.piped_program(n, s, lang, args, line, &mut layer.feeds)
+                    if !xargs
+                        && let Some(code) =
+                            self.piped(n, s, lang, (args, own), line, &mut layer.feeds)
                     {
                         self.inline(lang, &code, line, depth);
                     }
@@ -1281,6 +2014,26 @@ impl Scan {
             "inline-code",
             "The command passes code to an interpreter. Yopo does not parse this language.",
         );
+    }
+
+    /// Note an interpreter `n` that reads its program from the stage before,
+    /// and return that program when it is static. `own` counts the arguments
+    /// written before any redirect.
+    fn piped(
+        &mut self,
+        n: Node<'_>,
+        s: &str,
+        lang: Lang,
+        (args, own): (&[&str], usize),
+        line: usize,
+        feeds: &mut rules::Feeds,
+    ) -> Option<String> {
+        let placed = placed(lang, args, own);
+        if placed.len() < args.len() {
+            self.report.partial(line);
+        }
+        self.piped_code(n, lang, placed, line);
+        self.piped_program(n, s, lang, placed, line, feeds)
     }
 
     /// Note an interpreter that reads its program from the previous pipeline stage.

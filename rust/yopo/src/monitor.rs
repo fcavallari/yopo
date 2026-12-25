@@ -102,6 +102,7 @@ fn language(input: &str) -> Option<Language> {
 /// They select the shell only when no other line selects an analyzer.
 fn fallback_word(name: &str) -> bool {
     super::sinks::sink(name).is_some()
+        || super::wrapper(name)
         || matches!(
             name,
             "dscl"

