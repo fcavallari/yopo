@@ -1034,9 +1034,15 @@ impl Scan {
                     Some((parsed.place(n.start_byte()), parsed.place(n.end_byte())));
             }
             let at = origin.unwrap_or(n.start_position().row + 1);
-            if d > 96 || Instant::now() > self.deadline {
+            if Instant::now() > self.deadline {
                 self.report.partial(at);
                 break;
+            }
+            // A node this deep is not read, and neither is what it holds. The
+            // walk goes on with what comes after it.
+            if d > 96 {
+                self.report.partial(at);
+                continue;
             }
             match n.kind() {
                 "command" => {
