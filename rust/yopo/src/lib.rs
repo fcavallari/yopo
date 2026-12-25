@@ -987,15 +987,21 @@ fn placed<'a, 'b>(lang: Lang, words: &'a [&'b str], own: usize) -> &'a [&'b str]
     if open { &words[..own] } else { words }
 }
 /// The kind of sink that runs what `stage` reads on standard input, if it runs
-/// that. The second value says whether an option that Yopo does not know
-/// leaves that open.
-fn stdin_target(stage: &Stage<'_>, s: &str) -> (Option<Target>, bool) {
+/// that. With `exact`, a shell counts only when its words leave its program on
+/// standard input. Without, any shell counts, whatever its words: a pipe into
+/// a shell has always read that way. The second value says whether an option
+/// that Yopo does not know leaves that open.
+fn stdin_target(stage: &Stage<'_>, s: &str, exact: bool) -> (Option<Target>, bool) {
     let text = |word: &Node<'_>| {
         let word = &s[word.byte_range()];
         literal(word).unwrap_or(word)
     };
     match sinks::sink(&stage.name) {
-        Some(Sink::Shell) => (Some(Target::Shell), false),
+        Some(Sink::Shell) => {
+            let words: Vec<_> = stage.words.iter().map(text).collect();
+            let reads = !exact || sinks::shell_stdin(&words) == Stdin::Program;
+            (reads.then_some(Target::Shell), false)
+        }
         Some(Sink::Source) if stage.words.first().map(text) == Some("/dev/stdin") => {
             (Some(Target::Shell), false)
         }
@@ -1011,18 +1017,19 @@ fn stdin_target(stage: &Stage<'_>, s: &str) -> (Option<Target>, bool) {
     }
 }
 /// The kind of sink that runs what `stage` is fed on standard input: read by
-/// the command itself, or by `xargs` in front of it. The second value is as
-/// for `stdin_target`.
-fn fed_target(stage: &Stage<'_>, s: &str) -> (Option<Target>, bool) {
+/// the command itself, or by `xargs` in front of it. `exact` and the second
+/// value are as for `stdin_target`.
+fn fed_target(stage: &Stage<'_>, s: &str, exact: bool) -> (Option<Target>, bool) {
     if stage.reads_pipe {
         (argument_target(stage, s), false)
     } else {
-        stdin_target(stage, s)
+        stdin_target(stage, s, exact)
     }
 }
 /// The kind of sink that reads the process substitution `target` as its
 /// program, when the redirect `n` sets `target` as standard input: the `bash`
-/// in `bash < <(…)`, which reads what `… | bash` does.
+/// in `bash < <(…)`, which reads what `… | bash` does. A shell that is given
+/// code or a script reads that input as data, as in `bash tool.sh < <(…)`.
 fn fed_by_redirect(n: Node<'_>, target: Node<'_>, s: &str) -> Option<Target> {
     let mut cursor = n.walk();
     let reads = n.children(&mut cursor).any(|part| part.kind() == "<");
@@ -1042,13 +1049,30 @@ fn fed_by_redirect(n: Node<'_>, target: Node<'_>, s: &str) -> Option<Target> {
         Some(command) if command.kind() == "command" => command,
         _ => owner(n)?,
     };
-    fed_target(&unwrapped_stage(command, s)?, s).0
+    // The words are read as they are written first, so that a shell's name
+    // among the arguments of another command is not the command: the `bash`
+    // in `sudo grep bash`. Where an option that Yopo does not know leaves the
+    // command open, any shell after the wrapper counts.
+    let stage = staged(command, s, false).or_else(|| staged(command, s, true))?;
+    fed_target(&stage, s, true).0
 }
 /// As `unwrapped`, with what a reader of the stage needs to know about it.
 fn unwrapped_stage<'t>(command: Node<'t>, source: &str) -> Option<Stage<'t>> {
+    staged(command, source, true)
+}
+/// The command with the wrappers in front of it skipped. With `any_shell`, a
+/// shell's name anywhere after a wrapper such as `sudo` is taken as the
+/// command, without reading the wrapper's words.
+fn staged<'t>(command: Node<'t>, source: &str, any_shell: bool) -> Option<Stage<'t>> {
     let mut cursor = command.walk();
+    // The grammar reads the `0` of `0<` as an argument. It is the descriptor
+    // of the redirect that follows, not a word of the command.
+    let descriptor = |word: &Node<'_>| {
+        word.kind() == "number" && source[word.end_byte()..].starts_with(['<', '>'])
+    };
+    let arguments = command.children_by_field_name("argument", &mut cursor);
     let words: Vec<_> = std::iter::once(command.child_by_field_name("name")?)
-        .chain(command.children_by_field_name("argument", &mut cursor))
+        .chain(arguments.filter(|word| !descriptor(word)))
         .chain(hung_words(command, source))
         .collect();
     let name = |word: &Node| normalized_name(&source[word.byte_range()]);
@@ -1078,7 +1102,8 @@ fn unwrapped_stage<'t>(command: Node<'t>, source: &str) -> Option<Stage<'t>> {
     // command: that can only raise a verdict. A wrapper that sets how the
     // command runs is read word by word instead, so `timeout 5 grep bash` stays
     // a `grep`. So is one of the shell's own prefixes, which takes no options.
-    if !sets_run(&current)
+    if any_shell
+        && !sets_run(&current)
         && !prefix(&current)
         && let Some(at) = words
             .iter()
@@ -1552,7 +1577,7 @@ impl Scan {
         let mut destination = None;
         // Behind `xargs`, the next stage takes this output as arguments.
         if let Some(stage) = next.and_then(|x| unwrapped_stage(x, s)) {
-            let (target, open) = fed_target(&stage, s);
+            let (target, open) = fed_target(&stage, s, false);
             if open {
                 self.report.partial(line);
             }

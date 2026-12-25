@@ -289,6 +289,44 @@ fn shell_file(args: &[&str], at: usize) -> bool {
     i == at
 }
 
+/// What a shell given `args` does with its standard input. It reads its
+/// program there when no `-c` stands among its options and no script is named.
+/// It also does after `-s`, or when the script named is standard input itself.
+/// With code or a script, standard input is data for that program.
+pub(crate) fn shell_stdin(args: &[&str]) -> Stdin {
+    let program = |reads: bool| if reads { Stdin::Program } else { Stdin::Data };
+    // Whether `-s` stands among the options: the words after them are then
+    // arguments, not a script.
+    let mut forced = false;
+    let mut words = args.iter().copied();
+    while let Some(word) = words.next() {
+        match word {
+            // The options end here, so the next word is the script.
+            "-" | "--" => {
+                return program(forced || words.next().is_none_or(|w| w == "/dev/stdin"));
+            }
+            "--rcfile" | "--init-file" => {
+                words.next();
+            }
+            _ if word.starts_with("--") => (),
+            _ if word.starts_with(['-', '+']) => {
+                if word.starts_with('-') {
+                    if word.contains('c') {
+                        return Stdin::Data;
+                    }
+                    forced |= word.contains('s');
+                }
+                // Each `o` or `O` takes one of the next words as its value.
+                for _ in word.matches(['o', 'O']) {
+                    words.next();
+                }
+            }
+            _ => return program(forced || word == "/dev/stdin"),
+        }
+    }
+    Stdin::Program
+}
+
 /// Whether the sink runs the file named by word `at`.
 pub(crate) fn runs_file(sink: Sink, args: &[&str], at: usize) -> bool {
     match sink {
