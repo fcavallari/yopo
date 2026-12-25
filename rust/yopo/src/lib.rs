@@ -390,6 +390,70 @@ fn line_break(gap: &str) -> bool {
 /// before such a break, in order. `None` when the deadline passes.
 fn joined_lines(root: Node<'_>, s: &str, deadline: Instant) -> Option<Vec<usize>> {
     let mut ends = Vec::new();
+    gaps(root, s, deadline, |last, _, gap| {
+        // A `;` after the word that closes a here-document would keep it open,
+        // so that break is left as the grammar read it.
+        if last.kind() != "heredoc_redirect" && line_break(gap) {
+            ends.push(last.end_byte());
+        }
+    })?;
+    ends.sort_unstable();
+    ends.dedup();
+    Some(ends)
+}
+
+/// A backslash before a Windows line ending. A shell that reads the three from
+/// a file takes the backslash for the carriage return, so the line feed ends
+/// the command. The grammar reads them as a space, and so can a terminal that
+/// is given them as pasted text.
+const ESCAPED_RETURN: &str = "\\\r\n";
+
+/// Where a line starts after an `ESCAPED_RETURN` that the grammar read as a
+/// space between two parts of a statement, in order. `None` when the deadline
+/// passes.
+fn escaped_returns(root: Node<'_>, s: &str, deadline: Instant) -> Option<Vec<usize>> {
+    let mut starts = Vec::new();
+    gaps(root, s, deadline, |_, from, gap| {
+        let found = gap.match_indices(ESCAPED_RETURN);
+        starts.extend(found.map(|(at, _)| from + at + ESCAPED_RETURN.len()));
+    })?;
+    starts.sort_unstable();
+    starts.dedup();
+    Some(starts)
+}
+
+/// Where the line that starts at `from` ends, as a shell reads lines from a
+/// file: at the first line feed that no backslash escapes, or before the
+/// backslash of the next `ESCAPED_RETURN`.
+fn line_end(s: &str, from: usize) -> usize {
+    let bytes = s.as_bytes();
+    // Whether an odd number of backslashes ends at `to`: the last one escapes.
+    let escapes = |to: usize| {
+        let run = bytes[from..to].iter().rev().take_while(|b| **b == b'\\');
+        run.count() % 2 == 1
+    };
+    let mut at = from;
+    while let Some(feed) = s[at..].find('\n').map(|found| at + found) {
+        if escapes(feed) {
+            at = feed + 1;
+        } else if bytes[from..feed].last() == Some(&b'\r') && escapes(feed - 1) {
+            return feed - 2;
+        } else {
+            return feed;
+        }
+    }
+    s.len()
+}
+
+/// Calls `each` for the space between two parts of a statement that spans
+/// lines: with the part before it that is not a comment, where the space
+/// starts, and its text. `None` when the deadline passes.
+fn gaps<'t>(
+    root: Node<'t>,
+    s: &str,
+    deadline: Instant,
+    mut each: impl FnMut(Node<'t>, usize, &str),
+) -> Option<()> {
     let mut cursor = root.walk();
     loop {
         if Instant::now() > deadline {
@@ -408,15 +472,13 @@ fn joined_lines(root: Node<'_>, s: &str, deadline: Instant) -> Option<Vec<usize>
         {
             // The last part that is not a comment, and where the part before
             // the current one ends.
-            let (mut last, mut from) = (None::<Node<'_>>, n.start_byte());
+            let (mut last, mut from) = (None::<Node<'t>>, n.start_byte());
             let mut parts = n.walk();
             for part in n.children(&mut parts) {
-                // A `;` after the word that closes a here-document would keep
-                // it open, so that break is left as the grammar read it.
-                if let Some(last) = last.filter(|last| last.kind() != "heredoc_redirect")
-                    && s.get(from..part.start_byte()).is_some_and(line_break)
+                if let Some(last) = last
+                    && let Some(gap) = s.get(from..part.start_byte())
                 {
-                    ends.push(last.end_byte());
+                    each(last, from, gap);
                 }
                 from = part.end_byte();
                 if part.kind() != "comment" {
@@ -429,9 +491,7 @@ fn joined_lines(root: Node<'_>, s: &str, deadline: Instant) -> Option<Vec<usize>
         }
         while !cursor.goto_next_sibling() {
             if !cursor.goto_parent() {
-                ends.sort_unstable();
-                ends.dedup();
-                return Some(ends);
+                return Some(());
             }
         }
     }
@@ -1261,6 +1321,73 @@ impl Scan {
                     "The command removes attributes that may include the macOS quarantine flag.",
                 );
             }
+        }
+        if s.contains(ESCAPED_RETURN) {
+            self.lines_after_escaped_returns(&parsed, given, depth, origin);
+        }
+    }
+
+    /// Read each line that follows an `ESCAPED_RETURN` as a line of its own, as
+    /// a shell reads it from a file. This adds to the grammar's reading, which
+    /// joins that line to the one before. A line with no finding of its own
+    /// adds no layer, so a command that is only wrapped over lines is reported
+    /// as it was.
+    fn lines_after_escaped_returns(
+        &mut self,
+        parsed: &Parsed,
+        given: &str,
+        depth: usize,
+        origin: Option<usize>,
+    ) {
+        let text = parsed.text.as_deref().unwrap_or(given);
+        let Some(starts) = escaped_returns(parsed.tree.root_node(), text, self.deadline) else {
+            self.report.partial(origin.unwrap_or(1));
+            return;
+        };
+        // The row of `counted`, a place in `given`.
+        let (mut row, mut counted) = (1, 0);
+        for start in starts.into_iter().map(|at| parsed.place(at)) {
+            row += given[counted..start].matches('\n').count();
+            counted = start;
+            let at = origin.unwrap_or(row);
+            if Instant::now() > self.deadline {
+                self.report.partial(at);
+                return;
+            }
+            let end = line_end(given, start);
+            let line = given[start..end].trim();
+            if line.is_empty() {
+                continue;
+            }
+            // Read apart first, to learn whether the line has a finding.
+            let mut apart = Scan {
+                installer: self.installer,
+                report: Report::default(),
+                remaining: self.remaining,
+                deadline: self.deadline,
+                commands: 0,
+                shadowed: self.shadowed,
+                own_shell: self.own_shell,
+            };
+            apart.layer(line, depth + 1, Some(at));
+            // The words after a break are most often the options of the command
+            // before it, which do not read as a command. That alone says
+            // nothing about the text.
+            if apart.report.findings.iter().all(|f| f.id == "partial") {
+                continue;
+            }
+            self.report.evidence.position.row = row;
+            if depth == 0 {
+                self.report.evidence.position.span = Some((start, end));
+            }
+            let own_shell = self.own_shell;
+            self.derived(
+                at,
+                "Line after an escaped line ending",
+                line,
+                depth,
+                own_shell,
+            );
         }
     }
 

@@ -82,6 +82,7 @@ const LAYERS: &[&str] = &[
     "Text passed to the shell",
     "Piped shell input",
     "Shell text in inline code",
+    "Line after an escaped line ending",
 ];
 const INDICATORS: &[&str] = &["Host", "URL", "Possible SHA-256", "Path"];
 const HEADINGS: &[&str] = &[

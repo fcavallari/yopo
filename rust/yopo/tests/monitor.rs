@@ -121,6 +121,9 @@ fn a_wrapper_name_alone_selects_the_shell() {
         ("noglob security dump-keychain", 2),
         ("nocorrect security dump-keychain", 2),
         ("builtin eval security dump-keychain", 2),
+        // The line after a backslash and a Windows line ending is read too.
+        ("echo hi \\\r\nsecurity dump-keychain", 2),
+        ("ls \\\r\n  -la\r\n", 0),
         ("timeout 5 pbpaste", 1),
         ("timeout 5 security dump-keychain\nthen restart", 2),
     ] {
