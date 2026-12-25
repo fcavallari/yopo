@@ -961,16 +961,17 @@ fn placed<'a, 'b>(lang: Lang, words: &'a [&'b str], own: usize) -> &'a [&'b str]
 /// that. The second value says whether an option that Yopo does not know
 /// leaves that open.
 fn stdin_target(stage: &Stage<'_>, s: &str) -> (Option<Target>, bool) {
-    let words: Vec<_> = stage
-        .words
-        .iter()
-        .map(|word| &s[word.byte_range()])
-        .map(|word| literal(word).unwrap_or(word))
-        .collect();
+    let text = |word: &Node<'_>| {
+        let word = &s[word.byte_range()];
+        literal(word).unwrap_or(word)
+    };
     match sinks::sink(&stage.name) {
         Some(Sink::Shell) => (Some(Target::Shell), false),
-        Some(Sink::Source) if words.first() == Some(&"/dev/stdin") => (Some(Target::Shell), false),
+        Some(Sink::Source) if stage.words.first().map(text) == Some("/dev/stdin") => {
+            (Some(Target::Shell), false)
+        }
         Some(Sink::Interpreter(lang)) => {
+            let words: Vec<_> = stage.words.iter().map(text).collect();
             match sinks::stdin(lang, placed(lang, &words, stage.own)) {
                 Stdin::Program => (Some(Target::Interpreter), false),
                 Stdin::Data => (None, false),
