@@ -873,7 +873,7 @@ pub(crate) struct Stage<'t> {
     pub(crate) reads_pipe: bool,
     /// The text that `xargs` replaces with what it reads, when `-I` or `-J`
     /// sets one. Without one, `xargs` appends what it reads after `words`.
-    placeholder: Option<String>,
+    placeholder: Option<Placeholder>,
     /// How many of `words` are written before any redirect. All of them when
     /// the name is itself written after one: the command then reads as it does
     /// written first.
@@ -881,7 +881,7 @@ pub(crate) struct Stage<'t> {
 }
 /// The replacement text that an option of `xargs` sets: the `{}` of `-I{}`,
 /// `-I {}` or `-0I {}`. `next` is the word after the option.
-fn xargs_placeholder(option: &str, next: Option<&str>) -> Option<String> {
+fn xargs_placeholder(option: &str, next: Option<&str>) -> Option<Placeholder> {
     let letters = option.strip_prefix('-').filter(|l| !l.starts_with('-'))?;
     // The first letter that takes a value ends the cluster, as `getopt` reads it.
     let (at, letter) = letters
@@ -892,7 +892,18 @@ fn xargs_placeholder(option: &str, next: Option<&str>) -> Option<String> {
     }
     let attached = &letters[at + 1..];
     let value = if attached.is_empty() { next? } else { attached };
-    Some(literal(value).unwrap_or(value).to_owned()).filter(|value| !value.is_empty())
+    let text = literal(value).unwrap_or(value).to_owned();
+    (!text.is_empty()).then_some(Placeholder {
+        text,
+        whole: letter == 'J',
+    })
+}
+/// The text that `xargs` replaces with what it reads.
+struct Placeholder {
+    text: String,
+    /// Whether it is replaced only where it is a whole argument, as `-J` does.
+    /// `-I` replaces it inside an argument too.
+    whole: bool,
 }
 /// The word that a shell given `words` reads as its code, if any is written:
 /// the first word that is not an option, once `-c` stands among the options,
@@ -904,14 +915,15 @@ fn shell_code<'a>(words: &[&'a str]) -> Option<Option<&'a str>> {
     let mut words = words.iter().copied();
     while let Some(word) = words.next() {
         match word {
-            // These take a name.
-            "-o" | "+o" | "-O" | "+O" => {
-                words.next();
-            }
             "-" | "--" => return coded.then(|| words.next()),
             _ if word.starts_with("--") => (),
-            _ if word.starts_with('-') => coded |= word.contains('c'),
-            _ if word.starts_with('+') => (),
+            _ if word.starts_with(['-', '+']) => {
+                coded |= word.starts_with('-') && word.contains('c');
+                // `o` and `O` take a name, as in `-o pipefail` or `-eo pipefail`.
+                if word.contains(['o', 'O']) {
+                    words.next();
+                }
+            }
             _ => return coded.then_some(Some(word)),
         }
     }
@@ -927,20 +939,25 @@ fn argument_target(stage: &Stage<'_>, s: &str) -> Option<Target> {
         .map(|word| &s[word.byte_range()])
         .map(|word| literal(word).unwrap_or(word))
         .collect();
-    let placed = |code: &str| {
-        stage
-            .placeholder
-            .as_deref()
-            .is_some_and(|placeholder| code.contains(placeholder))
+    // Whether `xargs` puts what it reads into `code`, which starts at `from` in
+    // its argument.
+    let placed = |code: &str, from: usize| {
+        stage.placeholder.as_ref().is_some_and(|placeholder| {
+            if placeholder.whole {
+                from == 0 && code == placeholder.text
+            } else {
+                code.contains(&placeholder.text)
+            }
+        })
     };
     // With a placeholder set, `xargs` appends nothing.
     let appends = stage.placeholder.is_none();
     match sinks::sink(&stage.name)? {
         Sink::Shell => shell_code(&words)?
-            .map_or(appends, placed)
+            .map_or(appends, |code| placed(code, 0))
             .then_some(Target::Shell),
         Sink::Interpreter(lang) => match sinks::code_word(lang, &words) {
-            Some((at, from)) => placed(&words[at][from..]),
+            Some((at, from)) => placed(&words[at][from..], from),
             // Whether one more word would be the code.
             None => {
                 let mut more = words.clone();
@@ -1031,7 +1048,7 @@ fn unwrapped_stage<'t>(command: Node<'t>, source: &str) -> Option<Stage<'t>> {
     let name = |word: &Node| normalized_name(&source[word.byte_range()]);
     // The command is the word `at`. The words that the grammar hung on a
     // redirect start where the command's node ends.
-    let stage = |name: String, at: usize, reads_pipe: bool, placeholder: Option<String>| {
+    let stage = |name: String, at: usize, reads_pipe: bool, placeholder: Option<Placeholder>| {
         let before = |word: &&Node<'_>| word.start_byte() < command.end_byte();
         let rest = &words[at + 1..];
         Stage {
