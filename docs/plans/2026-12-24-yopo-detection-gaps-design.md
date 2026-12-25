@@ -1,6 +1,6 @@
 # Yopo detection gaps: code sinks, a look inside one-liners, and the rules not carried over
 
-Status: design, approved by Fioravante · 2026-12-24
+Status: design, approved by the maintainer · 2026-12-24
 
 Applies to the Rust macOS app in `rust/yopo` (v0.5.1). The plan that implements it is `docs/plans/2026-12-24-yopo-detection-gaps-plan.md`.
 
@@ -77,7 +77,7 @@ The open question was how far Yopo looks into code handed to an interpreter.
 - **C. A real parser per language.** Dropped: three or four more C grammars in the helper, each with its own fuzz target and license notice, for the sake of one-liners.
 - **D. Flag every inline one-liner as Suspicious.** Dropped: Homebrew's own installer runs `ruby -e "require 'erb'"` and tells people to paste `eval "$(/opt/homebrew/bin/brew shellenv)"`. The monitor would alert on both.
 
-**Chosen: B** (Fioravante, 2026-12-24), built as A first and the look inside second, so A lands even if B's lists need tuning.
+**Chosen: B** (the maintainer, 2026-12-24), built as A first and the look inside second, so A lands even if B's lists need tuning.
 
 ## Design
 

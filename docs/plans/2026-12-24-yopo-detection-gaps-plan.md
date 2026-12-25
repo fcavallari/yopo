@@ -57,7 +57,7 @@ Ask before the first two steps: they create a worktree and a branch.
 - [ ] **Step 1:** Create a worktree on a new branch `feat/yopo-detection-gaps` cut from `origin/main` (use superpowers:using-git-worktrees).
 - [ ] **Step 2:** Copy this plan and the spec from the main checkout's `docs/plans/` into the worktree's `docs/plans/` and commit them.
 - [ ] **Step 3:** Run `cargo test --locked --manifest-path rust/yopo/Cargo.toml`. Expected: all pass. If not, stop and report.
-- [ ] **Step 4:** Record the installer-mode baseline. Copy `/Users/fioa8c/.codex/worktrees/yopo-inspection/Virola/rust/yopo/references/review` to `rust/yopo/references/review` in the worktree. It is not ignored by git: never `git add` it. Run `cargo test --locked --manifest-path rust/yopo/Cargo.toml replay_pending_installer_urls -- --ignored --nocapture` and save the printed `file · risk` and summary lines to the session scratchpad as `installer-before.txt`.
+- [ ] **Step 4:** Record the installer-mode baseline. Copy the reviewed installer snapshots, the `rust/yopo/references/review` folder of the `codex/installer-supply-chain` checkout, to `rust/yopo/references/review` in the worktree. It is not ignored by git: never `git add` it. Run `cargo test --locked --manifest-path rust/yopo/Cargo.toml replay_pending_installer_urls -- --ignored --nocapture` and save the printed `file · risk` and summary lines to the session scratchpad as `installer-before.txt`.
 
 ### Task 1: Pin the floor
 
