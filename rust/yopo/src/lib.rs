@@ -1138,8 +1138,10 @@ fn fed_by_redirect(n: Node<'_>, target: Node<'_>, s: &str) -> Option<Target> {
     // among the arguments of another command is not the command: the `bash`
     // in `sudo grep bash`. Where an option that Yopo does not know leaves the
     // command open, any shell after the wrapper counts.
-    let stage = staged(command, s, false).or_else(|| staged(command, s, true))?;
-    fed_target(&stage, s, true).0
+    match behind_wrappers(command, s, false).or_else(|| behind_wrappers(command, s, true))? {
+        Behind::Command(stage) => fed_target(&stage, s, true).0,
+        Behind::Input => Some(Target::Shell),
+    }
 }
 /// As `unwrapped`, with what a reader of the stage needs to know about it.
 fn unwrapped_stage<'t>(command: Node<'t>, source: &str) -> Option<Stage<'t>> {
@@ -1149,6 +1151,22 @@ fn unwrapped_stage<'t>(command: Node<'t>, source: &str) -> Option<Stage<'t>> {
 /// shell's name anywhere after a wrapper such as `sudo` is taken as the
 /// command, without reading the wrapper's words.
 fn staged<'t>(command: Node<'t>, source: &str, any_shell: bool) -> Option<Stage<'t>> {
+    match behind_wrappers(command, source, any_shell)? {
+        Behind::Command(stage) => Some(stage),
+        Behind::Input => None,
+    }
+}
+/// What stands behind the wrappers in front of a command.
+enum Behind<'t> {
+    Command(Stage<'t>),
+    /// No command is written: `xargs` runs what it reads as one. The words
+    /// behind it end at a wrapper, as in `xargs sudo`, so the first word it
+    /// appends is the command, or its placeholder stands where the command's
+    /// name does, as in `xargs -I{} {}`.
+    Input,
+}
+/// As `staged`, and also says when `xargs` runs what it reads as the command.
+fn behind_wrappers<'t>(command: Node<'t>, source: &str, any_shell: bool) -> Option<Behind<'t>> {
     let mut cursor = command.walk();
     // The grammar reads the `0` of `0<` as an argument. It is the descriptor
     // of the redirect that follows, not a word of the command.
@@ -1181,7 +1199,7 @@ fn staged<'t>(command: Node<'t>, source: &str, any_shell: bool) -> Option<Stage<
     };
     let mut current = name(&words[0])?;
     if !wrapper(&current) {
-        return Some(stage(current, 0));
+        return Some(Behind::Command(stage(current, 0)));
     }
     // An option may take a value (`sudo -u root sh`), so which word the wrapper
     // runs is not always knowable. Any shell after a wrapper counts as the
@@ -1195,10 +1213,10 @@ fn staged<'t>(command: Node<'t>, source: &str, any_shell: bool) -> Option<Stage<
             .iter()
             .position(|word| name(word).is_some_and(|n| shell(&n)))
     {
-        return Some(stage(name(&words[at])?, at));
+        return Some(Behind::Command(stage(name(&words[at])?, at)));
     }
     let mut reads_pipe = current == "xargs";
-    let mut placeholder = None;
+    let mut placeholder: Option<Placeholder> = None;
     let mut null = false;
     // The words the wrapper takes before the command it runs.
     let mut operands = wrapper_operands(&current);
@@ -1207,7 +1225,10 @@ fn staged<'t>(command: Node<'t>, source: &str, any_shell: bool) -> Option<Stage<
         let text = &source[word.byte_range()];
         let skipped = wrapper_setting(&current, text);
         if skipped == usize::MAX {
-            return None;
+            // An option that Yopo does not know. Written last, it leaves what
+            // `xargs` appends as the command, or as its value and the command.
+            let appended = reads_pipe && current != "xargs" && placeholder.is_none();
+            return (appended && at + 1 == words.len()).then_some(Behind::Input);
         }
         if current == "xargs" && skipped > 0 {
             let next = words.get(at + 1).map(|next| &source[next.byte_range()]);
@@ -1217,21 +1238,34 @@ fn staged<'t>(command: Node<'t>, source: &str, any_shell: bool) -> Option<Stage<
         if skipped == 0 && operands > 0 {
             operands -= 1;
         } else if skipped == 0 {
+            // The word that names the command. `xargs` puts what it reads there.
+            let written = literal(text).unwrap_or(text);
+            if placeholder.as_ref().is_some_and(|placeholder| {
+                if placeholder.whole {
+                    written == placeholder.text
+                } else {
+                    written.contains(&placeholder.text)
+                }
+            }) {
+                return Some(Behind::Input);
+            }
             current = name(word)?;
             if !wrapper(&current) {
-                return Some(Stage {
+                return Some(Behind::Command(Stage {
                     reads_pipe,
                     placeholder,
                     null,
                     ..stage(current, at)
-                });
+                }));
             }
             reads_pipe |= current == "xargs";
             operands = wrapper_operands(&current);
         }
         at += skipped.max(1);
     }
-    None
+    // The words end at a wrapper. With a placeholder set, `xargs` appends
+    // nothing, and alone it runs its own `echo`.
+    (reads_pipe && current != "xargs" && placeholder.is_none()).then_some(Behind::Input)
 }
 /// The sink that runs what `n` prints, when a substitution around `n` stands
 /// where the enclosing command takes its code.
@@ -1695,12 +1729,17 @@ impl Scan {
         // The next stage's name, when it runs what this command prints.
         let mut destination = None;
         // Behind `xargs`, the next stage takes this output as arguments.
-        if let Some(stage) = next.and_then(|x| unwrapped_stage(x, s)) {
-            let (target, open) = fed_target(&stage, s, false);
-            if open {
-                self.report.partial(line);
+        match next.and_then(|x| behind_wrappers(x, s, true)) {
+            Some(Behind::Command(stage)) => {
+                let (target, open) = fed_target(&stage, s, false);
+                if open {
+                    self.report.partial(line);
+                }
+                destination = target.map(|target| (stage.name, target));
             }
-            destination = target.map(|target| (stage.name, target));
+            // What this command prints is run as a command.
+            Some(Behind::Input) => destination = Some(("xargs".to_owned(), Target::Shell)),
+            None => (),
         }
         // The installer preview does not look through a redirect.
         let to_shell =

