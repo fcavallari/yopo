@@ -970,15 +970,21 @@ fn argument_target(stage: &Stage<'_>, s: &str) -> Option<Target> {
     }
 }
 /// The words that say where an interpreter's program comes from. `own` counts
-/// those written before any redirect. An option after a redirect that Yopo does
-/// not know leaves that open. The words before the redirect then decide, as
-/// they did before the words after a redirect were read.
+/// those written before any redirect. A word after a redirect can leave that
+/// open: an option that Yopo does not know, or a word that exists only at run
+/// time, which may name a script or be `-`. The words before the redirect then
+/// decide, as they did before the words after a redirect were read.
 fn placed<'a, 'b>(lang: Lang, words: &'a [&'b str], own: usize) -> &'a [&'b str] {
-    if own < words.len() && sinks::stdin(lang, words) == Stdin::Unknown {
-        &words[..own]
-    } else {
-        words
+    if own >= words.len() {
+        return words;
     }
+    let dynamic = |word: &&str| word.contains(['$', '`']);
+    let open = match words[own..].iter().position(dynamic) {
+        // Unless the words before it already name the program.
+        Some(at) => sinks::stdin(lang, &words[..own + at]) != Stdin::Data,
+        None => sinks::stdin(lang, words) == Stdin::Unknown,
+    };
+    if open { &words[..own] } else { words }
 }
 /// The kind of sink that runs what `stage` reads on standard input, if it runs
 /// that. The second value says whether an option that Yopo does not know
