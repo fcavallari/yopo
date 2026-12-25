@@ -658,6 +658,101 @@ fn wrapper_setting(wrapper: &str, word: &str) -> usize {
         _ => 0,
     }
 }
+/// The words that the grammar hangs on the redirect `n` and that the shell
+/// hands to the command: `dump-keychain` in `security 2>/dev/null dump-keychain`.
+/// A redirect has one target, which is not among them.
+fn hung<'t>(n: Node<'t>, s: &str) -> Vec<Node<'t>> {
+    let mut cursor = n.walk();
+    match n.kind() {
+        "file_redirect" => {
+            // `2>&-` closes a descriptor and has no target. The grammar takes
+            // one word after it and reads any others as errors.
+            if n.children(&mut cursor)
+                .any(|part| matches!(part.kind(), "<&-" | ">&-"))
+            {
+                return n
+                    .named_children(&mut cursor)
+                    .filter(|part| part.kind() != "file_descriptor")
+                    .collect();
+            }
+            let mut words: Vec<_> = n
+                .children_by_field_name("destination", &mut cursor)
+                .skip(1)
+                .collect();
+            // The grammar reads the descriptor number of the redirect that
+            // follows as a word here: the `0` in `>& /dev/tcp/… 0>&1`.
+            if words.last().is_some_and(|word| {
+                word.kind() == "number" && s[word.end_byte()..].starts_with(['<', '>'])
+            }) {
+                words.pop();
+            }
+            words
+        }
+        // The words after the opening of a here-document, and those hung on a
+        // redirect written there.
+        "heredoc_redirect" => {
+            let mut words = Vec::new();
+            let mut more = cursor.goto_first_child();
+            while more {
+                let part = cursor.node();
+                if part.kind() == "file_redirect" {
+                    words.extend(hung(part, s));
+                } else if cursor.field_name() == Some("argument") {
+                    words.push(part);
+                }
+                more = cursor.goto_next_sibling();
+            }
+            words
+        }
+        _ => Vec::new(),
+    }
+}
+/// The words of the command `n` that the grammar hangs on the redirects after
+/// it, in the order they are written. A redirect around a pipeline hands its
+/// words to the last stage.
+fn hung_words<'t>(n: Node<'t>, s: &str) -> Vec<Node<'t>> {
+    let mut words = Vec::new();
+    let mut stage = n;
+    while let Some(parent) = stage.parent() {
+        match parent.kind() {
+            "redirected_statement" => {
+                let mut cursor = parent.walk();
+                for redirect in parent.children_by_field_name("redirect", &mut cursor) {
+                    words.extend(hung(redirect, s));
+                }
+            }
+            "pipeline" if stage.next_named_sibling().is_none() => (),
+            "negated_command" => (),
+            _ => break,
+        }
+        stage = parent;
+    }
+    words
+}
+/// The command that takes `word`, when `word` is one that the grammar hung on
+/// the redirect `n`.
+fn taker<'t>(n: Node<'t>, word: Node<'_>, s: &str) -> Option<Node<'t>> {
+    if !hung(n, s).iter().any(|hung| hung.id() == word.id()) {
+        return None;
+    }
+    let mut statement = n.parent()?;
+    if statement.kind() == "heredoc_redirect" {
+        statement = statement.parent()?;
+    }
+    if statement.kind() != "redirected_statement" {
+        return None;
+    }
+    let mut stage = statement.child_by_field_name("body")?;
+    loop {
+        stage = match stage.kind() {
+            "command" => return Some(stage),
+            "redirected_statement" => stage.child_by_field_name("body")?,
+            "pipeline" => stage.named_child(stage.named_child_count().checked_sub(1)?)?,
+            "negated_command" => stage.named_child(0)?,
+            _ => return None,
+        };
+    }
+}
 /// A command's name and arguments with wrappers skipped, so `curl … | sudo sh`
 /// still reads as a shell.
 fn unwrapped<'t>(command: Node<'t>, source: &str) -> Option<(String, Vec<Node<'t>>)> {
@@ -670,6 +765,7 @@ fn unwrapped_stage<'t>(command: Node<'t>, source: &str) -> Option<(String, Vec<N
     let mut cursor = command.walk();
     let words: Vec<_> = std::iter::once(command.child_by_field_name("name")?)
         .chain(command.children_by_field_name("argument", &mut cursor))
+        .chain(hung_words(command, source))
         .collect();
     let name = |word: &Node| normalized_name(&source[word.byte_range()]);
     let mut current = name(&words[0])?;
@@ -718,7 +814,12 @@ fn substituted(n: Node<'_>, source: &str) -> Option<Target> {
     let (mut word, mut enclosing) = (n, n.parent()?);
     let mut printed = false;
     while enclosing.kind() != "command" {
-        // A redirect feeds a stream. It is not an argument.
+        // A word that the grammar hung on a redirect is the command's argument.
+        if let Some(command) = taker(enclosing, word, source) {
+            enclosing = command;
+            break;
+        }
+        // The target of a redirect feeds a stream. It is not an argument.
         if word.kind() == "process_substitution" && enclosing.kind() == "file_redirect" {
             return None;
         }
@@ -871,7 +972,16 @@ impl Scan {
             match n.kind() {
                 "command" => {
                     self.commands += 1;
-                    self.command(n, s, at, depth, &mut layer);
+                    // `security 2>/dev/null dump-keychain`: the grammar hangs
+                    // the argument on the redirect. The evidence runs to it.
+                    let hung = hung_words(n, s);
+                    if depth == 0
+                        && let Some(last) = hung.last()
+                    {
+                        self.report.evidence.position.span =
+                            Some((parsed.place(n.start_byte()), parsed.place(last.end_byte())));
+                    }
+                    self.command(n, &hung, s, at, depth, &mut layer);
                 }
                 "concatenation"
                     if n.parent().is_some_and(|p| p.kind() == "command_name")
@@ -929,7 +1039,17 @@ impl Scan {
         }
     }
 
-    fn command(&mut self, n: Node<'_>, s: &str, line: usize, depth: usize, layer: &mut Layer) {
+    /// `hung` holds the words of the command `n` that the grammar hung on the
+    /// redirects after it.
+    fn command(
+        &mut self,
+        n: Node<'_>,
+        hung: &[Node<'_>],
+        s: &str,
+        line: usize,
+        depth: usize,
+        layer: &mut Layer,
+    ) {
         let text = |node: Node<'_>| &s[node.byte_range()];
         let Some(cmd) = n.child_by_field_name("name") else {
             self.report.partial(line);
@@ -937,7 +1057,8 @@ impl Scan {
         };
         let mut cursor = n.walk();
         let mut words = std::iter::once(text(cmd))
-            .chain(n.children_by_field_name("argument", &mut cursor).map(text));
+            .chain(n.children_by_field_name("argument", &mut cursor).map(text))
+            .chain(hung.iter().map(|word| text(*word)));
         let mut resolved = String::new();
         let mut elevated = false;
         let mut nohup = false;
@@ -1070,7 +1191,7 @@ impl Scan {
         // The installer preview does not look through a redirect.
         let to_shell =
             redirected.is_none() && destination.as_ref().is_some_and(|(name, _)| shell(name));
-        let mut ancestor = n.parent();
+        let (mut inner, mut ancestor) = (n, n.parent());
         let mut substitution = false;
         while let Some(p) = ancestor {
             if p.kind() == "command_substitution" {
@@ -1079,7 +1200,12 @@ impl Scan {
             if p.kind() == "command" {
                 break;
             }
-            ancestor = p.parent();
+            // A word hung on a redirect belongs to the command before it.
+            if let Some(command) = taker(p, inner, s) {
+                ancestor = Some(command);
+                break;
+            }
+            (inner, ancestor) = (p, p.parent());
         }
         let shell_sub = substitution
             && ancestor
@@ -1405,6 +1531,13 @@ impl Scan {
                 {
                     let (source, piped) = unwrapped(prev, s).unwrap_or_default();
                     if !matches!(source.as_str(), "curl" | "wget") {
+                        // An `echo` that redirects only its errors or its input
+                        // still prints to the pipe.
+                        let (source, piped) = Some(prev)
+                            .filter(|p| rules::keeps_output(*p, s, self.deadline))
+                            .and_then(|p| p.child_by_field_name("body"))
+                            .and_then(|body| unwrapped(body, s))
+                            .unwrap_or((source, piped));
                         self.report.add(
                             line,
                             10,

@@ -101,6 +101,45 @@ fn a_line_after_a_long_pipeline_keeps_its_line_and_span() {
 }
 
 #[test]
+fn evidence_runs_to_the_words_written_after_a_redirect() {
+    // The grammar hangs these words on the redirect. They are the command's
+    // arguments, so the evidence for the command holds them.
+    for (sample, line, evidence) in [
+        (
+            "ls # 🚦\nsecurity 2>/dev/null dump-keychain\necho done",
+            2,
+            "security 2>/dev/null dump-keychain",
+        ),
+        (
+            "ls | sort | cat\nls | security > /tmp/out dump-keychain 2>&1 -d; ls",
+            2,
+            "security > /tmp/out dump-keychain 2>&1 -d",
+        ),
+        (
+            "security dump-keychain 2>/dev/null",
+            1,
+            "security dump-keychain",
+        ),
+    ] {
+        let report = check(sample);
+        let view = report.local_view();
+        let found: Vec<_> = view["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|step| step["id"] == "keychain-access")
+            .map(|step| {
+                let span = &step["span"];
+                let text =
+                    &sample[span[0].as_u64().unwrap() as usize..span[1].as_u64().unwrap() as usize];
+                (step["line"].as_u64().unwrap(), text)
+            })
+            .collect();
+        assert_eq!(found, [(line, evidence)], "{sample}");
+    }
+}
+
+#[test]
 fn separated_layers_and_bounded_evidence() {
     let r = check("echo ZWNobyBoaQ== | base64 -D | sh; base64 | sh");
     assert_eq!(r.code(), 11);

@@ -198,7 +198,7 @@ The analyzer covers a subset of commands, pipelines, literal shell invocations, 
 
 The checks for commands, inline code, process substitution and uploads have these limits:
 
-- Words written after a redirect inside a command are not read as its arguments, except to recognize a port check.
+- After a redirect that closes a descriptor, such as `2>&-`, the grammar reads one word. Later arguments of the command may not be read.
 - A command behind `timeout`, `time`, `nice`, `caffeinate`, `arch` or `xargs` is read, and its coverage stays partial. `xargs` hands what it reads to that command as arguments, so a shell or an interpreter behind `xargs` is not linked to the stage before it.
 - The name check reads tokens, not syntax. A name inside a string or a comment can count, and a name that the code splits or builds is not caught.
 - The name check, like the link, runs only when Yopo recognizes every option written before the code or, for a pipe, every option the interpreter is given.
