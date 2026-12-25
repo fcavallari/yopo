@@ -451,10 +451,50 @@ fn first_line_end(text: &str, deadline: Instant) -> Option<usize> {
     Some(end)
 }
 
+/// Calls `each` for the space between two tokens of the test `n`, the `[ … ]`
+/// that the grammar reads as an expression and a shell runs as a command: with
+/// the token before the space, where the space starts, and its text. A string
+/// is one token, and what a substitution holds is left to the walk that finds
+/// the commands inside it. `None` when the deadline passes.
+fn test_gaps<'t>(
+    n: Node<'t>,
+    s: &str,
+    deadline: Instant,
+    each: &mut impl FnMut(Node<'t>, usize, &str),
+) -> Option<()> {
+    let opaque = |node: Node<'_>| {
+        matches!(
+            node.kind(),
+            "string" | "command_substitution" | "process_substitution"
+        )
+    };
+    let mut cursor = n.walk();
+    let mut last = None::<Node<'t>>;
+    loop {
+        if Instant::now() > deadline {
+            return None;
+        }
+        while !opaque(cursor.node()) && cursor.goto_first_child() {}
+        let token = cursor.node();
+        if let Some(last) = last
+            && let Some(gap) = s.get(last.end_byte()..token.start_byte())
+        {
+            each(last, last.end_byte(), gap);
+        }
+        last = Some(token);
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return Some(());
+            }
+        }
+    }
+}
+
 /// Calls `each` for the space between two parts of a statement that spans
 /// lines: with the part before it that is not a comment, where the space
-/// starts, and its text. With `redirects`, the parts of a redirect are visited
-/// as well. `None` when the deadline passes.
+/// starts, and its text. With `redirects`, the parts of a redirect or a
+/// here-string and the tokens of a test are visited as well. `None` when the
+/// deadline passes.
 fn gaps<'t>(
     root: Node<'t>,
     s: &str,
@@ -477,7 +517,7 @@ fn gaps<'t>(
                 "command" | "declaration_command" | "unset_command" | "redirected_statement" => {
                     true
                 }
-                "file_redirect" => redirects,
+                "file_redirect" | "herestring_redirect" => redirects,
                 _ => false,
             }
         {
@@ -496,6 +536,9 @@ fn gaps<'t>(
                     last = Some(part);
                 }
             }
+        }
+        if lines && redirects && n.kind() == "test_command" {
+            test_gaps(n, s, deadline, &mut each)?;
         }
         if lines && cursor.goto_first_child() {
             continue;

@@ -752,6 +752,53 @@ fn a_line_after_an_escaped_carriage_return_is_read_to_the_end_of_its_statement()
 }
 
 #[test]
+fn a_line_after_an_escaped_carriage_return_is_read_in_a_test_and_after_a_here_string() {
+    // `[` is a command, so the line feed ends it as it ends any other, and
+    // the word of a here-string ends at the line feed too.
+    for sample in [
+        "[ -f x \\\r\nsecurity dump-keychain ]",
+        "[ -f x -a -d \\\r\nsecurity dump-keychain ]",
+        "[ \\\r\nsecurity dump-keychain ]",
+        "[ \"$a\" = b \\\r\nsecurity dump-keychain ]",
+        "[ -f x \\\r\nsecurity dump-keychain ] && echo yes",
+        "if [ -f x \\\r\nsecurity dump-keychain ]; then echo yes; fi",
+        "echo \"$([ -f x \\\r\nsecurity dump-keychain ])\"",
+        // The grammar reads `[[` as it reads `[`, and Yopo reads it the same.
+        "[[ -f x \\\r\nsecurity dump-keychain ]]",
+        "cat <<< \\\r\nsecurity dump-keychain",
+        "cat <<< \\\r\n  security dump-keychain\r\n",
+        "cat <<< x \\\r\nsecurity dump-keychain",
+        "cat 2>/dev/null <<< \\\r\nsecurity dump-keychain",
+    ] {
+        let report = check(sample);
+        assert_eq!(report.code(), 11, "{sample:?}: {report:?}");
+        assert!(
+            report.findings.iter().any(|f| f.id == "keychain-access"),
+            "{sample:?}"
+        );
+    }
+    // Inside quotes the break is text, and a quiet line stays as it reads with
+    // plain line endings.
+    for sample in [
+        "[ \"a \\\r\nsecurity dump-keychain\" = x ]",
+        "[ 'a \\\r\nsecurity dump-keychain' = x ]",
+        "[ -f x \\\r\n-a -d y ]",
+        "[[ -f x \\\r\n&& -d y ]]",
+        "cat <<< \\\r\n\"$x\"",
+        "cat <<< 'a \\\r\nsecurity dump-keychain'",
+    ] {
+        let plain = sample.replace('\r', "");
+        let (given, plain) = (check(sample), check(&plain));
+        assert_eq!(given.code(), plain.code(), "{sample:?}: {given:?}");
+        assert_eq!(given.coverage(), plain.coverage(), "{sample:?}");
+        assert!(
+            given.findings.iter().all(|f| f.id != "keychain-access"),
+            "{sample:?}"
+        );
+    }
+}
+
+#[test]
 fn a_second_reading_that_is_refused_keeps_coverage_partial() {
     // The line after the break is read as a layer of its own, within the same
     // allowance for nested text. When that reading is refused, the line was not
