@@ -4,7 +4,7 @@
 
 Yopo is an open-source macOS app and command-line tool built in Rust. It helps you review shell commands and deobfuscate AppleScript before you run them. The initial analysis works offline and never executes the code you provide.
 
-**[Download Yopo 0.5.1 for Apple Silicon](https://github.com/fcavallari/yopo/releases/download/v0.5.1/Yopo-0.5.1-macos-arm64.zip)** · [Release notes and SHA-256 checksum](https://github.com/fcavallari/yopo/releases/tag/v0.5.1)
+**[Download Yopo 0.6.0 for Apple Silicon](https://github.com/fcavallari/yopo/releases/download/v0.6.0/Yopo-0.6.0-macos-arm64.zip)** · [Release notes and SHA-256 checksum](https://github.com/fcavallari/yopo/releases/tag/v0.6.0)
 
 Extract the ZIP and move `Yopo.app` to Applications. The app has an ad hoc signature and has not been notarized by Apple. macOS may block it from opening.
 
