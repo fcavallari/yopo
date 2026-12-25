@@ -2,7 +2,7 @@
 
 use super::actions::upload_argument;
 use super::explain::command_name;
-use super::{Scan, Stage, last_stage, literal, unwrapped_stage};
+use super::{Scan, Stage, input_substitutions, last_stage, literal, unwrapped_stage};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -436,6 +436,19 @@ fn stage_command<'t>(stage: Node<'t>, s: &str) -> Option<Stage<'t>> {
         .and_then(|command| unwrapped_stage(command, s))
 }
 
+/// Whether a statement inside the process substitution `n` prints what a store
+/// holds: a command that reads one, or a pipeline that ends in such a command.
+fn prints_store(n: Node<'_>, s: &str) -> bool {
+    let mut cursor = n.walk();
+    n.named_children(&mut cursor)
+        .filter_map(|statement| match statement.kind() {
+            "pipeline" => last_stage(statement),
+            _ => Some(statement),
+        })
+        .filter_map(|stage| stage_command(stage, s))
+        .any(|stage| reads_store(&stage.name, &stage.words, s))
+}
+
 /// Whether a command reads a credential, browser or wallet store, or the
 /// Keychain.
 fn reads_store(name: &str, words: &[Node<'_>], s: &str) -> bool {
@@ -460,6 +473,9 @@ pub(crate) struct Feeds {
     read: HashSet<usize>,
     /// Stages fed by a command reading a store.
     fed: HashSet<usize>,
+    /// Stages behind `xargs` that follow a command reading a store. `xargs`
+    /// hands them what that command prints as arguments.
+    handed: HashSet<usize>,
     /// Stages fed by a command that prints one word, and where that word is.
     printed: HashMap<usize, Range<usize>>,
 }
@@ -470,6 +486,13 @@ impl Feeds {
     fn feeds(&mut self, n: Node<'_>, s: &str, deadline: Instant) -> Option<bool> {
         let stage = self.stage(n, s, deadline)?;
         Some(self.fed.contains(&stage))
+    }
+
+    /// Whether the stage just before the command `n` reads a store and `xargs`
+    /// in front of `n` reads what it prints. `None` when the deadline passes.
+    fn hands(&mut self, n: Node<'_>, s: &str, deadline: Instant) -> Option<bool> {
+        let stage = self.stage(n, s, deadline)?;
+        Some(self.handed.contains(&stage))
     }
 
     /// The only argument of the `echo` or `printf` just before the command `n`,
@@ -514,14 +537,20 @@ impl Feeds {
                 let reads = !command.as_ref().is_some_and(|stage| stage.reads_pipe);
                 if let Some(Stage {
                     name, words, own, ..
-                }) = previous.filter(|_| reads)
+                }) = previous
                 {
                     if reads_store(&name, &words, s) {
-                        self.fed.insert(child.id());
+                        let stages = if reads {
+                            &mut self.fed
+                        } else {
+                            &mut self.handed
+                        };
+                        stages.insert(child.id());
                     }
                     // The only word, or the only one written before a redirect:
                     // a word after it leaves that one to read.
-                    if matches!(name.as_str(), "echo" | "printf")
+                    if reads
+                        && matches!(name.as_str(), "echo" | "printf")
                         && let ([only], _) | (_, [only]) = (words.as_slice(), &words[..own])
                     {
                         self.printed.insert(child.id(), only.byte_range());
@@ -558,6 +587,10 @@ impl Scan {
             })
             .collect();
         let (mut uploads, mut stdin, mut sensitive) = (false, false, false);
+        // The value of each upload option, and whether it is a word of its own.
+        let mut values = Vec::new();
+        // Whether an upload option is written last, with its value still to come.
+        let mut open = false;
         // Every upload option counts, so each is asked about on its own.
         for (at, option) in options.iter().map(String::as_str).enumerate() {
             if option == "--" {
@@ -567,9 +600,9 @@ impl Scan {
                 self.report.partial(line);
                 break;
             }
-            if upload_argument(name, &[option]).is_none() {
+            let Some((attached, _)) = upload_argument(name, &[option]) else {
                 continue;
-            }
+            };
             let next = words.get(at + 1).copied().unwrap_or_default();
             if let Some((value, from_stdin)) = upload_argument(name, &[option, next]) {
                 uploads = true;
@@ -577,12 +610,43 @@ impl Scan {
                 sensitive |= named_file(option, value).is_some_and(|path| {
                     credential_file(path) || browser_file(path) || wallet_file(path)
                 });
+                values.push((value, attached.is_empty()));
+                open = attached.is_empty() && at + 1 == options.len();
             }
         }
         if stdin && !sensitive {
             match feeds.feeds(n, s, self.deadline) {
                 Some(fed) => sensitive = fed,
                 None => self.report.partial(line),
+            }
+            // A substitution set as standard input feeds the upload as the
+            // stage before a pipe does.
+            sensitive = sensitive
+                || input_substitutions(n, s, |_, _| true)
+                    .into_iter()
+                    .any(|inner| prints_store(inner, s));
+        }
+        // Behind `xargs`, what the stage before prints is the data where the
+        // placeholder stands in the value of an upload option, or where such
+        // an option is written last and takes the first word that is appended.
+        if uploads
+            && !sensitive
+            && let Some(stage) = unwrapped_stage(n, s).filter(|stage| stage.reads_pipe)
+        {
+            let handed = match &stage.placeholder {
+                Some(placeholder) if placeholder.whole => values
+                    .iter()
+                    .any(|(value, own)| *own && *value == placeholder.text),
+                Some(placeholder) => values
+                    .iter()
+                    .any(|(value, _)| value.contains(&placeholder.text)),
+                None => open,
+            };
+            if handed {
+                match feeds.hands(n, s, self.deadline) {
+                    Some(fed) => sensitive = fed,
+                    None => self.report.partial(line),
+                }
             }
         }
         if sensitive {

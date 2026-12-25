@@ -1063,11 +1063,22 @@ fn handed_code(stage: &Stage<'_>, s: &str, text: &str) -> Option<String> {
 /// The process substitutions that redirects set as the standard input of the
 /// shell `n`, where the shell reads its program there.
 fn program_substitutions<'t>(n: Node<'t>, s: &str) -> Vec<Node<'t>> {
+    input_substitutions(n, s, |redirect, target| {
+        fed_by_redirect(redirect, target, s) == Some(Target::Shell)
+    })
+}
+/// The process substitutions that redirects set as the standard input of the
+/// command `n`, where `counts` holds for the redirect and its substitution.
+pub(crate) fn input_substitutions<'t>(
+    n: Node<'t>,
+    s: &str,
+    counts: impl Fn(Node<'t>, Node<'t>) -> bool,
+) -> Vec<Node<'t>> {
     let linked = |redirect: Node<'t>| {
         redirect
             .child_by_field_name("destination")
-            .filter(|target| target.kind() == "process_substitution")
-            .filter(|target| fed_by_redirect(redirect, *target, s) == Some(Target::Shell))
+            .filter(|target| sets_standard_input(redirect, *target, s))
+            .filter(|target| counts(redirect, *target))
     };
     // A redirect written before the name is part of the command.
     let mut cursor = n.walk();
@@ -1154,11 +1165,9 @@ fn fed_target(stage: &Stage<'_>, s: &str, exact: bool) -> (Option<Target>, bool)
         stdin_target(stage, s, exact)
     }
 }
-/// The kind of sink that reads the process substitution `target` as its
-/// program, when the redirect `n` sets `target` as standard input: the `bash`
-/// in `bash < <(…)`, which reads what `… | bash` does. A shell that is given
-/// code or a script reads that input as data, as in `bash tool.sh < <(…)`.
-fn fed_by_redirect(n: Node<'_>, target: Node<'_>, s: &str) -> Option<Target> {
+/// Whether the redirect `n` sets the process substitution `target` as the
+/// standard input of its command, as in `< <(…)` or `0< <(…)`.
+fn sets_standard_input(n: Node<'_>, target: Node<'_>, s: &str) -> bool {
     let mut cursor = n.walk();
     let reads = n.children(&mut cursor).any(|part| part.kind() == "<");
     let standard_input = n
@@ -1168,8 +1177,16 @@ fn fed_by_redirect(n: Node<'_>, target: Node<'_>, s: &str) -> Option<Target> {
     let is_target = n
         .child_by_field_name("destination")
         .is_some_and(|first| first.id() == target.id())
+        && target.kind() == "process_substitution"
         && s[target.byte_range()].starts_with("<(");
-    if !(reads && standard_input && is_target) {
+    reads && standard_input && is_target
+}
+/// The kind of sink that reads the process substitution `target` as its
+/// program, when the redirect `n` sets `target` as standard input: the `bash`
+/// in `bash < <(…)`, which reads what `… | bash` does. A shell that is given
+/// code or a script reads that input as data, as in `bash tool.sh < <(…)`.
+fn fed_by_redirect(n: Node<'_>, target: Node<'_>, s: &str) -> Option<Target> {
+    if !sets_standard_input(n, target, s) {
         return None;
     }
     // A redirect written before the command's name is part of the command.
