@@ -1,0 +1,781 @@
+//! Findings that need only a command's name and words, or a redirect's destination.
+
+use super::actions::upload_argument;
+use super::explain::command_name;
+use super::{Scan, literal, unwrapped};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::time::Instant;
+use tree_sitter::Node;
+
+/// How much of the word after `<>` is read. Only its start matters, and a
+/// fixed bound keeps a line of many operators linear to read.
+const SOCKET_PREFIX: usize = 64;
+
+/// Netcat's option letters that take no value. `-e` is not listed.
+const NETCAT_FLAGS: &str = "46AaCcDdFklnrStUuvz";
+
+/// Whether netcat's words ask it to hand the connection to a program. Each
+/// cluster is read as `getopt` reads it: the first letter that is not a flag
+/// takes the rest of the word as its value.
+fn attaches_program(name: &str, args: &[&str]) -> bool {
+    // Only `ncat` runs a command after `-c`. Elsewhere `-c` is a plain flag.
+    let ncat = name == "ncat";
+    args.iter().any(|word| {
+        if ncat
+            && matches!(
+                word.split_once('=').map_or(*word, |(option, _)| option),
+                "--exec" | "--sh-exec"
+            )
+        {
+            return true;
+        }
+        word.strip_prefix('-')
+            .and_then(|letters| {
+                letters
+                    .chars()
+                    .find(|&c| (ncat && c == 'c') || !NETCAT_FLAGS.contains(c))
+            })
+            .is_some_and(|c| c == 'e' || (ncat && c == 'c'))
+    })
+}
+
+/// Whether `crontab` is given a table to install: `-`, or the one file it
+/// takes. More operands than that read as a sentence about `crontab`.
+fn installs_table(args: &[&str]) -> bool {
+    let mut words = args.iter();
+    let mut operands = 0;
+    while let Some(word) = words.next() {
+        if *word == "-" {
+            return true;
+        }
+        if !word.starts_with('-') {
+            operands += 1;
+        } else if !word.starts_with("--") && word.find('u') == Some(word.len() - 1) {
+            // The user's name is the next word when `u` ends the cluster.
+            // Otherwise it is attached, as in `-uubuntu`.
+            words.next();
+        }
+    }
+    operands == 1
+}
+
+/// A word as a path: quote characters removed, backslash escapes resolved, `$…` kept as written.
+pub(crate) fn path_text(word: &str) -> String {
+    let mut text = String::with_capacity(word.len());
+    let mut quote = None;
+    let mut chars = word.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (None, '\'' | '"') => quote = Some(c),
+            (Some(open), _) if c == open => quote = None,
+            (None, '\\') => text.extend(chars.next().filter(|&next| next != '\n')),
+            // Between double quotes a backslash escapes only these.
+            (Some('"'), '\\') => match chars.peek() {
+                Some('$' | '`' | '"' | '\\') => text.extend(chars.next()),
+                Some('\n') => {
+                    chars.next();
+                }
+                _ => text.push(c),
+            },
+            _ => text.push(c),
+        }
+    }
+    text
+}
+
+pub(crate) fn credential_file(path: &str) -> bool {
+    // A relative path names the same store as one below a folder.
+    let path = if path.starts_with('/') {
+        Cow::Borrowed(path)
+    } else {
+        Cow::Owned(format!("/{path}"))
+    };
+    let ends = |suffixes: &[&str]| suffixes.iter().any(|suffix| path.ends_with(suffix));
+    (path.contains("/.ssh/id_") && !path.ends_with(".pub"))
+        || ends(&[
+            "/.aws/credentials",
+            "/.kube/config",
+            "/.netrc",
+            "/.gnupg/secring.gpg",
+        ])
+        || path.contains("/.gnupg/private-keys-v1.d")
+        || (path.contains("/.config/gcloud/")
+            && ends(&[
+                "credentials.db",
+                "access_tokens.db",
+                "application_default_credentials.json",
+            ]))
+        || (path.contains("/Keychains/") && ends(&[".keychain-db", ".keychain"]))
+}
+
+pub(crate) fn browser_file(path: &str) -> bool {
+    [
+        "/Login Data",
+        "/Cookies",
+        "/logins.json",
+        "/key4.db",
+        "/Cookies.binarycookies",
+    ]
+    .iter()
+    .any(|file| path.ends_with(file))
+}
+
+pub(crate) fn wallet_file(path: &str) -> bool {
+    path.ends_with("/wallet.dat")
+        || path.contains("/Electrum/wallets/")
+        || path.contains("/Exodus/exodus.wallet/")
+}
+
+pub(crate) fn launch_folder(path: &str) -> bool {
+    path.contains("/LaunchAgents/") || path.contains("/LaunchDaemons/")
+}
+
+fn shell_startup_file(path: &str) -> bool {
+    matches!(
+        path.rsplit('/').next(),
+        Some(".zshrc" | ".zprofile" | ".zshenv" | ".bashrc" | ".bash_profile" | ".profile")
+    )
+}
+
+/// Whether the path is one of the shell's network connections.
+fn socket_path(path: &str) -> bool {
+    path.starts_with("/dev/tcp/") || path.starts_with("/dev/udp/")
+}
+
+/// How many parts of one statement are read to tell a port check. A fixed bound
+/// keeps a statement with many redirects linear to read. A longer statement is
+/// not a port check.
+const PORT_CHECK_PARTS: usize = 32;
+
+/// Whether the shell passes the word on without expanding anything in it.
+fn literal_word(word: &str) -> bool {
+    literal(word) == Some("")
+        || (command_name(word).is_some() && !word.contains("<(") && !word.contains(">("))
+}
+
+/// Whether the shell's own command of this name reads no input and, given
+/// literal arguments, at most prints them. For `printf` that holds only with
+/// the format alone: a shell can evaluate the name after `-v`, or an argument
+/// that the format reads as a number, and that can run a command.
+fn only_prints(name: &str) -> bool {
+    matches!(name, "echo" | "printf" | ":" | "true")
+}
+
+/// Whether `n`, a redirect to or from a socket, only checks that a port
+/// answers: it opens the connection for nothing, or for a command that at most
+/// prints literal text, and no other stream leaves the statement. `own_shell`
+/// is `Scan::own_shell` for the layer that holds `n`.
+fn port_check(n: Node<'_>, s: &str, own_shell: bool) -> bool {
+    // A redirect can also hang on a function, whose body it then feeds, or on
+    // a substitution, which takes what it reads.
+    if !n
+        .parent()
+        .is_some_and(|p| matches!(p.kind(), "command" | "redirected_statement"))
+    {
+        return false;
+    }
+    let plain = n
+        .child(0)
+        .is_some_and(|operator| matches!(operator.kind(), "<" | ">"));
+    // The grammar reads some descriptor numbers as a word in front.
+    if !plain || s[..n.start_byte()].ends_with(|c: char| c.is_ascii_digit()) {
+        return false;
+    }
+    // The nodes that make up one statement. `!` changes only its result.
+    let whole = |kind| matches!(kind, "command" | "redirected_statement" | "negated_command");
+    let mut statement = n;
+    while let Some(parent) = statement.parent().filter(|p| whole(p.kind())) {
+        statement = parent;
+    }
+    if statement.parent().is_some_and(|p| p.kind() == "pipeline") {
+        return false;
+    }
+    // The command's name and arguments, in the order they are written.
+    let mut words = Vec::new();
+    let mut parts = vec![statement];
+    while let Some(part) = parts.pop() {
+        if part.named_child_count() > PORT_CHECK_PARTS {
+            return false;
+        }
+        match part.kind() {
+            kind if whole(kind) => {
+                let inside: Vec<_> = super::children(part).collect();
+                parts.extend(inside.into_iter().rev());
+            }
+            "file_redirect" => {
+                let mut cursor = part.walk();
+                let mut destinations = part.children_by_field_name("destination", &mut cursor);
+                let target = destinations.next().map(|d| path_text(&s[d.byte_range()]));
+                if part.id() != n.id() && target.as_deref() != Some("/dev/null") {
+                    return false;
+                }
+                // The grammar hangs the words after the target here.
+                words.extend(destinations);
+            }
+            "command_name" | "word" | "string" | "raw_string" | "number" | "concatenation" => {
+                words.push(part);
+            }
+            // Another sort of statement, a substitution, a here-document, or an
+            // assignment, which can run a command that reads the socket.
+            _ => return false,
+        }
+    }
+    let mut words = words.iter().map(|word| &s[word.byte_range()]);
+    let Some(name) = words.next() else {
+        // With no command to take the input, a substitution takes it. One around
+        // an `eval` is not in the tree of the text that `eval` runs.
+        return own_shell
+            && !statement.parent().is_some_and(|p| {
+                matches!(p.kind(), "command_substitution" | "process_substitution")
+            });
+    };
+    // Only the bare name is the shell's own command. With a folder in front it
+    // names a program, which can read the socket.
+    let Some(name) = command_name(name).filter(|name| only_prints(name)) else {
+        return false;
+    };
+    let args: Vec<_> = words.collect();
+    let format_alone = match args.as_slice() {
+        [format] => !path_text(format).starts_with('-'),
+        [end, _] => path_text(end) == "--",
+        _ => false,
+    };
+    (name != "printf" || format_alone) && args.into_iter().all(literal_word)
+}
+
+/// Whether the word after this option names how the command proves who it is,
+/// not a file it reads to send: a key, a certificate, a login file, or the
+/// remote shell of `rsync`, which carries its own key.
+pub(crate) fn takes_identity(name: &str, option: &str) -> bool {
+    match name {
+        // `-i`, alone or after letters that take no value.
+        "scp" => option
+            .strip_prefix('-')
+            .and_then(|letters| letters.strip_suffix('i'))
+            .is_some_and(|flags| flags.chars().all(|c| "346ABCOpqRrsTv".contains(c))),
+        // The first letter that takes a value takes the rest of the word as
+        // that value, so `e` reads the next word only when it ends the word.
+        "rsync" => {
+            option == "--rsh"
+                || (!option.starts_with("--")
+                    && option.strip_prefix('-').is_some_and(|letters| {
+                        letters
+                            .find(|c| "BefMT@".contains(c))
+                            .is_some_and(|at| &letters[at..] == "e")
+                    }))
+        }
+        "curl" => matches!(option, "--key" | "--cert" | "-E" | "--netrc-file"),
+        _ => false,
+    }
+}
+
+/// A sort of sensitive file that a command's words name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Named {
+    Browser,
+    Wallet,
+    Credential,
+    /// The database of macOS privacy permissions.
+    Privacy,
+}
+
+/// The sorts of sensitive file named by a command that reads or copies files,
+/// each once, in the order the words name them. `args` and `raw` are the same
+/// words, with and without their surrounding quotes removed.
+pub(crate) fn sensitive_files(name: &str, args: &[&str], raw: &[&str]) -> Vec<Named> {
+    let mut found = Vec::new();
+    if !matches!(
+        name,
+        "cat"
+            | "cp"
+            | "mv"
+            | "tar"
+            | "zip"
+            | "ditto"
+            | "rsync"
+            | "sqlite3"
+            | "scp"
+            | "curl"
+            | "find"
+    ) {
+        return found;
+    }
+    let mut note = |sort| {
+        if !found.contains(&sort) {
+            found.push(sort);
+        }
+    };
+    let identity = |i: usize| i > 0 && takes_identity(name, args[i - 1]);
+    // The last operand of a copy is written to, not read.
+    let destination = if matches!(name, "cp" | "mv" | "scp" | "rsync" | "ditto") {
+        let operands: Vec<_> = (0..args.len())
+            .filter(|&i| !args[i].starts_with('-') && !identity(i))
+            .collect();
+        operands.get(1..).and_then(|others| others.last()).copied()
+    } else {
+        None
+    };
+    for (i, (arg, word)) in args.iter().zip(raw).enumerate() {
+        let path = path_text(word);
+        if browser_file(arg) || browser_file(&path) {
+            note(Named::Browser);
+        }
+        if wallet_file(arg) || wallet_file(&path) {
+            note(Named::Wallet);
+        }
+        // A file argument is written as a path, which leaves out options
+        // and command strings such as `rsync -e "ssh -i …"`.
+        if !path.starts_with(['/', '~', '.', '$']) {
+            continue;
+        }
+        if destination != Some(i) && !identity(i) && credential_file(&path) {
+            note(Named::Credential);
+        }
+        if path.ends_with("/TCC.db") {
+            note(Named::Privacy);
+        }
+    }
+    found
+}
+
+/// `curl`'s short options that take no value.
+const CURL_FLAGS: &str = "012346:#aBfgGiIjJklLMnNOpqRsSvVZ";
+
+/// A cluster of `curl` options such as `-sTfile` as the upload option in it,
+/// with what follows attached: `-Tfile`. The cluster is read as `getopt` reads
+/// it, so a letter that takes a value ends it. Any other word is unchanged.
+fn upload_option(word: String) -> String {
+    let Some(letters) = word.strip_prefix('-').filter(|l| !l.starts_with('-')) else {
+        return word;
+    };
+    match letters
+        .char_indices()
+        .find(|&(_, c)| !CURL_FLAGS.contains(c))
+    {
+        Some((at, 'T' | 'd' | 'F')) if at > 0 => format!("-{}", &letters[at..]),
+        _ => word,
+    }
+}
+
+fn is_form(option: &str) -> bool {
+    option.starts_with("-F") || option.starts_with("--form")
+}
+
+/// The file that the value of an upload option names, if it names one. Some
+/// options take a path. `--data-raw` sends its value as written. In any other
+/// value the path follows `@`, or `<` in a form field, up to the settings that
+/// follow a `;`.
+fn named_file<'a>(option: &str, value: &'a str) -> Option<&'a str> {
+    if ["-T", "--upload-file", "--post-file", "--body-file"]
+        .iter()
+        .any(|takes_path| option.starts_with(takes_path))
+    {
+        return Some(value);
+    }
+    if option.starts_with("--data-raw") {
+        return None;
+    }
+    let marks: &[char] = if is_form(option) { &['@', '<'] } else { &['@'] };
+    let (_, named) = value.split_once(marks)?;
+    named.split(';').next()
+}
+
+/// Whether the value of an upload option reads standard input in a way that
+/// `upload_argument` does not report.
+fn reads_stdin(option: &str, value: &str) -> bool {
+    if option.starts_with("--data-urlencode") {
+        return value.ends_with("@-");
+    }
+    (is_form(option) || option.starts_with("--post-file") || option.starts_with("--body-file"))
+        && named_file(option, value) == Some("-")
+}
+
+/// What a `curl` or `wget` command sends.
+pub(crate) enum Upload {
+    Nothing,
+    Data,
+    Sensitive,
+}
+
+/// Whether `n` is a redirected statement whose redirects touch only standard
+/// input or standard error, so what the statement prints still goes to the next
+/// stage. False when the deadline passes; the walk of the layer records that.
+pub(crate) fn keeps_output(n: Node<'_>, s: &str, deadline: Instant) -> bool {
+    let mut cursor = n.walk();
+    n.kind() == "redirected_statement"
+        && n.children_by_field_name("redirect", &mut cursor)
+            .all(|redirect| {
+                Instant::now() <= deadline
+                    && redirect.kind() == "file_redirect"
+                    && match redirect.child_by_field_name("descriptor") {
+                        Some(descriptor) => matches!(&s[descriptor.byte_range()], "0" | "2"),
+                        // Without a number, `<` means standard input. The other
+                        // operators mean standard output.
+                        None => s[redirect.byte_range()].starts_with('<'),
+                    }
+            })
+}
+
+/// The name and words of the command that a pipeline stage runs.
+fn stage_command<'t>(mut stage: Node<'t>, s: &str) -> Option<(String, Vec<Node<'t>>)> {
+    // A redirect wraps the command it belongs to.
+    if stage.kind() == "redirected_statement" {
+        stage = stage.child_by_field_name("body").unwrap_or(stage);
+    }
+    Some(stage)
+        .filter(|p| p.kind() == "command")
+        .and_then(|command| unwrapped(command, s))
+}
+
+/// Whether a command reads a credential, browser or wallet store, or the
+/// Keychain.
+fn reads_store(name: &str, words: &[Node<'_>], s: &str) -> bool {
+    let raw: Vec<_> = words.iter().map(|w| &s[w.byte_range()]).collect();
+    let args: Vec<_> = raw.iter().map(|a| literal(a).unwrap_or(a)).collect();
+    let keychain = name == "security"
+        && args.iter().any(|a| {
+            matches!(
+                *a,
+                "find-generic-password" | "find-internet-password" | "dump-keychain"
+            )
+        });
+    keychain
+        || sensitive_files(name, &args, &raw)
+            .iter()
+            .any(|sort| *sort != Named::Privacy)
+}
+
+/// What the pipeline stages of one parsed layer are fed by the stage before.
+#[derive(Default)]
+pub(crate) struct Feeds {
+    read: HashSet<usize>,
+    /// Stages fed by a command reading a store.
+    fed: HashSet<usize>,
+    /// Stages fed by a command that prints one word, and where that word is.
+    printed: HashMap<usize, Range<usize>>,
+}
+
+impl Feeds {
+    /// Whether the stage just before the command `n` reads a store. `None` when
+    /// the deadline passes.
+    fn feeds(&mut self, n: Node<'_>, s: &str, deadline: Instant) -> Option<bool> {
+        let stage = self.stage(n, s, deadline)?;
+        Some(self.fed.contains(&stage))
+    }
+
+    /// The only argument of the `echo` or `printf` just before the command `n`,
+    /// if that is what the stage before is. `None` when the deadline passes.
+    pub(crate) fn printed(
+        &mut self,
+        n: Node<'_>,
+        s: &str,
+        deadline: Instant,
+    ) -> Option<Option<Range<usize>>> {
+        let stage = self.stage(n, s, deadline)?;
+        Some(self.printed.get(&stage).cloned())
+    }
+
+    /// The stage that holds the command `n`, once its pipeline has been read.
+    /// Each pipeline is walked once, because asking a node for its neighbor
+    /// walks the pipeline again each time. `None` when the deadline passes
+    /// during the walk; the stages not reached are then not counted as fed.
+    fn stage(&mut self, n: Node<'_>, s: &str, deadline: Instant) -> Option<usize> {
+        let mut stage = n;
+        while let Some(parent) = stage
+            .parent()
+            .filter(|p| p.kind() == "redirected_statement")
+        {
+            stage = parent;
+        }
+        let Some(pipeline) = stage.parent().filter(|p| p.kind() == "pipeline") else {
+            return Some(stage.id());
+        };
+        if self.read.insert(pipeline.id()) {
+            let mut cursor = pipeline.walk();
+            let mut previous = None;
+            for child in pipeline.named_children(&mut cursor) {
+                if Instant::now() > deadline {
+                    return None;
+                }
+                if child.kind() == "comment" {
+                    continue;
+                }
+                if let Some((name, words)) = previous.and_then(|stage| stage_command(stage, s)) {
+                    if reads_store(&name, &words, s) {
+                        self.fed.insert(child.id());
+                    }
+                    if matches!(name.as_str(), "echo" | "printf")
+                        && let [only] = words.as_slice()
+                    {
+                        self.printed.insert(child.id(), only.byte_range());
+                    }
+                }
+                previous = Some(child);
+            }
+        }
+        Some(stage.id())
+    }
+}
+
+impl Scan {
+    /// Report a `curl` or `wget` upload of a sensitive store: a file the option
+    /// names, or standard input fed by a command that reads one. Returns what
+    /// the command sends, so that the caller can report any other upload.
+    pub(super) fn uploads(
+        &mut self,
+        n: Node<'_>,
+        s: &str,
+        name: &str,
+        raw: &[&str],
+        line: usize,
+        feeds: &mut Feeds,
+    ) -> Upload {
+        let words: Vec<_> = raw.iter().map(|word| path_text(word)).collect();
+        let words: Vec<_> = words.iter().map(String::as_str).collect();
+        // The words again, with the upload option taken out of each cluster.
+        let options: Vec<_> = words
+            .iter()
+            .map(|word| match name {
+                "curl" => upload_option((*word).to_owned()),
+                _ => (*word).to_owned(),
+            })
+            .collect();
+        let (mut uploads, mut stdin, mut sensitive) = (false, false, false);
+        // Every upload option counts, so each is asked about on its own.
+        for (at, option) in options.iter().map(String::as_str).enumerate() {
+            if option == "--" {
+                break;
+            }
+            if Instant::now() > self.deadline {
+                self.report.partial(line);
+                break;
+            }
+            if upload_argument(name, &[option]).is_none() {
+                continue;
+            }
+            let next = words.get(at + 1).copied().unwrap_or_default();
+            if let Some((value, from_stdin)) = upload_argument(name, &[option, next]) {
+                uploads = true;
+                stdin |= from_stdin || reads_stdin(option, value);
+                sensitive |= named_file(option, value).is_some_and(|path| {
+                    credential_file(path) || browser_file(path) || wallet_file(path)
+                });
+            }
+        }
+        if stdin && !sensitive {
+            match feeds.feeds(n, s, self.deadline) {
+                Some(fed) => sensitive = fed,
+                None => self.report.partial(line),
+            }
+        }
+        if sensitive {
+            self.upload_sensitive(line);
+            Upload::Sensitive
+        } else if uploads {
+            Upload::Data
+        } else {
+            Upload::Nothing
+        }
+    }
+
+    fn upload_sensitive(&mut self, line: usize) {
+        self.report.add(
+            line,
+            11,
+            "upload-sensitive",
+            "The command names a credential or key store as data to send to a network address.",
+        );
+    }
+
+    /// `n` is a `file_redirect` node.
+    pub(super) fn redirect(&mut self, n: Node<'_>, s: &str, line: usize) {
+        let mut cursor = n.walk();
+        // The operator is the unnamed child: `>`, `>>`, `&>`, `>&` and `>|` write.
+        let output = n
+            .children(&mut cursor)
+            .any(|child| !child.is_named() && child.kind().contains('>'));
+        // A redirect has one target. The grammar hangs the words after it on the
+        // same node, but the shell hands those to the command.
+        let Some(destination) = n.child_by_field_name("destination") else {
+            return;
+        };
+        let path = path_text(&s[destination.byte_range()]);
+        if socket_path(&path) {
+            // A substitution in the path can send what it prints.
+            let check = !self.shadowed
+                && !path.contains('`')
+                && !path.contains("$(")
+                && port_check(n, s, self.own_shell);
+            self.reverse_shell(line, if check { 10 } else { 11 });
+        }
+        if output {
+            self.write_destination(&path, line);
+        }
+    }
+
+    /// Record that the text gives `name`, the name of a function or an alias, a
+    /// new meaning.
+    pub(super) fn defines(&mut self, name: &str) {
+        self.shadowed |= only_prints(name);
+    }
+
+    /// The grammar has no `<>`, so a connection opened both ways is read from
+    /// the text of a layer that did not parse.
+    pub(super) fn read_write_redirects(&mut self, s: &str, origin: Option<usize>) {
+        let mut start = 0;
+        for (row, text) in s.split('\n').enumerate() {
+            let offset = start;
+            start += text.len() + 1;
+            let line = origin.unwrap_or(row + 1);
+            let mut found = None;
+            for (at, operator) in text.match_indices("<>") {
+                if Instant::now() > self.deadline {
+                    self.report.partial(line);
+                    return;
+                }
+                let word: String = text[at + operator.len()..]
+                    .trim_start()
+                    .chars()
+                    .take(SOCKET_PREFIX)
+                    .take_while(|c| !c.is_whitespace())
+                    .collect();
+                if socket_path(&path_text(&word)) {
+                    found = Some(at);
+                    break;
+                }
+            }
+            let Some(at) = found else {
+                continue;
+            };
+            // A redirect that did parse may have reported this line already.
+            if self
+                .report
+                .findings
+                .iter()
+                .any(|f| f.id == "reverse-shell" && f.level == 11 && f.line == line)
+            {
+                continue;
+            }
+            self.report.evidence.position.row = row + 1;
+            // A nested layer keeps the span of the text that holds it.
+            if origin.is_none() {
+                self.report.evidence.position.span = Some((offset + at, offset + text.len()));
+            }
+            self.reverse_shell(line, 11);
+        }
+    }
+
+    /// Findings for a path that `tee` or an output redirect writes to.
+    fn write_destination(&mut self, path: &str, line: usize) {
+        if launch_folder(path) {
+            self.launch_path(line);
+        }
+        if shell_startup_file(path) {
+            self.startup_write(line);
+        }
+    }
+
+    pub(super) fn launch_path(&mut self, line: usize) {
+        self.report.add(
+            line,
+            10,
+            "launch-path",
+            "A file operation references a macOS startup folder.",
+        );
+    }
+
+    fn startup_write(&mut self, line: usize) {
+        self.report.add(
+            line,
+            0,
+            "startup-file",
+            "The command references a shell startup file as a write destination.",
+        );
+    }
+
+    /// Findings that depend only on the resolved command and its words.
+    /// Adds no `partial` and removes none: the arms in `Scan::command` still decide that.
+    pub(super) fn command_rules(&mut self, name: &str, args: &[&str], line: usize) {
+        match name {
+            "dscl" if args.iter().any(|a| matches!(*a, "-authonly" | "authonly")) => {
+                self.report.add(
+                    line,
+                    11,
+                    "password-validation",
+                    "The command requests a password check against the local account directory.",
+                );
+            }
+            "nc" | "netcat" | "ncat" if attaches_program(name, args) => {
+                self.reverse_shell(line, 11)
+            }
+            "alias" => {
+                for word in args {
+                    if let Some((name, _)) = path_text(word).split_once('=') {
+                        self.defines(name);
+                    }
+                }
+            }
+            "tccutil" if args.first() == Some(&"reset") => self.privacy_permissions(line),
+            "tee" => {
+                for word in args.iter().filter(|a| !a.starts_with('-')) {
+                    self.write_destination(&path_text(word), line);
+                }
+            }
+            "crontab" if installs_table(args) => {
+                self.report.add(
+                    line,
+                    10,
+                    "scheduled-task",
+                    "The command requests installation of scheduled tasks (crontab).",
+                );
+            }
+            "curl" | "wget" if args.iter().any(|a| a.contains("eth_call")) => {
+                self.report.add(
+                    line,
+                    10,
+                    "blockchain-lookup",
+                    "A request references a smart-contract call (eth_call). Check why the command needs it.",
+                );
+            }
+            "system_profiler" | "ioreg" => {
+                self.report.add(
+                    line,
+                    0,
+                    "host-profile",
+                    "The command requests details that identify this Mac.",
+                );
+            }
+            _ => (),
+        }
+    }
+
+    fn reverse_shell(&mut self, line: usize, level: i32) {
+        self.report.add(
+            line,
+            level,
+            "reverse-shell",
+            "The command requests a connection that can attach a shell or program to a network address.",
+        );
+    }
+
+    pub(super) fn privacy_permissions(&mut self, line: usize) {
+        self.report.add(
+            line,
+            10,
+            "privacy-permissions",
+            "The command requests a reset of macOS privacy permissions (TCC) or references their database.",
+        );
+    }
+
+    /// Note a command under `nohup` that is also sent to the background.
+    pub(super) fn background(&mut self, line: usize) {
+        self.report.add(
+            line,
+            0,
+            "background",
+            "The command requests that a program keep running after the terminal closes.",
+        );
+    }
+}

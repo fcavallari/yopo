@@ -17,13 +17,16 @@ enum Language {
     AppleScript,
 }
 
-// Choose a single analyzer from the first recognizable statement. In particular,
-// an osascript command still belongs to the shell, including its quoted script.
+// Choose a single analyzer for the whole text. The first line that is clearly
+// shell or AppleScript decides. A command name that also starts ordinary
+// sentences selects the shell only when no line decides. An osascript command
+// still belongs to the shell, including its quoted script.
 pub fn selection_is_applescript(input: &str) -> bool {
     matches!(language(input), Some(Language::AppleScript))
 }
 
 fn language(input: &str) -> Option<Language> {
+    let mut fallback = None;
     for line in input.lines().map(str::trim) {
         if line.starts_with("#!") {
             return Some(if line.contains("osascript") {
@@ -88,8 +91,30 @@ fn language(input: &str) -> Option<Language> {
         {
             return Some(Language::Shell);
         }
+        if fallback_word(super::basename(first)) {
+            fallback = Some(Language::Shell);
+        }
     }
-    None
+    fallback
+}
+
+/// Command names that also start ordinary sentences ("source code below").
+/// They select the shell only when no other line selects an analyzer.
+fn fallback_word(name: &str) -> bool {
+    super::sinks::sink(name).is_some()
+        || matches!(
+            name,
+            "dscl"
+                | "tccutil"
+                | "crontab"
+                | "nc"
+                | "ncat"
+                | "netcat"
+                | "tee"
+                | "sqlite3"
+                | "system_profiler"
+                | "ioreg"
+        )
 }
 
 fn classify(bytes: &[u8]) -> Alert {

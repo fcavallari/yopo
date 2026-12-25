@@ -3,16 +3,21 @@ mod actions;
 pub use actions::Action;
 mod applescript;
 mod explain;
+mod inline;
 mod monitor;
 pub mod reference;
 pub use monitor::{monitor_classify, selection_is_applescript};
 pub mod remote;
 mod report;
 pub mod route;
+mod rules;
+mod sinks;
 pub mod snippets;
 pub mod wire;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use explain::{command_name, normalized_name};
+use rules::{Named, Upload};
+use sinks::{Lang, Sink, Stdin, Target};
 use std::time::{Duration, Instant};
 
 const FINDING_LIMIT: usize = 64;
@@ -308,6 +313,8 @@ pub(crate) fn analyze_local(input: &str, input_kind: Input) -> Report {
         remaining: LIMIT,
         deadline: Instant::now() + Duration::from_secs(2),
         commands: 0,
+        shadowed: false,
+        own_shell: true,
     };
     scan.report.evidence.position.row = 1;
     if matches!(input_kind, Input::AppleScript) {
@@ -332,6 +339,14 @@ struct Scan {
     remaining: usize,
     deadline: Instant,
     commands: usize,
+    /// Whether the text read so far defines a function or an alias with the
+    /// name of a command that a port check may use. Kept for every layer,
+    /// because `eval` defines names for the text after it.
+    shadowed: bool,
+    /// Whether the layer being read is the text as given, or the code argument
+    /// of a shell that runs as its own process. Text from any other origin,
+    /// such as `eval`, can run inside a substitution that its tree lacks.
+    own_shell: bool,
 }
 
 #[derive(Default)]
@@ -339,6 +354,7 @@ struct Layer {
     download: bool,
     decoded_stage: Option<usize>,
     quarantine: Option<(usize, report::Position)>,
+    feeds: rules::Feeds,
 }
 
 fn children(n: Node<'_>) -> impl Iterator<Item = Node<'_>> {
@@ -493,6 +509,58 @@ fn unwrapped<'t>(command: Node<'t>, source: &str) -> Option<(String, Vec<Node<'t
     }
     None
 }
+/// The sink that runs what `n` prints, when a substitution around `n` stands
+/// where the enclosing command takes its code.
+fn substituted(n: Node<'_>, source: &str) -> Option<Target> {
+    // `word` ends as the enclosing command's own argument.
+    let (mut word, mut enclosing) = (n, n.parent()?);
+    let mut printed = false;
+    while enclosing.kind() != "command" {
+        // A redirect feeds a stream. It is not an argument.
+        if word.kind() == "process_substitution" && enclosing.kind() == "file_redirect" {
+            return None;
+        }
+        printed |= enclosing.kind() == "command_substitution";
+        (word, enclosing) = (enclosing, enclosing.parent()?);
+    }
+    let (name, args) = unwrapped(enclosing, source)?;
+    let at = args.iter().position(|arg| arg.id() == word.id())?;
+    let args: Vec<_> = args[..=at]
+        .iter()
+        .map(|arg| &source[arg.byte_range()])
+        .map(|arg| literal(arg).unwrap_or(arg))
+        .collect();
+    let sink = sinks::sink(&name)?;
+    let runs = if word.kind() == "process_substitution" {
+        // `>(…)` takes the sink's output and hands it nothing.
+        args[at].starts_with("<(") && sinks::runs_file(sink, &args, at)
+    } else {
+        printed
+            && match sink {
+                Sink::Eval => true,
+                // Not when the code is attached to its option.
+                Sink::Interpreter(lang) => sinks::code_word(lang, &args) == Some((at, 0)),
+                // The caller handles command substitutions into a shell. For
+                // `source` they name a file.
+                Sink::Shell | Sink::Source => false,
+            }
+    };
+    runs.then_some(match sink {
+        Sink::Interpreter(_) => Target::Interpreter,
+        Sink::Shell | Sink::Eval | Sink::Source => Target::Shell,
+    })
+}
+/// Whether `&` directly follows the command, or the pipeline or redirected
+/// statement that contains it.
+fn backgrounded(mut n: Node<'_>) -> bool {
+    while let Some(parent) = n
+        .parent()
+        .filter(|p| matches!(p.kind(), "pipeline" | "redirected_statement"))
+    {
+        n = parent;
+    }
+    n.next_sibling().is_some_and(|next| next.kind() == "&")
+}
 fn basename(s: &str) -> &str {
     s.rsplit('/').next().unwrap_or(s).trim_start_matches('=')
 }
@@ -514,6 +582,19 @@ pub fn listed(s: &str) -> bool {
 
 impl Scan {
     fn nested(&mut self, line: usize, kind: &'static str, text: &str, depth: usize) {
+        self.derived(line, kind, text, depth, false);
+    }
+    /// Analyze `text` as a layer of its own. `own_shell` is the value of
+    /// `Scan::own_shell` while that layer is read.
+    fn derived(
+        &mut self,
+        line: usize,
+        kind: &'static str,
+        text: &str,
+        depth: usize,
+        own_shell: bool,
+    ) {
+        let outer = std::mem::replace(&mut self.own_shell, own_shell);
         let parent = self.report.evidence.position;
         if let Some(layer) = self.report.preview(line, kind, text) {
             self.report.evidence.position = report::Position {
@@ -526,6 +607,7 @@ impl Scan {
         } else {
             self.report.partial(line);
         }
+        self.own_shell = outer;
     }
     fn layer(&mut self, s: &str, depth: usize, origin: Option<usize>) {
         let line = origin.unwrap_or(1);
@@ -607,6 +689,17 @@ impl Scan {
                 | "raw_string"
                 | "number"
                 | "command_substitution" => (),
+                // Every redirect is read, wherever it hangs.
+                "file_redirect" => {
+                    self.redirect(n, s, at);
+                    self.report.partial(at);
+                }
+                "function_definition" => {
+                    if let Some(name) = n.child_by_field_name("name") {
+                        self.defines(&rules::path_text(&s[name.byte_range()]));
+                    }
+                    self.report.partial(at);
+                }
                 _ => self.report.partial(at),
             }
             let nodes = children(n).collect::<Vec<_>>();
@@ -614,6 +707,9 @@ impl Scan {
         }
         if self.commands == before {
             self.report.partial(line);
+        }
+        if root.has_error() {
+            self.read_write_redirects(s, origin);
         }
         if let Some((at, position)) = layer.quarantine {
             self.report.evidence.position = position;
@@ -646,6 +742,7 @@ impl Scan {
             .chain(n.children_by_field_name("argument", &mut cursor).map(text));
         let mut resolved = String::new();
         let mut elevated = false;
+        let mut nohup = false;
         let mut disguised = false;
         let mut value = false;
         for word in words.by_ref() {
@@ -682,6 +779,7 @@ impl Scan {
                 self.report
                     .add(line, 0, "sudo", "The command requests elevated privileges.");
             }
+            nohup |= name == "nohup";
             if !wrapper(name) {
                 break;
             }
@@ -697,55 +795,65 @@ impl Scan {
             self.report.partial(line);
         }
         self.report.evidence.indicators(name, args, line);
-        if matches!(
-            name,
-            "cat"
-                | "cp"
-                | "mv"
-                | "tar"
-                | "zip"
-                | "ditto"
-                | "rsync"
-                | "sqlite3"
-                | "scp"
-                | "curl"
-                | "find"
-        ) {
-            for arg in args {
-                if [
-                    "Login Data",
-                    "Cookies",
-                    "logins.json",
-                    "key4.db",
-                    "Cookies.binarycookies",
-                ]
-                .iter()
-                .any(|file| arg.ends_with(&format!("/{file}")))
-                {
-                    self.report.add(line,10,"browser-data","A file argument resembles a browser credential or cookie store. Access is unconfirmed.");
-                }
-                if arg.ends_with("/wallet.dat")
-                    || arg.contains("/Electrum/wallets/")
-                    || arg.contains("/Exodus/exodus.wallet/")
-                {
-                    self.report.add(
-                        line,
-                        10,
-                        "wallet-data",
-                        "A file argument references a possible cryptocurrency wallet.",
-                    );
-                }
+        self.command_rules(name, args, line);
+        if nohup && backgrounded(n) {
+            self.background(line);
+        }
+        for sort in rules::sensitive_files(name, args, &raw) {
+            match sort {
+                Named::Browser => self.report.add(line,10,"browser-data","A file argument resembles a browser credential or cookie store. Access is unconfirmed."),
+                Named::Wallet => self.report.add(
+                    line,
+                    10,
+                    "wallet-data",
+                    "A file argument references a possible cryptocurrency wallet.",
+                ),
+                Named::Credential => self.report.add(
+                    line,
+                    10,
+                    "credential-files",
+                    "A file argument resembles a credential or key store. Access is unconfirmed.",
+                ),
+                Named::Privacy => self.privacy_permissions(line),
             }
         }
         let has = |v: &str| args.contains(&v);
-        let next = n
-            .next_named_sibling()
-            .filter(|_| n.parent().is_some_and(|p| p.kind() == "pipeline"));
-        let destination = next
-            .and_then(|x| unwrapped(x, s))
-            .map(|(name, _)| name)
-            .filter(|v| shell(v));
-        let to_shell = destination.is_some();
+        let piped = |stage: Node<'_>| stage.parent().is_some_and(|p| p.kind() == "pipeline");
+        // The grammar wraps a redirect around its command and the stages before
+        // it. That wrapper is then the stage whose output this command prints.
+        let redirected = n
+            .parent()
+            .filter(|p| p.kind() == "pipeline" && n.next_named_sibling().is_none())
+            .map_or(n.parent(), |pipeline| pipeline.parent())
+            .filter(|p| piped(*p) && rules::keeps_output(*p, s, self.deadline));
+        let stage = redirected.unwrap_or(n);
+        let next = stage.next_named_sibling().filter(|_| piped(stage));
+        // The next stage's name, when it runs what this command prints.
+        let mut destination = None;
+        if let Some((name, words)) = next.and_then(|x| unwrapped(x, s)) {
+            let first = words.first().map(|w| literal(text(*w)).unwrap_or(text(*w)));
+            match sinks::sink(&name) {
+                Some(Sink::Source) if first == Some("/dev/stdin") => {
+                    destination = Some((name, Target::Shell));
+                }
+                Some(Sink::Shell) => destination = Some((name, Target::Shell)),
+                Some(Sink::Interpreter(lang)) => {
+                    let words: Vec<_> = words
+                        .iter()
+                        .map(|w| literal(text(*w)).unwrap_or(text(*w)))
+                        .collect();
+                    match sinks::stdin(lang, &words) {
+                        Stdin::Program => destination = Some((name, Target::Interpreter)),
+                        Stdin::Data => (),
+                        Stdin::Unknown => self.report.partial(line),
+                    }
+                }
+                _ => (),
+            }
+        }
+        // The installer preview does not look through a redirect.
+        let to_shell =
+            redirected.is_none() && destination.as_ref().is_some_and(|(name, _)| shell(name));
         let mut ancestor = n.parent();
         let mut substitution = false;
         while let Some(p) = ancestor {
@@ -761,11 +869,19 @@ impl Scan {
             && ancestor
                 .and_then(|x| unwrapped(x, s))
                 .is_some_and(|(v, _)| shell(&v));
-        let run = to_shell || shell_sub;
+        // The installer preview describes pipes and command substitutions into
+        // shells only. Findings use `target`, which names the closest sink: the
+        // pipe before the command around it.
+        let shell_run = to_shell || shell_sub;
+        let target = match &destination {
+            Some((_, target)) => Some(*target),
+            None if shell_run => Some(Target::Shell),
+            None => substituted(n, s),
+        };
         // rustup probes TLS backends with version-only commands. Keep checking
         // invocations with additional arguments or output sent to a shell.
         if self.installer
-            && !run
+            && !shell_run
             && !elevated
             && !disguised
             && matches!(name, "curl" | "wget")
@@ -782,18 +898,19 @@ impl Scan {
                 executable: &resolved,
                 args,
                 elevated,
-                run,
+                run: shell_run,
             });
         }
         match name {
             "curl" | "wget" | "git" if name != "git" || has("clone") => {
                 layer.download = true;
                 self.report.targets.consider(name, args, depth);
+                let upload = self.uploads(n, s, name, &raw, line, &mut layer.feeds);
                 let risky = self
                     .report
-                    .explain_download(line, name, disguised, args, run);
-                if risky && run {
-                    if let Some(dest) = destination {
+                    .explain_download(line, name, disguised, args, target);
+                if risky && target.is_some() {
+                    if let Some((dest, _)) = destination {
                         self.report.preview(
                             line,
                             "Reconstructed flow · arguments omitted",
@@ -810,7 +927,9 @@ impl Scan {
                     }
                     return;
                 }
+                // The listed sources are shell scripts.
                 let known = !risky
+                    && target != Some(Target::Interpreter)
                     && name == "curl"
                     && args.iter().filter(|a| listed(a)).count() == 1
                     && args.iter().all(|a| {
@@ -822,44 +941,59 @@ impl Scan {
                         line,
                         0,
                         "download-listed",
-                        if run {
+                        if target.is_some() {
                             "Known installation source. The response may run in a shell. Yopo hasn't checked the remote content."
                         } else {
                             "Known installation source. The command requests a download. Yopo hasn't checked the remote content."
                         },
                     );
-                } else if run && args.iter().any(|v| v.starts_with("http://")) {
-                    self.report.add(
-                        line,
-                        11,
-                        "download-run-insecure",
-                        "The command links an unencrypted HTTP download to a shell.",
-                    );
-                } else if run {
-                    self.report.add(line,10,"download-run-unlisted","The command links a download from an unfamiliar source to a shell. Yopo hasn't checked the remote content.");
+                } else if let Some(target) = target {
+                    let http = args.iter().any(|v| v.starts_with("http://"));
+                    match (target, http) {
+                        (Target::Shell, true) => self.report.add(
+                            line,
+                            11,
+                            "download-run-insecure",
+                            "The command links an unencrypted HTTP download to a shell.",
+                        ),
+                        (Target::Interpreter, true) => self.report.add(
+                            line,
+                            11,
+                            "download-run-insecure",
+                            "The command links an unencrypted HTTP download to an interpreter.",
+                        ),
+                        (Target::Shell, false) => self.report.add(line,10,"download-run-unlisted","The command links a download from an unfamiliar source to a shell. Yopo hasn't checked the remote content."),
+                        (Target::Interpreter, false) => self.report.add(line,10,"download-run-unlisted","The command links a download from an unfamiliar source to an interpreter. Yopo hasn't checked the remote content."),
+                    }
                 } else {
-                    self.report.add(
-                        line,
-                        10,
-                        "download-unlisted",
-                        "The command downloads content from an unfamiliar source.",
-                    );
+                    match upload {
+                        Upload::Nothing => self.report.add(
+                            line,
+                            10,
+                            "download-unlisted",
+                            "The command downloads content from an unfamiliar source.",
+                        ),
+                        Upload::Data => self.report.add(
+                            line,
+                            10,
+                            "upload",
+                            "The command requests sending data to an unfamiliar destination.",
+                        ),
+                        // Already reported: the data goes to a network address.
+                        Upload::Sensitive => (),
+                    }
                 }
             }
             "launchctl" if has("load") || has("bootstrap") || has("enable") => {
                 self.report.add(line,10,"launch-service","The command requests that macOS load or enable a service. Check whether it can start automatically.");
             }
             "cp" | "mv" | "install"
-                if args
-                    .iter()
-                    .any(|a| a.contains("/LaunchAgents/") || a.contains("/LaunchDaemons/")) =>
+                if args.iter().any(|a| rules::launch_folder(a))
+                    || raw
+                        .iter()
+                        .any(|a| rules::launch_folder(&rules::path_text(a))) =>
             {
-                self.report.add(
-                    line,
-                    10,
-                    "launch-path",
-                    "A file operation references a macOS startup folder.",
-                );
+                self.launch_path(line);
             }
             "chmod" if args.iter().any(|a| a.contains("+x")) => {
                 self.report.add(
@@ -878,7 +1012,15 @@ impl Scan {
                     "The command requests access to the clipboard.",
                 );
             }
-            "osascript" => self.applescript(&raw, line, depth),
+            "osascript" => {
+                let lang = Lang::Osascript;
+                self.piped_code(n, lang, args, line);
+                if let Some(code) = self.piped_program(n, s, lang, args, line, &mut layer.feeds) {
+                    self.inline(lang, &code, line, depth);
+                }
+                self.javascript(&raw, line, depth);
+                self.applescript(&raw, line, depth);
+            }
             "zip" | "tar" | "ditto" => {
                 self.report.add(line,0,"archive","An archive or copy utility appears in the command. Check which files it references.");
                 self.report.partial(line);
@@ -966,20 +1108,27 @@ impl Scan {
                 }
             }
             "base64" | "rev" | "xxd" | "openssl"
-                if (run || name == "base64")
+                if (target.is_some() || name == "base64")
                     && (name == "rev"
                         || has("-d")
                         || has("-D")
                         || has("--decode")
                         || has("-r")) =>
             {
-                if run {
-                    self.report.add(
+                match target {
+                    Some(Target::Shell) => self.report.add(
                         line,
                         11,
                         "decode-run",
                         "The command links a decoding step to a shell.",
-                    );
+                    ),
+                    Some(Target::Interpreter) => self.report.add(
+                        line,
+                        11,
+                        "decode-run",
+                        "The command links a decoding step to an interpreter.",
+                    ),
+                    None => (),
                 }
                 let encoded = n
                     .prev_named_sibling()
@@ -996,13 +1145,18 @@ impl Scan {
                     .and_then(|a| STANDARD.decode(a).ok())
                     .and_then(|b| String::from_utf8(b).ok())
                 {
-                    if run {
+                    if target == Some(Target::Shell) {
                         layer.decoded_stage = Some(n.id());
-                        self.nested(line, "Decoded Base64", &inner, depth);
+                        if shell_run {
+                            self.nested(line, "Decoded Base64", &inner, depth);
+                        } else {
+                            self.unobserved(line, "Decoded Base64", &inner, depth);
+                        }
                     } else {
+                        // Another language, or text that nothing runs.
                         self.report.preview(line, "Decoded Base64", &inner);
                     }
-                } else if run {
+                } else if target.is_some() {
                     self.report.partial(line);
                 }
             }
@@ -1012,11 +1166,12 @@ impl Scan {
                         self.report.partial(line);
                     }
                     match raw.get(i + 1) {
-                        Some(a) if literal(a).is_some() => self.nested(
+                        Some(a) if literal(a).is_some() => self.derived(
                             line,
                             "Text passed to the shell",
                             literal(a).unwrap(),
                             depth,
+                            true,
                         ),
                         // The nested curl is analyzed independently by the AST walk.
                         Some(
@@ -1054,9 +1209,92 @@ impl Scan {
                     self.report.partial(line);
                 }
             }
+            "eval" => {
+                let words: Option<Vec<_>> = raw
+                    .iter()
+                    // An empty word is static, though it resolves to no text.
+                    .filter(|a| literal(a) != Some(""))
+                    .map(|a| command_name(a))
+                    .collect();
+                match words {
+                    Some(words) => {
+                        self.unobserved(line, "Text passed to the shell", &words.join(" "), depth)
+                    }
+                    None => self.dynamic_shell(line),
+                }
+                self.report.partial(line);
+            }
+            "source" | "." => {
+                self.dynamic_shell(line);
+                self.report.partial(line);
+            }
             "echo" | "printf" | "ls" | "pwd" | "whoami" | "date" | "id" | "uname" | "base64"
             | "cat" | "true" | "false" => (),
-            _ => self.report.partial(line),
+            _ => {
+                if let Some(Sink::Interpreter(lang)) = sinks::sink(name) {
+                    if let Some((at, from)) = sinks::code_word(lang, args) {
+                        self.inline_code(line);
+                        let code = if from > 0 && args[at] != raw[at] {
+                            // One pair of quotes holds the option and the code.
+                            Some(args[at][from..].to_owned())
+                        } else {
+                            command_name(&raw[at][from..])
+                        };
+                        if let Some(code) = code {
+                            self.inline(lang, &code, line, depth);
+                        }
+                    }
+                    self.piped_code(n, lang, args, line);
+                    if let Some(code) = self.piped_program(n, s, lang, args, line, &mut layer.feeds)
+                    {
+                        self.inline(lang, &code, line, depth);
+                    }
+                }
+                self.report.partial(line);
+            }
+        }
+    }
+
+    /// Analyze a nested layer for its findings only. The installer preview does
+    /// not list the commands inside it.
+    fn unobserved(&mut self, line: usize, kind: &'static str, text: &str, depth: usize) {
+        let seen = std::mem::take(&mut self.report.observations);
+        self.nested(line, kind, text, depth);
+        self.report.observations = seen;
+    }
+
+    /// Note shell text that Yopo cannot read.
+    fn dynamic_shell(&mut self, line: usize) {
+        self.report.add(
+            line,
+            0,
+            "dynamic-shell",
+            "The command asks the shell to run text that exists only at run time (eval or source). Yopo cannot see that text.",
+        );
+    }
+
+    /// Note an interpreter that is given code as an argument.
+    fn inline_code(&mut self, line: usize) {
+        self.report.add(
+            line,
+            0,
+            "inline-code",
+            "The command passes code to an interpreter. Yopo does not parse this language.",
+        );
+    }
+
+    /// Note an interpreter that reads its program from the previous pipeline stage.
+    fn piped_code(&mut self, n: Node<'_>, lang: Lang, args: &[&str], line: usize) {
+        if n.prev_named_sibling().is_some()
+            && n.parent().is_some_and(|p| p.kind() == "pipeline")
+            && sinks::stdin(lang, args) == Stdin::Program
+        {
+            self.report.add(
+                line,
+                0,
+                "inline-code",
+                "The command pipes text to an interpreter as its program. Yopo cannot see that text.",
+            );
         }
     }
 }

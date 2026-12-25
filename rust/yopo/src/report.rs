@@ -61,18 +61,29 @@ fn category(id: &str) -> &'static str {
         "partial" => "Analysis limit",
         "invisible" | "download-run-obfuscated" | "masked-url" => "Obfuscation",
         "decode-run" => "Decode and run",
+        "inline-code" | "inline-fetch-run" | "inline-decode-run" => "Inline code",
         "zsh-pipe" => "Zsh input",
         "download-vulnerable-version" => "Known vulnerable version",
         "download-run-insecure" => "Insecure download",
         "redirects" => "Redirects",
-        "pipe-shell" | "remote-shell" | "apple-shell" | "apple-shell-unknown" => "Shell execution",
-        "launch-path" | "launch-service" => "Persistence",
-        "browser-data" | "wallet-data" | "keychain-access" | "read-clipboard" => "Sensitive data",
+        "pipe-shell" | "remote-shell" | "apple-shell" | "apple-shell-unknown" | "dynamic-shell" => {
+            "Shell execution"
+        }
+        "launch-path" | "launch-service" | "startup-file" => "Persistence",
+        "browser-data" | "wallet-data" | "credential-files" | "keychain-access"
+        | "read-clipboard" => "Sensitive data",
         "automation" | "hidden-answer" | "run-script" => "AppleScript",
         "delete" | "destructive" => "File deletion",
         "executable" | "sudo" => "Permissions",
         "quarantine-removal-download" | "protection-weakened" => "System protection",
-        "archive" => "Data collection",
+        "archive" | "host-profile" => "Data collection",
+        "password-validation" => "Password check",
+        "reverse-shell" => "Remote access",
+        "privacy-permissions" => "System protection",
+        "scheduled-task" => "Persistence",
+        "blockchain-lookup" => "Network request",
+        "background" => "Background run",
+        "upload" | "upload-sensitive" => "Upload",
         _ => "Download",
     }
 }
@@ -175,10 +186,10 @@ impl Report {
         {
             "Partial"
         } else if self.is_url()
-            || self
-                .findings
-                .iter()
-                .any(|f| f.id.starts_with("download-") || f.id == "remote-shell")
+            || self.findings.iter().any(|f| {
+                f.id.starts_with("download-")
+                    || matches!(f.id, "remote-shell" | "upload" | "upload-sensitive")
+            })
         {
             "Limited"
         } else {

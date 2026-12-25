@@ -111,9 +111,13 @@ Fast copies may be skipped. An alert may arrive after you paste. Inconclusive re
 
 Yopo joins literal fragments of command names. It flags a disguised download feeding a shell as **High risk**. The same applies when curl disables TLS certificate verification in that chain. Masked URLs stay masked.
 
+Interpreters (`python`, `perl`, `ruby`, `node`, `php`, `osascript`), `eval`, `source` and process substitution count as places where code runs. A download or decoded text is flagged as it is for a shell when it is piped into one as its program, passed to one as its first code argument, or run through process substitution. A redirect of standard error before the pipe does not hide this link. For an interpreter, Yopo makes this link only when it recognizes every option written before the code or, for a pipe, every option the interpreter is given. When static code is passed to an interpreter as a code argument (such as `-c` or `-e`), or piped to it from `echo` or `printf` with a single argument, Yopo checks it against a fixed list of names for Python, Perl, Ruby, PHP and JavaScript (`node` or `osascript -l JavaScript`). Code with both a name that fetches and a name that executes is **Suspicious**. A decoder inside an executing call is **High risk** and a decoder beside one is **Suspicious**. Yopo does not parse these languages. A plain string that such code hands to a shell is analyzed as shell text, in a derived layer named **Shell text in inline code**.
+
+Some commands raise a finding on their own. A password check with `dscl . -authonly` is **High risk** (**Password check**). A redirect to or from `/dev/tcp` or `/dev/udp`, or `nc -e`, is **High risk** (**Remote access**). A bare port check, such as `echo > /dev/tcp/localhost/5432`, is **Suspicious**. A `curl` or `wget` upload of a credential, browser or wallet store is **High risk** and any other upload is **Suspicious** (**Upload**). These are also **Suspicious**: a credential or key file named as an argument of some commands that read or copy files, such as `cat` or `cp` (**Sensitive data**), a reset of privacy permissions with `tccutil` (**System protection**), and a `crontab` install or a write into LaunchAgents or LaunchDaemons (**Persistence**).
+
 The **Result** panel has four views.
 
-- **Overview** shows risk and coverage separately. Limited coverage means that remote content is unknown. Partial coverage means there are unsupported expressions or evidence limits. Complete coverage only applies to the supported syntax and is never a guarantee of safety.
+- **Overview** shows risk and coverage separately. Limited coverage means that remote content is unknown or that the command sends data to a remote destination. Partial coverage means there are unsupported expressions or evidence limits. Complete coverage only applies to the supported syntax and is never a guarantee of safety.
 - **Steps** lists static findings in analysis order. Select a finding to highlight its command, or the source line if a precise range is unavailable. This is not an execution trace.
 - **Layers** lets you navigate derived previews. Layer 0 is the original input. Each derived layer shows its parent and line. Inline AppleScript supports a bounded subset of literal `osascript -e` statements, simple assignments, concatenation, character IDs and literal shell arguments. Dynamic values, loops and unsupported constructs can leave coverage partial.
 - **Indicators** shows defanged hosts, masked URLs, possible SHA-256 values and selected paths. These are lexical observations. A match does not establish malicious intent. Downloaded evidence is labeled separately and never highlights an unrelated line in the original command.
@@ -191,6 +195,23 @@ The webhook is a secret. Keep it out of the repository, shell history, screensho
 ## Limits
 
 The analyzer covers a subset of commands, pipelines, literal shell invocations, downloads and decoding steps. It retains distinct command locations within the evidence limits and groups repeated coverage warnings. A known source is a local text match. Remote contents remain unknown without inspection. Yopo cannot determine local state, aliases or actual executable resolution. Dynamic text, AppleScript and zsh-specific syntax may lead to incomplete results or missed findings. False positives and negatives are possible. Never use the verdict to authorize automatic execution.
+
+The checks for commands, inline code, process substitution and uploads have these limits:
+
+- Words written after a redirect inside a command are not read as its arguments, except to recognize a port check.
+- The name check reads tokens, not syntax. A name inside a string or a comment can count, and a name that the code splits or builds is not caught.
+- The name check, like the link, runs only when Yopo recognizes every option written before the code or, for a pipe, every option the interpreter is given.
+- The list holds some names with their module, such as `subprocess.run`. Such a name is not matched when the code imports it on its own and calls it without the module.
+- Only static code is read. For `python`, `perl`, `ruby`, `node` and `php`, only the first code argument is read. A download placed in code attached to its option without a space is not linked to the interpreter. A download in a later code argument is not linked to the interpreter either. For `osascript`, code attached to `-e` is not read.
+- A here-document or a here-string given to an interpreter is not read, and a download inside one is not linked to the interpreter.
+- Shell text in inline code is read only from plain text: one quoted string as the call's first argument, or what backticks delimit in Perl, Ruby and PHP, `qx(…)` or `qx{…}` in Perl, or `%x(…)` in Ruby. Concatenation, interpolation or a backslash escape leaves it unread. A list in brackets is not read. Of several arguments in parentheses, only the first is read. In a Perl or Ruby call without parentheses that passes a comma list, none is read.
+- Backticks inside Perl, Ruby or PHP code are read as a command even in prose, such as a comment. An unpaired backtick can hide a later command.
+- In Perl and Ruby, a call without parentheses counts a decoder as inside only when the decoder's name starts the argument. Otherwise the decoder counts as beside it.
+- Code in a `$'…'` string is not read.
+- A process substitution fed through a redirect is not treated as code that runs.
+- AppleScript whose `dscl . -authonly` command takes a part known only at run time does not reach the **Password check** finding.
+- Only `curl` and `wget` uploads are reported. One is a **High risk** upload of a store only when the command names a credential, browser or wallet store as its data, or when a command such as `cat` that reads one, or `security` reading the Keychain, is piped directly into it. Through an encoder or a redirect it is reported as an ordinary upload.
+- Text nested beyond the limits below, or beyond the 32 derived layers, is not read, and coverage is then **Partial**.
 
 The engine accepts up to 256 KiB of UTF-8 text after macOS supplies the input, three nested levels and 256 KiB of cumulative expansion. The Rust version coexists with the TypeScript CLI. To remove the local build, run `cargo clean` in this directory.
 

