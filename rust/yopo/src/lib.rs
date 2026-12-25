@@ -879,10 +879,23 @@ pub(crate) struct Stage<'t> {
     /// The text that `xargs` replaces with what it reads, when `-I` or `-J`
     /// sets one. Without one, `xargs` appends what it reads after `words`.
     placeholder: Option<Placeholder>,
+    /// Whether `xargs` splits what it reads only at NUL bytes, as `-0` asks.
+    null: bool,
     /// How many of `words` are written before any redirect. All of them when
     /// the name is itself written after one: the command then reads as it does
     /// written first.
     pub(crate) own: usize,
+}
+/// The letters of a cluster of options of `xargs`, up to the first one that
+/// takes a value, as `getopt` reads it.
+fn xargs_flags(option: &str) -> &str {
+    let letters = option
+        .strip_prefix('-')
+        .filter(|letters| !letters.starts_with('-'))
+        .unwrap_or_default();
+    letters
+        .find(|c| "EIJLnPRSs".contains(c))
+        .map_or(letters, |at| &letters[..at])
 }
 /// The replacement text that an option of `xargs` sets: the `{}` of `-I{}`,
 /// `-I {}` or `-0I {}`. `next` is the word after the option.
@@ -973,6 +986,73 @@ fn argument_target(stage: &Stage<'_>, s: &str) -> Option<Target> {
         .then_some(Target::Interpreter),
         Sink::Eval | Sink::Source => None,
     }
+}
+/// The code that the shell `stage` is given when the `xargs` in front of it
+/// reads `text`, where `argument_target` says that the shell takes its code
+/// from what `xargs` reads. `None` when Yopo cannot tell what `xargs` makes of
+/// the text: it reads quotes and backslashes, which Yopo does not follow.
+fn handed_code(stage: &Stage<'_>, s: &str, text: &str) -> Option<String> {
+    let words: Vec<_> = stage
+        .words
+        .iter()
+        .map(|word| &s[word.byte_range()])
+        .map(|word| literal(word).unwrap_or(word))
+        .collect();
+    // With `-I`, the placeholder stands for a line of the text.
+    let lines = stage.placeholder.as_ref().is_some_and(|p| !p.whole);
+    // What `xargs` hands on first: all of the text, its line or its first word.
+    let item = if stage.null {
+        text
+    } else if text.contains(['\'', '"', '\\']) {
+        return None;
+    } else if lines {
+        Some(text.trim()).filter(|line| !line.contains('\n'))?
+    } else {
+        text.split_whitespace().next()?
+    };
+    Some(match (shell_code(&words)?, &stage.placeholder) {
+        (Some(code), Some(placeholder)) if !placeholder.whole => {
+            code.replace(&placeholder.text, item)
+        }
+        _ => item.to_owned(),
+    })
+}
+/// The process substitutions that redirects set as the standard input of the
+/// shell `n`, where the shell reads its program there.
+fn program_substitutions<'t>(n: Node<'t>, s: &str) -> Vec<Node<'t>> {
+    let linked = |redirect: Node<'t>| {
+        redirect
+            .child_by_field_name("destination")
+            .filter(|target| target.kind() == "process_substitution")
+            .filter(|target| fed_by_redirect(redirect, *target, s) == Some(Target::Shell))
+    };
+    // A redirect written before the name is part of the command.
+    let mut cursor = n.walk();
+    let mut found: Vec<_> = n
+        .children(&mut cursor)
+        .filter(|part| part.kind() == "file_redirect")
+        .filter_map(linked)
+        .collect();
+    // One written after it hangs on a statement around the command.
+    let mut stage = n;
+    while let Some(parent) = stage.parent() {
+        match parent.kind() {
+            "redirected_statement" => {
+                let mut cursor = parent.walk();
+                found.extend(
+                    parent
+                        .children_by_field_name("redirect", &mut cursor)
+                        .filter(|redirect| redirect.kind() == "file_redirect")
+                        .filter(|redirect| owner(*redirect).is_some_and(|c| c.id() == n.id()))
+                        .filter_map(linked),
+                );
+            }
+            "pipeline" | "negated_command" => (),
+            _ => break,
+        }
+        stage = parent;
+    }
+    found
 }
 /// The words that say where an interpreter's program comes from. `own` counts
 /// those written before any redirect. A word after a redirect can leave that
@@ -1083,7 +1163,7 @@ fn staged<'t>(command: Node<'t>, source: &str, any_shell: bool) -> Option<Stage<
     let name = |word: &Node| normalized_name(&source[word.byte_range()]);
     // The command is the word `at`. The words that the grammar hung on a
     // redirect start where the command's node ends.
-    let stage = |name: String, at: usize, reads_pipe: bool, placeholder: Option<Placeholder>| {
+    let stage = |name: String, at: usize| {
         let before = |word: &&Node<'_>| word.start_byte() < command.end_byte();
         let rest = &words[at + 1..];
         Stage {
@@ -1094,13 +1174,14 @@ fn staged<'t>(command: Node<'t>, source: &str, any_shell: bool) -> Option<Stage<
                 rest.len()
             },
             words: rest.to_vec(),
-            reads_pipe,
-            placeholder,
+            reads_pipe: false,
+            placeholder: None,
+            null: false,
         }
     };
     let mut current = name(&words[0])?;
     if !wrapper(&current) {
-        return Some(stage(current, 0, false, None));
+        return Some(stage(current, 0));
     }
     // An option may take a value (`sudo -u root sh`), so which word the wrapper
     // runs is not always knowable. Any shell after a wrapper counts as the
@@ -1114,10 +1195,11 @@ fn staged<'t>(command: Node<'t>, source: &str, any_shell: bool) -> Option<Stage<
             .iter()
             .position(|word| name(word).is_some_and(|n| shell(&n)))
     {
-        return Some(stage(name(&words[at])?, at, false, None));
+        return Some(stage(name(&words[at])?, at));
     }
     let mut reads_pipe = current == "xargs";
     let mut placeholder = None;
+    let mut null = false;
     // The words the wrapper takes before the command it runs.
     let mut operands = wrapper_operands(&current);
     let mut at = 1;
@@ -1130,13 +1212,19 @@ fn staged<'t>(command: Node<'t>, source: &str, any_shell: bool) -> Option<Stage<
         if current == "xargs" && skipped > 0 {
             let next = words.get(at + 1).map(|next| &source[next.byte_range()]);
             placeholder = xargs_placeholder(text, next).or(placeholder);
+            null |= xargs_flags(text).contains('0');
         }
         if skipped == 0 && operands > 0 {
             operands -= 1;
         } else if skipped == 0 {
             current = name(word)?;
             if !wrapper(&current) {
-                return Some(stage(current, at, reads_pipe, placeholder));
+                return Some(Stage {
+                    reads_pipe,
+                    placeholder,
+                    null,
+                    ..stage(current, at)
+                });
             }
             reads_pipe |= current == "xargs";
             operands = wrapper_operands(&current);
@@ -1931,7 +2019,23 @@ impl Scan {
                 }
             }
             v if shell(v) => {
-                if let Some(i) = args.iter().position(|a| *a == "-c") {
+                let decoded = |stage: Node<'_>| layer.decoded_stage == Some(stage.id());
+                // Behind `xargs`, the stage before can print what the shell
+                // takes as its code.
+                let handed = n
+                    .prev_named_sibling()
+                    .filter(|_| xargs && n.parent().is_some_and(|p| p.kind() == "pipeline"))
+                    .zip(unwrapped_stage(n, s))
+                    .filter(|(_, stage)| {
+                        stage.reads_pipe && argument_target(stage, s) == Some(Target::Shell)
+                    });
+                let built = handed.is_some_and(|(prev, stage)| {
+                    self.shell_input(prev, s, (line, depth), decoded(prev), Some(&stage))
+                });
+                if built {
+                    // The written code is part of what was read.
+                    self.report.partial(line);
+                } else if let Some(i) = args.iter().position(|a| *a == "-c") {
                     if i != 0 || args.len() != 2 {
                         self.report.partial(line);
                     }
@@ -1949,46 +2053,43 @@ impl Scan {
                         ) => {}
                         _ => self.report.partial(line),
                     }
-                } else if let Some(prev) = n
-                    .prev_named_sibling()
-                    .filter(|_| !xargs && n.parent().is_some_and(|p| p.kind() == "pipeline"))
-                {
-                    let (source, piped) = unwrapped(prev, s).unwrap_or_default();
-                    if !matches!(source.as_str(), "curl" | "wget") {
-                        // An `echo` that redirects only its errors or its input
-                        // still prints to the pipe. The grammar wraps such a
-                        // redirect around the stages before the `echo` too.
-                        let (source, piped) = Some(prev)
-                            .filter(|p| rules::keeps_output(*p, s, self.deadline))
-                            .and_then(|p| p.child_by_field_name("body"))
-                            .and_then(|body| match body.kind() {
-                                "pipeline" => last_stage(body),
-                                _ => Some(body),
-                            })
-                            .and_then(|body| unwrapped(body, s))
-                            .unwrap_or((source, piped));
-                        self.report.add(
-                            line,
-                            10,
-                            "pipe-shell",
-                            "A shell receives the output of another command as input.",
-                        );
-                        if layer.decoded_stage == Some(prev.id()) {
-                            // The decoder stage already analyzed its literal input.
-                        } else if source == "echo"
-                            && let [only] = piped.as_slice()
-                            && let Some(inner) = literal(text(*only))
-                        {
-                            self.nested(line, "Piped shell input", inner, depth);
-                        } else {
-                            self.report.partial(line);
+                } else {
+                    let prev = n
+                        .prev_named_sibling()
+                        .filter(|_| !xargs && n.parent().is_some_and(|p| p.kind() == "pipeline"));
+                    // A substitution set as standard input is read as the
+                    // stage before a pipe is.
+                    let substitutions = if xargs {
+                        Vec::new()
+                    } else {
+                        program_substitutions(n, s)
+                    };
+                    if let Some(prev) = prev {
+                        self.shell_input(prev, s, (line, depth), decoded(prev), None);
+                    }
+                    for substitution in &substitutions {
+                        // The output of one statement, or of the last stage of
+                        // one pipeline. Several statements all print there.
+                        let only = Some(*substitution)
+                            .filter(|inner| inner.named_child_count() == 1)
+                            .and_then(|inner| inner.named_child(0))
+                            .and_then(|inner| match inner.kind() {
+                                "pipeline" => last_stage(inner),
+                                _ => Some(inner),
+                            });
+                        match only {
+                            Some(prev) => {
+                                self.shell_input(prev, s, (line, depth), decoded(prev), None);
+                            }
+                            None => {
+                                self.pipe_shell(line);
+                                self.report.partial(line);
+                            }
                         }
                     }
-                    if !args.is_empty() {
+                    if prev.is_none() && substitutions.is_empty() || !args.is_empty() {
                         self.report.partial(line);
                     }
-                } else {
-                    self.report.partial(line);
                 }
             }
             "eval" => {
@@ -2042,6 +2143,67 @@ impl Scan {
                 self.report.partial(line);
             }
         }
+    }
+
+    fn pipe_shell(&mut self, line: usize) {
+        self.report.add(
+            line,
+            10,
+            "pipe-shell",
+            "A shell receives the output of another command as input.",
+        );
+    }
+
+    /// Report that a shell runs what the stage `prev` prints, and read that
+    /// text when `prev` is an `echo` of one static word. `at` is the shell's
+    /// line and depth. `decoded` says that a decoder stage has read its own
+    /// input already. `handed` is the shell's stage when `xargs` hands it the
+    /// text as its code. Returns whether code that `xargs` builds was read. A
+    /// download is left to its own finding.
+    fn shell_input(
+        &mut self,
+        prev: Node<'_>,
+        s: &str,
+        at: (usize, usize),
+        decoded: bool,
+        handed: Option<&Stage<'_>>,
+    ) -> bool {
+        let (line, depth) = at;
+        let (source, piped) = unwrapped(prev, s).unwrap_or_default();
+        if matches!(source.as_str(), "curl" | "wget") {
+            return false;
+        }
+        // An `echo` that redirects only its errors or its input still prints to
+        // the pipe. The grammar wraps such a redirect around the stages before
+        // the `echo` too.
+        let (source, piped) = Some(prev)
+            .filter(|p| rules::keeps_output(*p, s, self.deadline))
+            .and_then(|p| p.child_by_field_name("body"))
+            .and_then(|body| match body.kind() {
+                "pipeline" => last_stage(body),
+                _ => Some(body),
+            })
+            .and_then(|body| unwrapped(body, s))
+            .unwrap_or((source, piped));
+        self.pipe_shell(line);
+        let printed = match piped.as_slice() {
+            [only] if source == "echo" => literal(&s[only.byte_range()]),
+            _ => None,
+        };
+        match (printed, handed) {
+            // The decoder stage already analyzed its literal input.
+            _ if decoded => (),
+            (Some(inner), None) => self.nested(line, "Piped shell input", inner, depth),
+            (Some(inner), Some(stage)) => {
+                if let Some(code) = handed_code(stage, s, inner) {
+                    self.nested(line, "Text passed to the shell", &code, depth);
+                    return true;
+                }
+                self.report.partial(line);
+            }
+            (None, _) => self.report.partial(line),
+        }
+        false
     }
 
     /// Analyze a nested layer for its findings only. The installer preview does
