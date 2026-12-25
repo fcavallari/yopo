@@ -241,10 +241,7 @@ impl Command<'_> {
             return None;
         }
         // Behind `xargs`, the command takes the stage before as arguments.
-        if matches!(
-            super::unwrapped_stage(self.node, self.source),
-            Some((_, _, true))
-        ) {
+        if super::unwrapped_stage(self.node, self.source).is_some_and(|stage| stage.reads_pipe) {
             return None;
         }
         let prev = self
