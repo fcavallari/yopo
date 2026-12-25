@@ -390,7 +390,7 @@ fn line_break(gap: &str) -> bool {
 /// before such a break, in order. `None` when the deadline passes.
 fn joined_lines(root: Node<'_>, s: &str, deadline: Instant) -> Option<Vec<usize>> {
     let mut ends = Vec::new();
-    gaps(root, s, deadline, |last, _, gap| {
+    gaps(root, s, deadline, false, |last, _, gap| {
         // A `;` after the word that closes a here-document would keep it open,
         // so that break is left as the grammar read it.
         if last.kind() != "heredoc_redirect" && line_break(gap) {
@@ -409,11 +409,12 @@ fn joined_lines(root: Node<'_>, s: &str, deadline: Instant) -> Option<Vec<usize>
 const ESCAPED_RETURN: &str = "\\\r\n";
 
 /// Where a line starts after an `ESCAPED_RETURN` that the grammar read as a
-/// space between two parts of a statement, in order. `None` when the deadline
-/// passes.
+/// space between two parts of a statement, in order. The words after a redirect
+/// count as parts: the grammar hangs them on the redirect. `None` when the
+/// deadline passes.
 fn escaped_returns(root: Node<'_>, s: &str, deadline: Instant) -> Option<Vec<usize>> {
     let mut starts = Vec::new();
-    gaps(root, s, deadline, |_, from, gap| {
+    gaps(root, s, deadline, true, |_, from, gap| {
         let found = gap.match_indices(ESCAPED_RETURN);
         starts.extend(found.map(|(at, _)| from + at + ESCAPED_RETURN.len()));
     })?;
@@ -447,11 +448,13 @@ fn line_end(s: &str, from: usize) -> usize {
 
 /// Calls `each` for the space between two parts of a statement that spans
 /// lines: with the part before it that is not a comment, where the space
-/// starts, and its text. `None` when the deadline passes.
+/// starts, and its text. With `redirects`, the parts of a redirect are visited
+/// as well. `None` when the deadline passes.
 fn gaps<'t>(
     root: Node<'t>,
     s: &str,
     deadline: Instant,
+    redirects: bool,
     mut each: impl FnMut(Node<'t>, usize, &str),
 ) -> Option<()> {
     let mut cursor = root.walk();
@@ -465,10 +468,13 @@ fn gaps<'t>(
         // A declaration (`export`, `declare`, `typeset`, `local`, `readonly`)
         // and `unset` take words as a command does.
         if lines
-            && matches!(
-                n.kind(),
-                "command" | "declaration_command" | "unset_command" | "redirected_statement"
-            )
+            && match n.kind() {
+                "command" | "declaration_command" | "unset_command" | "redirected_statement" => {
+                    true
+                }
+                "file_redirect" => redirects,
+                _ => false,
+            }
         {
             // The last part that is not a comment, and where the part before
             // the current one ends.

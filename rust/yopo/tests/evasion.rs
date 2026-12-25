@@ -543,6 +543,20 @@ fn a_line_after_an_escaped_carriage_return_is_read_as_a_command() {
             "echo hi \\\r\nsecurity \\\ndump-keychain",
             "keychain-access",
         ),
+        // The grammar hangs the words after a redirect on the redirect.
+        (
+            "echo hi 2>/dev/null \\\r\nsecurity dump-keychain",
+            "keychain-access",
+        ),
+        (
+            "echo hi 2>/dev/null there \\\r\nsecurity dump-keychain",
+            "keychain-access",
+        ),
+        (
+            "ls | sort | cat 2>/dev/null \\\r\nsecurity dump-keychain",
+            "keychain-access",
+        ),
+        ("echo hi > \\\r\nsecurity dump-keychain", "keychain-access"),
     ] {
         let report = check(sample);
         assert_eq!(report.code(), 11, "{sample:?}: {report:?}");
