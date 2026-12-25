@@ -805,10 +805,86 @@ pub(crate) struct Stage<'t> {
     /// the words it reads to its command as arguments, so that command does not
     /// read the stage before as its program.
     pub(crate) reads_pipe: bool,
+    /// The text that `xargs` replaces with what it reads, when `-I` or `-J`
+    /// sets one. Without one, `xargs` appends what it reads after `words`.
+    placeholder: Option<String>,
     /// How many of `words` are written before any redirect. All of them when
     /// the name is itself written after one: the command then reads as it does
     /// written first.
     pub(crate) own: usize,
+}
+/// The replacement text that an option of `xargs` sets: the `{}` of `-I{}`,
+/// `-I {}` or `-0I {}`. `next` is the word after the option.
+fn xargs_placeholder(option: &str, next: Option<&str>) -> Option<String> {
+    let letters = option.strip_prefix('-').filter(|l| !l.starts_with('-'))?;
+    // The first letter that takes a value ends the cluster, as `getopt` reads it.
+    let (at, letter) = letters
+        .char_indices()
+        .find(|(_, c)| "EIJLnPRSs".contains(*c))?;
+    if !matches!(letter, 'I' | 'J') {
+        return None;
+    }
+    let attached = &letters[at + 1..];
+    let value = if attached.is_empty() { next? } else { attached };
+    Some(literal(value).unwrap_or(value).to_owned()).filter(|value| !value.is_empty())
+}
+/// The word that a shell given `words` reads as its code, if any is written:
+/// the first word that is not an option, once `-c` stands among the options,
+/// alone or in a cluster such as `-ec`. A shell reads options after `-c` too,
+/// as in `sh -c -e code`. The outer value is `None` when no `-c` stands before
+/// the first word that is not an option.
+fn shell_code<'a>(words: &[&'a str]) -> Option<Option<&'a str>> {
+    let mut coded = false;
+    let mut words = words.iter().copied();
+    while let Some(word) = words.next() {
+        match word {
+            // These take a name.
+            "-o" | "+o" | "-O" | "+O" => {
+                words.next();
+            }
+            "-" | "--" => return coded.then(|| words.next()),
+            _ if word.starts_with("--") => (),
+            _ if word.starts_with('-') => coded |= word.contains('c'),
+            _ if word.starts_with('+') => (),
+            _ => return coded.then_some(Some(word)),
+        }
+    }
+    coded.then_some(None)
+}
+/// The kind of sink that runs what `xargs` hands `stage` as an argument, if
+/// that argument is its code: `sh -c` with nothing after it, which takes the
+/// first word that `xargs` appends, or code that holds the placeholder.
+fn argument_target(stage: &Stage<'_>, s: &str) -> Option<Target> {
+    let words: Vec<_> = stage
+        .words
+        .iter()
+        .map(|word| &s[word.byte_range()])
+        .map(|word| literal(word).unwrap_or(word))
+        .collect();
+    let placed = |code: &str| {
+        stage
+            .placeholder
+            .as_deref()
+            .is_some_and(|placeholder| code.contains(placeholder))
+    };
+    // With a placeholder set, `xargs` appends nothing.
+    let appends = stage.placeholder.is_none();
+    match sinks::sink(&stage.name)? {
+        Sink::Shell => shell_code(&words)?
+            .map_or(appends, placed)
+            .then_some(Target::Shell),
+        Sink::Interpreter(lang) => match sinks::code_word(lang, &words) {
+            Some((at, from)) => placed(&words[at][from..]),
+            // Whether one more word would be the code.
+            None => {
+                let mut more = words.clone();
+                more.push("x");
+                appends && sinks::code_word(lang, &more) == Some((words.len(), 0))
+            }
+        }
+        .then_some(Target::Interpreter),
+        Sink::Eval | Sink::Source => None,
+    }
 }
 /// The words that say where an interpreter's program comes from. `own` counts
 /// those written before any redirect. An option after a redirect that Yopo does
@@ -844,6 +920,16 @@ fn stdin_target(stage: &Stage<'_>, s: &str) -> (Option<Target>, bool) {
         _ => (None, false),
     }
 }
+/// The kind of sink that runs what `stage` is fed on standard input: read by
+/// the command itself, or by `xargs` in front of it. The second value is as
+/// for `stdin_target`.
+fn fed_target(stage: &Stage<'_>, s: &str) -> (Option<Target>, bool) {
+    if stage.reads_pipe {
+        (argument_target(stage, s), false)
+    } else {
+        stdin_target(stage, s)
+    }
+}
 /// The kind of sink that reads the process substitution `target` as its
 /// program, when the redirect `n` sets `target` as standard input: the `bash`
 /// in `bash < <(…)`, which reads what `… | bash` does.
@@ -866,8 +952,7 @@ fn fed_by_redirect(n: Node<'_>, target: Node<'_>, s: &str) -> Option<Target> {
         Some(command) if command.kind() == "command" => command,
         _ => owner(n)?,
     };
-    let stage = unwrapped_stage(command, s).filter(|stage| !stage.reads_pipe)?;
-    stdin_target(&stage, s).0
+    fed_target(&unwrapped_stage(command, s)?, s).0
 }
 /// As `unwrapped`, with what a reader of the stage needs to know about it.
 fn unwrapped_stage<'t>(command: Node<'t>, source: &str) -> Option<Stage<'t>> {
@@ -879,7 +964,7 @@ fn unwrapped_stage<'t>(command: Node<'t>, source: &str) -> Option<Stage<'t>> {
     let name = |word: &Node| normalized_name(&source[word.byte_range()]);
     // The command is the word `at`. The words that the grammar hung on a
     // redirect start where the command's node ends.
-    let stage = |name: String, at: usize, reads_pipe: bool| {
+    let stage = |name: String, at: usize, reads_pipe: bool, placeholder: Option<String>| {
         let before = |word: &&Node<'_>| word.start_byte() < command.end_byte();
         let rest = &words[at + 1..];
         Stage {
@@ -891,11 +976,12 @@ fn unwrapped_stage<'t>(command: Node<'t>, source: &str) -> Option<Stage<'t>> {
             },
             words: rest.to_vec(),
             reads_pipe,
+            placeholder,
         }
     };
     let mut current = name(&words[0])?;
     if !wrapper(&current) {
-        return Some(stage(current, 0, false));
+        return Some(stage(current, 0, false, None));
     }
     // An option may take a value (`sudo -u root sh`), so which word the wrapper
     // runs is not always knowable. Any shell after a wrapper counts as the
@@ -908,23 +994,29 @@ fn unwrapped_stage<'t>(command: Node<'t>, source: &str) -> Option<Stage<'t>> {
             .iter()
             .position(|word| name(word).is_some_and(|n| shell(&n)))
     {
-        return Some(stage(name(&words[at])?, at, false));
+        return Some(stage(name(&words[at])?, at, false, None));
     }
     let mut reads_pipe = current == "xargs";
+    let mut placeholder = None;
     // The words the wrapper takes before the command it runs.
     let mut operands = wrapper_operands(&current);
     let mut at = 1;
     while let Some(word) = words.get(at) {
-        let skipped = wrapper_setting(&current, &source[word.byte_range()]);
+        let text = &source[word.byte_range()];
+        let skipped = wrapper_setting(&current, text);
         if skipped == usize::MAX {
             return None;
+        }
+        if current == "xargs" && skipped > 0 {
+            let next = words.get(at + 1).map(|next| &source[next.byte_range()]);
+            placeholder = xargs_placeholder(text, next).or(placeholder);
         }
         if skipped == 0 && operands > 0 {
             operands -= 1;
         } else if skipped == 0 {
             current = name(word)?;
             if !wrapper(&current) {
-                return Some(stage(current, at, reads_pipe));
+                return Some(stage(current, at, reads_pipe, placeholder));
             }
             reads_pipe |= current == "xargs";
             operands = wrapper_operands(&current);
@@ -1302,11 +1394,8 @@ impl Scan {
         // The next stage's name, when it runs what this command prints.
         let mut destination = None;
         // Behind `xargs`, the next stage takes this output as arguments.
-        if let Some(stage) = next
-            .and_then(|x| unwrapped_stage(x, s))
-            .filter(|stage| !stage.reads_pipe)
-        {
-            let (target, open) = stdin_target(&stage, s);
+        if let Some(stage) = next.and_then(|x| unwrapped_stage(x, s)) {
+            let (target, open) = fed_target(&stage, s);
             if open {
                 self.report.partial(line);
             }

