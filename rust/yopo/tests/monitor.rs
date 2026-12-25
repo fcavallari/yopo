@@ -99,6 +99,9 @@ fn prose_that_starts_with_a_wrapper_name_stays_silent() {
         "caffeinate keeps the Mac awake",
         "xargs builds command lines",
         "nohup keeps a job running",
+        "builtin commands are listed below",
+        "noglob turns off filename generation",
+        "nocorrect is a zsh word",
     ] {
         assert_eq!(monitor_classify(input.as_bytes()), 0, "{input}");
     }
@@ -115,6 +118,9 @@ fn a_wrapper_name_alone_selects_the_shell() {
         ("arch -x86_64 security dump-keychain", 2),
         ("xargs security dump-keychain", 2),
         ("nohup security dump-keychain", 2),
+        ("noglob security dump-keychain", 2),
+        ("nocorrect security dump-keychain", 2),
+        ("builtin eval security dump-keychain", 2),
         ("timeout 5 pbpaste", 1),
         ("timeout 5 security dump-keychain\nthen restart", 2),
     ] {

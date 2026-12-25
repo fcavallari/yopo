@@ -534,7 +534,13 @@ fn shell(name: &str) -> bool {
 }
 /// Commands that run the command named after them.
 fn wrapper(name: &str) -> bool {
-    matches!(name, "sudo" | "env" | "command" | "exec" | "nohup") || sets_run(name)
+    matches!(name, "sudo" | "env" | "command" | "exec" | "nohup") || prefix(name) || sets_run(name)
+}
+/// The shell's own words in front of a command: zsh's `noglob` and `nocorrect`,
+/// and `builtin`, which runs a command that the shell has built in. They take
+/// no options, so the word after one is the command.
+fn prefix(name: &str) -> bool {
+    matches!(name, "noglob" | "nocorrect" | "builtin")
 }
 /// Wrappers that also set how the command runs: a time limit, a priority, an
 /// architecture, whether the Mac may sleep, or arguments read from standard
@@ -838,8 +844,9 @@ fn unwrapped_stage<'t>(command: Node<'t>, source: &str) -> Option<Stage<'t>> {
     // runs is not always knowable. Any shell after a wrapper counts as the
     // command: that can only raise a verdict. A wrapper that sets how the
     // command runs is read word by word instead, so `timeout 5 grep bash` stays
-    // a `grep`.
+    // a `grep`. So is one of the shell's own prefixes, which takes no options.
     if !sets_run(&current)
+        && !prefix(&current)
         && let Some(at) = words
             .iter()
             .position(|word| name(word).is_some_and(|n| shell(&n)))
