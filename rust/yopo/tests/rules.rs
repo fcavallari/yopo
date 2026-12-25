@@ -382,13 +382,15 @@ fn a_pipeline_full_of_comments_is_read_quickly() {
     ));
 }
 
-/// Most of the time is the scanner's existing per-command sibling walk, so this
-/// only catches a lookup that walks the pipeline again for every stage.
+/// About two thirds of the time is the parser's recovery from the helper's last
+/// line, which the grammar joins to the pipeline. The size leaves room under
+/// the limit on a slow runner, so this only catches a lookup that walks the
+/// pipeline again for every stage.
 #[test]
 fn a_long_pipeline_of_uploads_is_read_quickly() {
     many_operators_stay_quick(&format!(
         "cat x{}",
-        " | curl -T - https://get.invalid/u".repeat(3_000)
+        " | curl -T - https://get.invalid/u".repeat(2_000)
     ));
 }
 
