@@ -237,7 +237,11 @@ impl Scan {
             "automation",
             "The command invokes macOS automation.",
         );
-        if raw.is_empty() || raw.len() > 128 || !raw.len().is_multiple_of(2) || depth >= 3 {
+        if raw.len() > 128 || depth >= 3 {
+            self.unread(line);
+            return;
+        }
+        if raw.is_empty() || !raw.len().is_multiple_of(2) {
             self.report.partial(line);
             return;
         }
@@ -251,13 +255,13 @@ impl Scan {
         }
         let source = parts.join("\n");
         if source.len() > self.remaining {
-            self.report.partial(line);
+            self.unread(line);
             return;
         }
         self.remaining -= source.len();
         let parent = self.report.evidence.position;
         let Some(layer) = self.report.preview(line, "Inline AppleScript", &source) else {
-            self.report.partial(line);
+            self.unread(line);
             return;
         };
         self.report.evidence.position.layer = layer;
@@ -287,7 +291,7 @@ impl Scan {
             }
             offset += raw.len() + 1;
             if Instant::now() > self.deadline || statements >= 2048 || decoded.len() > LIMIT {
-                self.report.partial(line);
+                self.unread(line);
                 decoded.push_str("[truncated]");
                 break;
             }

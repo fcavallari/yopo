@@ -315,6 +315,7 @@ pub(crate) fn analyze_local(input: &str, input_kind: Input) -> Report {
         commands: 0,
         shadowed: false,
         own_shell: true,
+        unread: false,
     };
     scan.report.evidence.position.row = 1;
     if matches!(input_kind, Input::AppleScript) {
@@ -347,6 +348,10 @@ struct Scan {
     /// of a shell that runs as its own process. Text from any other origin,
     /// such as `eval`, can run inside a substitution that its tree lacks.
     own_shell: bool,
+    /// Whether some of the text was not read at all: refused for its size, its
+    /// depth, a limit or the deadline, or not parsed. Text that was read and is
+    /// unclear does not set this.
+    unread: bool,
 }
 
 #[derive(Default)]
@@ -423,27 +428,27 @@ fn escaped_returns(root: Node<'_>, s: &str, deadline: Instant) -> Option<Vec<usi
     Some(starts)
 }
 
-/// Where the line that starts at `from` ends, as a shell reads lines from a
-/// file: at the first line feed that no backslash escapes, or before the
-/// backslash of the next `ESCAPED_RETURN`.
-fn line_end(s: &str, from: usize) -> usize {
-    let bytes = s.as_bytes();
-    // Whether an odd number of backslashes ends at `to`: the last one escapes.
-    let escapes = |to: usize| {
-        let run = bytes[from..to].iter().rev().take_while(|b| **b == b'\\');
-        run.count() % 2 == 1
-    };
-    let mut at = from;
-    while let Some(feed) = s[at..].find('\n').map(|found| at + found) {
-        if escapes(feed) {
-            at = feed + 1;
-        } else if bytes[from..feed].last() == Some(&b'\r') && escapes(feed - 1) {
-            return feed - 2;
-        } else {
-            return feed;
-        }
+/// Where the first line of `text` ends, as a shell reads lines from a file: at
+/// the end of the statements that begin on it. A statement that is not finished
+/// at a line feed runs on, as it does inside quotes, after a `|` or inside a
+/// substitution, and what follows it on its last line belongs to the line too.
+/// `None` when the parser gives no tree, as it does when the deadline passes.
+fn first_line_end(text: &str, deadline: Instant) -> Option<usize> {
+    if !text.contains('\n') {
+        return Some(text.len());
     }
-    s.len()
+    let parsed = parse(text, deadline)?;
+    let root = parsed.tree.root_node();
+    let mut cursor = root.walk();
+    // Where the line ends so far, and the row it ends on.
+    let (mut end, mut row) = (0, 0);
+    for part in root.children(&mut cursor) {
+        if part.start_position().row > row {
+            break;
+        }
+        (end, row) = (parsed.place(part.end_byte()), part.end_position().row);
+    }
+    Some(end)
 }
 
 /// Calls `each` for the space between two parts of a statement that spans
@@ -1218,6 +1223,11 @@ pub fn listed(s: &str) -> bool {
 }
 
 impl Scan {
+    /// Record that text at `line` was not read.
+    fn unread(&mut self, line: usize) {
+        self.unread = true;
+        self.report.partial(line);
+    }
     fn nested(&mut self, line: usize, kind: &'static str, text: &str, depth: usize) {
         self.derived(line, kind, text, depth, false);
     }
@@ -1242,17 +1252,18 @@ impl Scan {
             self.layer(text, depth + 1, Some(line));
             self.report.evidence.position = parent;
         } else {
-            self.report.partial(line);
+            // No layer is left for it.
+            self.unread(line);
         }
         self.own_shell = outer;
     }
     fn layer(&mut self, s: &str, depth: usize, origin: Option<usize>) {
         let line = origin.unwrap_or(1);
-        if depth > 3
-            || (depth > 0 && s.len() > self.remaining)
-            || Instant::now() > self.deadline
-            || s.trim().is_empty()
-        {
+        if depth > 3 || (depth > 0 && s.len() > self.remaining) || Instant::now() > self.deadline {
+            self.unread(line);
+            return;
+        }
+        if s.trim().is_empty() {
             self.report.partial(line);
             return;
         }
@@ -1274,7 +1285,7 @@ impl Scan {
         }
         self.report.evidence.position.row = 1;
         let Some(parsed) = parse(s, self.deadline) else {
-            self.report.partial(line);
+            self.unread(line);
             return;
         };
         // The grammar misread this text, so its reading stays partial.
@@ -1288,7 +1299,7 @@ impl Scan {
         let root = parsed.tree.root_node();
         let before = self.commands;
         if root.has_error() {
-            self.report.partial(line);
+            self.unread(line);
         }
         let mut layer = Layer::default();
         let mut stack = vec![(root, 0)];
@@ -1300,13 +1311,13 @@ impl Scan {
             }
             let at = origin.unwrap_or(n.start_position().row + 1);
             if Instant::now() > self.deadline {
-                self.report.partial(at);
+                self.unread(at);
                 break;
             }
             // A node this deep is not read, and neither is what it holds. The
             // walk goes on with what comes after it.
             if d > 96 {
-                self.report.partial(at);
+                self.unread(at);
                 continue;
             }
             match n.kind() {
@@ -1396,20 +1407,31 @@ impl Scan {
     ) {
         let text = parsed.text.as_deref().unwrap_or(given);
         let Some(starts) = escaped_returns(parsed.tree.root_node(), text, self.deadline) else {
-            self.report.partial(origin.unwrap_or(1));
+            self.unread(origin.unwrap_or(1));
             return;
         };
+        let starts: Vec<_> = starts.into_iter().map(|at| parsed.place(at)).collect();
         // The row of `counted`, a place in `given`.
         let (mut row, mut counted) = (1, 0);
-        for start in starts.into_iter().map(|at| parsed.place(at)) {
+        for (nth, &start) in starts.iter().enumerate() {
             row += given[counted..start].matches('\n').count();
             counted = start;
             let at = origin.unwrap_or(row);
             if Instant::now() > self.deadline {
-                self.report.partial(at);
+                self.unread(at);
                 return;
             }
-            let end = line_end(given, start);
+            // A shell that reads a file ends the command at the next of these
+            // breaks, so the line is looked for only up to its backslash. That
+            // also keeps the work linear in the text.
+            let limit = starts
+                .get(nth + 1)
+                .map_or(given.len(), |next| next - ESCAPED_RETURN.len());
+            let Some(length) = first_line_end(&given[start..limit], self.deadline) else {
+                self.unread(at);
+                return;
+            };
+            let end = start + length;
             let line = given[start..end].trim();
             if line.is_empty() {
                 continue;
@@ -1423,12 +1445,21 @@ impl Scan {
                 commands: 0,
                 shadowed: self.shadowed,
                 own_shell: self.own_shell,
+                unread: false,
             };
             apart.layer(line, depth + 1, Some(at));
             // The words after a break are most often the options of the command
             // before it, which do not read as a command. That alone says
-            // nothing about the text.
+            // nothing about the text. A line that was refused or did not parse
+            // is another matter: it was not read.
             if apart.report.findings.iter().all(|f| f.id == "partial") {
+                if apart.unread {
+                    self.report.evidence.position.row = row;
+                    if depth == 0 {
+                        self.report.evidence.position.span = Some((start, end));
+                    }
+                    self.unread(at);
+                }
                 continue;
             }
             self.report.evidence.position.row = row;

@@ -407,7 +407,7 @@ impl Scan {
     /// coverage, because the language is not parsed.
     pub(super) fn inline(&mut self, lang: Lang, code: &str, line: usize, depth: usize) {
         let Some(tokens) = scan(lang, code, self.deadline) else {
-            self.report.partial(line);
+            self.unread(line);
             return;
         };
         if tokens.fetch && tokens.execute {
