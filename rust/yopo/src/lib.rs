@@ -313,6 +313,8 @@ pub(crate) fn analyze_local(input: &str, input_kind: Input) -> Report {
         remaining: LIMIT,
         deadline: Instant::now() + Duration::from_secs(2),
         commands: 0,
+        shadowed: false,
+        own_shell: true,
     };
     scan.report.evidence.position.row = 1;
     if matches!(input_kind, Input::AppleScript) {
@@ -337,6 +339,14 @@ struct Scan {
     remaining: usize,
     deadline: Instant,
     commands: usize,
+    /// Whether the text read so far defines a function or an alias with the
+    /// name of a command that a port check may use. Kept for every layer,
+    /// because `eval` defines names for the text after it.
+    shadowed: bool,
+    /// Whether the layer being read is the text as given, or the code argument
+    /// of a shell that runs as its own process. Text from any other origin,
+    /// such as `eval`, can run inside a substitution that its tree lacks.
+    own_shell: bool,
 }
 
 #[derive(Default)]
@@ -572,6 +582,19 @@ pub fn listed(s: &str) -> bool {
 
 impl Scan {
     fn nested(&mut self, line: usize, kind: &'static str, text: &str, depth: usize) {
+        self.derived(line, kind, text, depth, false);
+    }
+    /// Analyze `text` as a layer of its own. `own_shell` is the value of
+    /// `Scan::own_shell` while that layer is read.
+    fn derived(
+        &mut self,
+        line: usize,
+        kind: &'static str,
+        text: &str,
+        depth: usize,
+        own_shell: bool,
+    ) {
+        let outer = std::mem::replace(&mut self.own_shell, own_shell);
         let parent = self.report.evidence.position;
         if let Some(layer) = self.report.preview(line, kind, text) {
             self.report.evidence.position = report::Position {
@@ -584,6 +607,7 @@ impl Scan {
         } else {
             self.report.partial(line);
         }
+        self.own_shell = outer;
     }
     fn layer(&mut self, s: &str, depth: usize, origin: Option<usize>) {
         let line = origin.unwrap_or(1);
@@ -668,6 +692,12 @@ impl Scan {
                 // Every redirect is read, wherever it hangs.
                 "file_redirect" => {
                     self.redirect(n, s, at);
+                    self.report.partial(at);
+                }
+                "function_definition" => {
+                    if let Some(name) = n.child_by_field_name("name") {
+                        self.defines(&rules::path_text(&s[name.byte_range()]));
+                    }
                     self.report.partial(at);
                 }
                 _ => self.report.partial(at),
@@ -1136,11 +1166,12 @@ impl Scan {
                         self.report.partial(line);
                     }
                     match raw.get(i + 1) {
-                        Some(a) if literal(a).is_some() => self.nested(
+                        Some(a) if literal(a).is_some() => self.derived(
                             line,
                             "Text passed to the shell",
                             literal(a).unwrap(),
                             depth,
+                            true,
                         ),
                         // The nested curl is analyzed independently by the AST walk.
                         Some(

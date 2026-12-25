@@ -1,7 +1,7 @@
 //! Findings that need only a command's name and words, or a redirect's destination.
 
 use super::actions::upload_argument;
-use super::explain::{command_name, normalized_name};
+use super::explain::command_name;
 use super::{Scan, literal, unwrapped};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -155,10 +155,27 @@ fn literal_word(word: &str) -> bool {
         || (command_name(word).is_some() && !word.contains("<(") && !word.contains(">("))
 }
 
+/// Whether the shell's own command of this name reads no input and, given
+/// literal arguments, at most prints them. For `printf` that holds only with
+/// the format alone: a shell can evaluate the name after `-v`, or an argument
+/// that the format reads as a number, and that can run a command.
+fn only_prints(name: &str) -> bool {
+    matches!(name, "echo" | "printf" | ":" | "true")
+}
+
 /// Whether `n`, a redirect to or from a socket, only checks that a port
 /// answers: it opens the connection for nothing, or for a command that at most
-/// prints literal text, and no other stream leaves the statement.
-fn port_check(n: Node<'_>, s: &str) -> bool {
+/// prints literal text, and no other stream leaves the statement. `own_shell`
+/// is `Scan::own_shell` for the layer that holds `n`.
+fn port_check(n: Node<'_>, s: &str, own_shell: bool) -> bool {
+    // A redirect can also hang on a function, whose body it then feeds, or on
+    // a substitution, which takes what it reads.
+    if !n
+        .parent()
+        .is_some_and(|p| matches!(p.kind(), "command" | "redirected_statement"))
+    {
+        return false;
+    }
     let plain = n
         .child(0)
         .is_some_and(|operator| matches!(operator.kind(), "<" | ">"));
@@ -206,10 +223,26 @@ fn port_check(n: Node<'_>, s: &str) -> bool {
         }
     }
     let mut words = words.iter().map(|word| &s[word.byte_range()]);
-    words.next().is_none_or(|name| {
-        normalized_name(name)
-            .is_some_and(|name| matches!(name.as_str(), "echo" | "printf" | ":" | "true"))
-    }) && words.all(literal_word)
+    let Some(name) = words.next() else {
+        // With no command to take the input, a substitution takes it. One around
+        // an `eval` is not in the tree of the text that `eval` runs.
+        return own_shell
+            && !statement.parent().is_some_and(|p| {
+                matches!(p.kind(), "command_substitution" | "process_substitution")
+            });
+    };
+    // Only the bare name is the shell's own command. With a folder in front it
+    // names a program, which can read the socket.
+    let Some(name) = command_name(name).filter(|name| only_prints(name)) else {
+        return false;
+    };
+    let args: Vec<_> = words.collect();
+    let format_alone = match args.as_slice() {
+        [format] => !path_text(format).starts_with('-'),
+        [end, _] => path_text(end) == "--",
+        _ => false,
+    };
+    (name != "printf" || format_alone) && args.into_iter().all(literal_word)
 }
 
 /// Whether the word after this option names how the command proves who it is,
@@ -571,12 +604,21 @@ impl Scan {
         let path = path_text(&s[destination.byte_range()]);
         if socket_path(&path) {
             // A substitution in the path can send what it prints.
-            let check = !path.contains('`') && !path.contains("$(") && port_check(n, s);
+            let check = !self.shadowed
+                && !path.contains('`')
+                && !path.contains("$(")
+                && port_check(n, s, self.own_shell);
             self.reverse_shell(line, if check { 10 } else { 11 });
         }
         if output {
             self.write_destination(&path, line);
         }
+    }
+
+    /// Record that the text gives `name`, the name of a function or an alias, a
+    /// new meaning.
+    pub(super) fn defines(&mut self, name: &str) {
+        self.shadowed |= only_prints(name);
     }
 
     /// The grammar has no `<>`, so a connection opened both ways is read from
@@ -667,6 +709,13 @@ impl Scan {
             }
             "nc" | "netcat" | "ncat" if attaches_program(name, args) => {
                 self.reverse_shell(line, 11)
+            }
+            "alias" => {
+                for word in args {
+                    if let Some((name, _)) = path_text(word).split_once('=') {
+                        self.defines(name);
+                    }
+                }
             }
             "tccutil" if args.first() == Some(&"reset") => self.privacy_permissions(line),
             "tee" => {
