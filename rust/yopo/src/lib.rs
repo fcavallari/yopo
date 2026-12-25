@@ -758,6 +758,10 @@ fn hung_words<'t>(n: Node<'t>, s: &str) -> Vec<Node<'t>> {
     }
     words
 }
+/// The last stage of a pipeline, which prints what the pipeline prints.
+fn last_stage(pipeline: Node<'_>) -> Option<Node<'_>> {
+    pipeline.named_child(pipeline.named_child_count().checked_sub(1)?)
+}
 /// The command that takes `word`, when `word` is one that the grammar hung on
 /// the redirect `n`.
 fn taker<'t>(n: Node<'t>, word: Node<'_>, s: &str) -> Option<Node<'t>> {
@@ -776,7 +780,7 @@ fn taker<'t>(n: Node<'t>, word: Node<'_>, s: &str) -> Option<Node<'t>> {
         stage = match stage.kind() {
             "command" => return Some(stage),
             "redirected_statement" => stage.child_by_field_name("body")?,
-            "pipeline" => stage.named_child(stage.named_child_count().checked_sub(1)?)?,
+            "pipeline" => last_stage(stage)?,
             "negated_command" => stage.named_child(0)?,
             _ => return None,
         };
@@ -1612,10 +1616,15 @@ impl Scan {
                     let (source, piped) = unwrapped(prev, s).unwrap_or_default();
                     if !matches!(source.as_str(), "curl" | "wget") {
                         // An `echo` that redirects only its errors or its input
-                        // still prints to the pipe.
+                        // still prints to the pipe. The grammar wraps such a
+                        // redirect around the stages before the `echo` too.
                         let (source, piped) = Some(prev)
                             .filter(|p| rules::keeps_output(*p, s, self.deadline))
                             .and_then(|p| p.child_by_field_name("body"))
+                            .and_then(|body| match body.kind() {
+                                "pipeline" => last_stage(body),
+                                _ => Some(body),
+                            })
                             .and_then(|body| unwrapped(body, s))
                             .unwrap_or((source, piped));
                         self.report.add(

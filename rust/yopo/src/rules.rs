@@ -2,7 +2,7 @@
 
 use super::actions::upload_argument;
 use super::explain::command_name;
-use super::{Scan, Stage, literal, unwrapped_stage};
+use super::{Scan, Stage, last_stage, literal, unwrapped_stage};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -418,13 +418,20 @@ pub(crate) fn keeps_output(n: Node<'_>, s: &str, deadline: Instant) -> bool {
             })
 }
 
-/// The command that a pipeline stage runs.
-fn stage_command<'t>(mut stage: Node<'t>, s: &str) -> Option<Stage<'t>> {
+/// The command that a pipeline stage runs: the one whose output goes to the
+/// next stage.
+fn stage_command<'t>(stage: Node<'t>, s: &str, deadline: Instant) -> Option<Stage<'t>> {
+    let mut command = stage;
     // A redirect wraps the command it belongs to.
     if stage.kind() == "redirected_statement" {
-        stage = stage.child_by_field_name("body").unwrap_or(stage);
+        command = stage.child_by_field_name("body").unwrap_or(stage);
+        // In `a | b 2>/dev/null | c` the grammar wraps it around `a | b`. What
+        // `b` prints goes to `c` when the redirect leaves that output alone.
+        if command.kind() == "pipeline" {
+            command = last_stage(command).filter(|_| keeps_output(stage, s, deadline))?;
+        }
     }
-    Some(stage)
+    Some(command)
         .filter(|p| p.kind() == "command")
         .and_then(|command| unwrapped_stage(command, s))
 }
@@ -502,7 +509,7 @@ impl Feeds {
                 if child.kind() == "comment" {
                     continue;
                 }
-                let command = stage_command(child, s);
+                let command = stage_command(child, s, deadline);
                 // Behind `xargs`, a command takes the stage before as arguments.
                 let reads = !command.as_ref().is_some_and(|stage| stage.reads_pipe);
                 if let Some(Stage {
