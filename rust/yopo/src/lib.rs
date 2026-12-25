@@ -363,6 +363,152 @@ fn children(n: Node<'_>) -> impl Iterator<Item = Node<'_>> {
         .collect::<Vec<_>>()
         .into_iter()
 }
+/// How many times one layer is parsed again after a `;` is put where the
+/// grammar joined two lines. One pass finds every such place in the tree it is
+/// given, so a later pass is needed only when that changes how the rest reads.
+const LINE_REPAIRS: usize = 4;
+
+/// Whether the space between two parts of a statement holds a line break that
+/// no backslash escapes.
+fn line_break(gap: &str) -> bool {
+    let mut escaped = false;
+    for c in gap.chars() {
+        if c == '\n' && !escaped {
+            return true;
+        }
+        // The grammar lets a carriage return sit between the two.
+        escaped = c == '\\' || (escaped && c == '\r');
+    }
+    false
+}
+
+/// Where the grammar read a line break as a space. The shell ends a command at
+/// a line break that no backslash escapes. After a pipeline of three or more
+/// stages the grammar can read on instead: it takes the next lines as more
+/// arguments of the last stage, or as a redirect of the pipeline, until a
+/// redirect closes the statement. Each offset is the end of the last part
+/// before such a break, in order. `None` when the deadline passes.
+fn joined_lines(root: Node<'_>, s: &str, deadline: Instant) -> Option<Vec<usize>> {
+    let mut ends = Vec::new();
+    let mut cursor = root.walk();
+    loop {
+        if Instant::now() > deadline {
+            return None;
+        }
+        let n = cursor.node();
+        if matches!(n.kind(), "command" | "redirected_statement") {
+            // The last part that is not a comment, and where the part before
+            // the current one ends.
+            let (mut last, mut from) = (None::<Node<'_>>, n.start_byte());
+            let mut parts = n.walk();
+            for part in n.children(&mut parts) {
+                // A `;` after the word that closes a here-document would keep
+                // it open, so that break is left as the grammar read it.
+                if let Some(last) = last.filter(|last| last.kind() != "heredoc_redirect")
+                    && s.get(from..part.start_byte()).is_some_and(line_break)
+                {
+                    ends.push(last.end_byte());
+                }
+                from = part.end_byte();
+                if part.kind() != "comment" {
+                    last = Some(part);
+                }
+            }
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                ends.sort_unstable();
+                ends.dedup();
+                return Some(ends);
+            }
+        }
+    }
+}
+
+/// A layer as parsed. Where the grammar joined two lines, the text is parsed
+/// again with a `;` at the end of the first, which is how the shell reads it.
+struct Parsed {
+    tree: tree_sitter::Tree,
+    /// The text the tree was parsed from, when it is not the text as given.
+    text: Option<String>,
+    /// Where each added `;` is in `text`, in order.
+    inserted: Vec<usize>,
+    /// The first line that the grammar joined to the next, counted from one.
+    joined: Option<usize>,
+}
+
+impl Parsed {
+    /// A place in the parsed text, as a place in the text as given.
+    fn place(&self, at: usize) -> usize {
+        at - self.inserted.partition_point(|&before| before < at)
+    }
+}
+
+/// Parse a layer. `None` when the parser gives no tree, as it does when the
+/// deadline passes.
+fn parse(s: &str, deadline: Instant) -> Option<Parsed> {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&tree_sitter_bash::LANGUAGE.into())
+        .ok()?;
+    let mut tree_of = |text: &str| {
+        let mut expired = |_: &tree_sitter::ParseState| Instant::now() > deadline;
+        parser.parse_with_options(
+            &mut |i, _| &text.as_bytes()[i..],
+            None,
+            Some(ParseOptions::new().progress_callback(&mut expired)),
+        )
+    };
+    let mut parsed = Parsed {
+        tree: tree_of(s)?,
+        text: None,
+        inserted: Vec::new(),
+        joined: None,
+    };
+    if !s.contains('\n') {
+        return Some(parsed);
+    }
+    // Where the grammar joined lines, as places in the text as given.
+    let mut breaks = Vec::new();
+    for pass in 0..=LINE_REPAIRS {
+        let text = parsed.text.as_deref().unwrap_or(s);
+        // Past the deadline, the walk of the layer records partial coverage.
+        let Some(joined) = joined_lines(parsed.tree.root_node(), text, deadline) else {
+            break;
+        };
+        let Some(&first) = joined.first() else {
+            break;
+        };
+        parsed
+            .joined
+            .get_or_insert(1 + text[..first].matches('\n').count());
+        let known = breaks.len();
+        breaks.extend(joined.into_iter().map(|at| parsed.place(at)));
+        breaks.sort_unstable();
+        breaks.dedup();
+        // Give up when a pass finds nothing new. The tree stays as it is.
+        if pass == LINE_REPAIRS || breaks.len() == known {
+            break;
+        }
+        let mut repaired = String::with_capacity(s.len() + breaks.len());
+        parsed.inserted.clear();
+        let mut from = 0;
+        for &at in &breaks {
+            repaired.push_str(&s[from..at]);
+            parsed.inserted.push(repaired.len());
+            repaired.push(';');
+            from = at;
+        }
+        repaired.push_str(&s[from..]);
+        parsed.tree = tree_of(&repaired)?;
+        parsed.text = Some(repaired);
+    }
+    Some(parsed)
+}
+
 fn literal(s: &str) -> Option<&str> {
     if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') && !s[1..s.len() - 1].contains('\'')
     {
@@ -636,24 +782,19 @@ impl Scan {
             );
         }
         self.report.evidence.position.row = 1;
-        let mut parser = Parser::new();
-        if parser
-            .set_language(&tree_sitter_bash::LANGUAGE.into())
-            .is_err()
-        {
-            self.report.partial(line);
-            return;
-        }
-        let mut expired = |_: &tree_sitter::ParseState| Instant::now() > self.deadline;
-        let Some(tree) = parser.parse_with_options(
-            &mut |i, _| &s.as_bytes()[i..],
-            None,
-            Some(ParseOptions::new().progress_callback(&mut expired)),
-        ) else {
+        let Some(parsed) = parse(s, self.deadline) else {
             self.report.partial(line);
             return;
         };
-        let root = tree.root_node();
+        // The grammar misread this text, so its reading stays partial.
+        if let Some(row) = parsed.joined {
+            self.report.evidence.position.row = row;
+            self.report.partial(origin.unwrap_or(row));
+            self.report.evidence.position.row = 1;
+        }
+        let given = s;
+        let s = parsed.text.as_deref().unwrap_or(given);
+        let root = parsed.tree.root_node();
         let before = self.commands;
         if root.has_error() {
             self.report.partial(line);
@@ -663,7 +804,8 @@ impl Scan {
         while let Some((n, d)) = stack.pop() {
             self.report.evidence.position.row = n.start_position().row + 1;
             if depth == 0 {
-                self.report.evidence.position.span = Some((n.start_byte(), n.end_byte()));
+                self.report.evidence.position.span =
+                    Some((parsed.place(n.start_byte()), parsed.place(n.end_byte())));
             }
             let at = origin.unwrap_or(n.start_position().row + 1);
             if d > 96 || Instant::now() > self.deadline {
@@ -709,7 +851,7 @@ impl Scan {
             self.report.partial(line);
         }
         if root.has_error() {
-            self.read_write_redirects(s, origin);
+            self.read_write_redirects(given, origin);
         }
         if let Some((at, position)) = layer.quarantine {
             self.report.evidence.position = position;

@@ -123,7 +123,16 @@ fn wrapping_a_high_risk_command_keeps_it_high_risk() {
             format!("{input}\necho $HOME"),
             format!("ls *\n{input}"),
             format!("{input}\nfrobnicate --now\ncat <<< x"),
+            // After a pipeline of three stages, the grammar reads the line
+            // break before a line with a redirect as a space.
+            format!("ls | sort | cat\n{input}"),
+            format!("ls | sort | cat # note\necho hi\n{input}"),
         ];
+        let silenced = format!("{input} 2>/dev/null");
+        if check(&silenced).code() == 11 {
+            variants.push(format!("ls | sort | cat\n{silenced}"));
+            variants.push(format!("ls | sort | cat\n{silenced}\necho done"));
+        }
         for wrapper in [
             "sudo",
             "env",
