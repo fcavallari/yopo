@@ -398,7 +398,14 @@ fn joined_lines(root: Node<'_>, s: &str, deadline: Instant) -> Option<Vec<usize>
         let n = cursor.node();
         // A node on one line holds no line break, and neither do its parts.
         let lines = n.start_position().row != n.end_position().row;
-        if lines && matches!(n.kind(), "command" | "redirected_statement") {
+        // A declaration (`export`, `declare`, `typeset`, `local`, `readonly`)
+        // and `unset` take words as a command does.
+        if lines
+            && matches!(
+                n.kind(),
+                "command" | "declaration_command" | "unset_command" | "redirected_statement"
+            )
+        {
             // The last part that is not a comment, and where the part before
             // the current one ends.
             let (mut last, mut from) = (None::<Node<'_>>, n.start_byte());

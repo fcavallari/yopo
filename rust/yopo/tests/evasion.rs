@@ -132,6 +132,20 @@ fn wrapping_a_high_risk_command_keeps_it_high_risk() {
         if check(&silenced).code() == 11 {
             variants.push(format!("ls | sort | cat\n{silenced}"));
             variants.push(format!("ls | sort | cat\n{silenced}\necho done"));
+            // A declaration as the last stage takes the next line's words as a
+            // command does.
+            for last in [
+                "export A=1",
+                "declare -x A=1",
+                "typeset A",
+                "local A=1",
+                "readonly A=1",
+                "unset A",
+                "unset -v A B",
+            ] {
+                variants.push(format!("ls | sort | {last}\n{silenced}"));
+                variants.push(format!("ls | sort | {last}\n{input}"));
+            }
         }
         for wrapper in [
             "sudo",

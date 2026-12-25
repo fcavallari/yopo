@@ -174,3 +174,6 @@
 10|0|-|echo hi 2>/dev/null there
 10|0|-|ls 2>/dev/null -la
 10|0|-|crontab -l >& /tmp/out 2>&1
+11|2|keychain-access|ls | sort | export A=1\nsecurity dump-keychain 2>/dev/null
+11|2|keychain-access|ls | sort | unset A\nsecurity dump-keychain
+11|2|destructive|ls | sort | declare -x A=1\nsudo rm -rf ~ 2>/dev/null
