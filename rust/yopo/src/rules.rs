@@ -420,15 +420,15 @@ pub(crate) fn keeps_output(n: Node<'_>, s: &str, deadline: Instant) -> bool {
 
 /// The command that a pipeline stage runs: the one whose output goes to the
 /// next stage.
-fn stage_command<'t>(stage: Node<'t>, s: &str, deadline: Instant) -> Option<Stage<'t>> {
+fn stage_command<'t>(stage: Node<'t>, s: &str) -> Option<Stage<'t>> {
     let mut command = stage;
-    // A redirect wraps the command it belongs to.
+    // A redirect wraps the command it belongs to. In `a | b 2>/dev/null | c`
+    // the grammar wraps it around `a | b`, and `b` is the stage before `c`.
+    // Which stream the redirect names is not asked, here as for `b 2>x | c`.
     if stage.kind() == "redirected_statement" {
         command = stage.child_by_field_name("body").unwrap_or(stage);
-        // In `a | b 2>/dev/null | c` the grammar wraps it around `a | b`. What
-        // `b` prints goes to `c` when the redirect leaves that output alone.
         if command.kind() == "pipeline" {
-            command = last_stage(command).filter(|_| keeps_output(stage, s, deadline))?;
+            command = last_stage(command)?;
         }
     }
     Some(command)
@@ -509,7 +509,7 @@ impl Feeds {
                 if child.kind() == "comment" {
                     continue;
                 }
-                let command = stage_command(child, s, deadline);
+                let command = stage_command(child, s);
                 // Behind `xargs`, a command takes the stage before as arguments.
                 let reads = !command.as_ref().is_some_and(|stage| stage.reads_pipe);
                 if let Some(Stage {
