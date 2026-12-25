@@ -18,6 +18,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use explain::{command_name, normalized_name};
 use rules::{Named, Upload};
 use sinks::{Lang, Sink, Stdin, Target};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 const FINDING_LIMIT: usize = 64;
@@ -360,6 +361,10 @@ struct Layer {
     decoded_stage: Option<usize>,
     quarantine: Option<(usize, report::Position)>,
     feeds: rules::Feeds,
+    /// What reads each process substitution that a redirect sets as standard
+    /// input, by the redirect. Every command inside the substitution asks, and
+    /// the answer is worked out once.
+    fed: HashMap<usize, Option<Target>>,
 }
 
 fn children(n: Node<'_>) -> impl Iterator<Item = Node<'_>> {
@@ -966,40 +971,210 @@ struct Placeholder {
     /// `-I` replaces it inside an argument too.
     whole: bool,
 }
-/// The word that a shell given `words` reads as its code, if any is written:
-/// the first word that is not an option, once `-c` stands among the options,
-/// alone or in a cluster such as `-ec`. A shell reads options after `-c` too,
-/// as in `sh -c -e code`. The outer value is `None` when no `-c` stands before
-/// the first word that is not an option.
-fn shell_code<'a>(words: &[&'a str]) -> Option<Option<&'a str>> {
+/// Where the word is that a shell given `words` reads as its code, if any is
+/// written: the first word that is not an option, once `-c` stands among the
+/// options, alone or in a cluster such as `-ec`. A shell reads options after
+/// `-c` too, as in `sh -c -e code`. The outer value is `None` when no `-c`
+/// stands before the first word that is not an option.
+fn shell_code(words: &[&str]) -> Option<Option<usize>> {
     let mut coded = false;
-    let mut words = words.iter().copied();
-    while let Some(word) = words.next() {
-        match word {
-            "-" | "--" => return coded.then(|| words.next()),
+    let mut at = 0;
+    while let Some(word) = words.get(at) {
+        match *word {
+            "-" | "--" => return coded.then(|| (at + 1 < words.len()).then_some(at + 1)),
             _ if word.starts_with("--") => (),
             _ if word.starts_with(['-', '+']) => {
                 coded |= word.starts_with('-') && word.contains('c');
                 // `o` and `O` take a name, as in `-o pipefail` or `-eo pipefail`.
                 if word.contains(['o', 'O']) {
-                    words.next();
+                    at += 1;
                 }
             }
-            _ => return coded.then_some(Some(word)),
+            _ => return coded.then_some(Some(at)),
         }
+        at += 1;
     }
     coded.then_some(None)
 }
-/// The kind of sink that runs what `xargs` hands `stage` as an argument, if
-/// that argument is its code: `sh -c` with nothing after it, which takes the
-/// first word that `xargs` appends, or code that holds the placeholder.
-fn argument_target(stage: &Stage<'_>, s: &str) -> Option<Target> {
-    let words: Vec<_> = stage
+/// The words of `stage` as text, each without the quotes around it where it is
+/// written out.
+fn stage_words<'a>(stage: &Stage<'_>, s: &'a str) -> Vec<&'a str> {
+    stage
         .words
         .iter()
         .map(|word| &s[word.byte_range()])
         .map(|word| literal(word).unwrap_or(word))
+        .collect()
+}
+/// The kind of sink that runs what `xargs` hands `stage` as an argument: as
+/// its code, which `code_target` says, or as a positional parameter that the
+/// code written for a shell runs.
+fn argument_target(stage: &Stage<'_>, s: &str, deadline: Instant) -> Option<Target> {
+    code_target(stage, s).or_else(|| runs_argument(stage, s, deadline).then_some(Target::Shell))
+}
+/// Whether the code written for the shell `stage` runs or evaluates a
+/// positional parameter that `xargs` fills with what it reads: a word after
+/// the code that it appends, or one where its placeholder stands. The code is
+/// read where it is written out in single quotes.
+fn runs_argument(stage: &Stage<'_>, s: &str, deadline: Instant) -> bool {
+    if !sinks::sink(&stage.name).is_some_and(|sink| sink == Sink::Shell) {
+        return false;
+    }
+    let words = stage_words(stage, s);
+    let Some(Some(at)) = shell_code(&words) else {
+        return false;
+    };
+    let code = words[at];
+    if !s[stage.words[at].byte_range()].starts_with('\'') || !code.contains('$') {
+        return false;
+    }
+    // The words after the code are `$0`, `$1` and so on.
+    let after = &words[at + 1..];
+    let filled = |parameter: &str| {
+        let number = parameter.parse::<usize>().ok();
+        match (&stage.placeholder, number) {
+            // `xargs` appends what it reads after the words that are written.
+            (None, Some(number)) => number >= after.len(),
+            (None, None) => true,
+            // `-J` puts all that it reads where the placeholder is a word.
+            (Some(placeholder), number) if placeholder.whole => after
+                .iter()
+                .position(|word| *word == placeholder.text)
+                .is_some_and(|from| number.is_none_or(|number| number >= from)),
+            // `-I` puts a line of it wherever the placeholder stands.
+            (Some(placeholder), Some(number)) => after
+                .get(number)
+                .is_some_and(|word| word.contains(&placeholder.text)),
+            (Some(placeholder), None) => after
+                .iter()
+                .skip(1)
+                .any(|word| word.contains(&placeholder.text)),
+        }
+    };
+    // Past the deadline, the walk of the layer records partial coverage.
+    runs_parameter(code, &filled, deadline).unwrap_or(false)
+}
+/// Whether the shell code `code` runs or evaluates a positional parameter that
+/// `filled` holds for: `$1` or `"$@"` where a command's name stands, as a word
+/// of `eval`, or as the code of a shell or an interpreter. `filled` is asked
+/// with the parameter's number, or with `@` or `*`. A parameter that the code
+/// only prints, or hands to a command as an argument, does not count. `None`
+/// when the deadline passes.
+fn runs_parameter(code: &str, filled: &dyn Fn(&str) -> bool, deadline: Instant) -> Option<bool> {
+    let parsed = parse(code, deadline)?;
+    let text = parsed.text.as_deref().unwrap_or(code);
+    // Whether a word holds such a parameter. What a substitution inside the
+    // word prints is not followed.
+    let holds = |word: &Node<'_>| {
+        let mut parts = vec![*word];
+        while let Some(part) = parts.pop() {
+            // `${#1}` is a length, and `${!1}` names another variable.
+            let other = matches!(
+                text.as_bytes().get(part.start_byte() + 2),
+                Some(b'#' | b'!')
+            );
+            let simple = part.kind() == "simple_expansion";
+            match part.kind() {
+                "command_substitution" | "process_substitution" => continue,
+                "simple_expansion" | "expansion" if simple || !other => {
+                    let name = part.named_child(0).map(|name| &text[name.byte_range()]);
+                    // `$10` is `$1` and a `0`. In braces the number is whole.
+                    let name = name.map(|name| match simple {
+                        true => &name[..name.len().min(1)],
+                        false => name,
+                    });
+                    let positional = |name: &str| {
+                        matches!(name, "@" | "*")
+                            || !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit())
+                    };
+                    if name.is_some_and(|name| positional(name) && filled(name)) {
+                        return true;
+                    }
+                }
+                _ => (),
+            }
+            let mut cursor = part.walk();
+            parts.extend(part.children(&mut cursor));
+        }
+        false
+    };
+    let mut nodes = vec![parsed.tree.root_node()];
+    while let Some(n) = nodes.pop() {
+        if Instant::now() > deadline {
+            return None;
+        }
+        if n.kind() == "command" && runs_word(n, text, &holds) {
+            return Some(true);
+        }
+        let mut cursor = n.walk();
+        nodes.extend(n.children(&mut cursor));
+    }
+    Some(false)
+}
+/// Whether the command `n` runs a word that `holds` is true for: its name, the
+/// command behind its wrappers, a word of `eval`, or the code of a shell or an
+/// interpreter.
+fn runs_word(n: Node<'_>, s: &str, holds: &dyn Fn(&Node<'_>) -> bool) -> bool {
+    let mut cursor = n.walk();
+    let words: Vec<_> = n
+        .child_by_field_name("name")
+        .into_iter()
+        .chain(n.children_by_field_name("argument", &mut cursor))
+        .chain(hung_words(n, s))
         .collect();
+    let mut at = 0;
+    // The command behind the wrappers in front of it.
+    let name = loop {
+        let Some(word) = words.get(at) else {
+            return false;
+        };
+        if holds(word) {
+            return true;
+        }
+        let Some(name) = normalized_name(&s[word.byte_range()]) else {
+            return false;
+        };
+        if !wrapper(&name) {
+            break name;
+        }
+        let mut operands = wrapper_operands(&name);
+        at += 1;
+        while let Some(word) = words.get(at) {
+            match wrapper_setting(&name, &s[word.byte_range()]) {
+                // An option that Yopo does not know: any word after it can be
+                // the command.
+                usize::MAX => return words[at..].iter().any(holds),
+                0 if operands > 0 => {
+                    operands -= 1;
+                    at += 1;
+                }
+                0 => break,
+                skipped => at += skipped,
+            }
+        }
+    };
+    let rest = &words[(at + 1).min(words.len())..];
+    let texts: Vec<_> = rest
+        .iter()
+        .map(|word| &s[word.byte_range()])
+        .map(|word| literal(word).unwrap_or(word))
+        .collect();
+    match sinks::sink(&name) {
+        Some(Sink::Eval) => rest.iter().any(holds),
+        Some(Sink::Shell) => shell_code(&texts)
+            .flatten()
+            .is_some_and(|code| holds(&rest[code])),
+        Some(Sink::Interpreter(lang)) => {
+            sinks::code_word(lang, &texts).is_some_and(|(code, _)| holds(&rest[code]))
+        }
+        Some(Sink::Source) | None => false,
+    }
+}
+/// The kind of sink that runs what `xargs` hands `stage` as an argument, if
+/// that argument is its code: `sh -c` with nothing after it, which takes the
+/// first word that `xargs` appends, or code that holds the placeholder.
+fn code_target(stage: &Stage<'_>, s: &str) -> Option<Target> {
+    let words = stage_words(stage, s);
     // Whether `xargs` puts what it reads into `code`, which starts at `from` in
     // its argument.
     let placed = |code: &str, from: usize| {
@@ -1015,7 +1190,7 @@ fn argument_target(stage: &Stage<'_>, s: &str) -> Option<Target> {
     let appends = stage.placeholder.is_none();
     match sinks::sink(&stage.name)? {
         Sink::Shell => shell_code(&words)?
-            .map_or(appends, |code| placed(code, 0))
+            .map_or(appends, |code| placed(words[code], 0))
             .then_some(Target::Shell),
         Sink::Interpreter(lang) => match sinks::code_word(lang, &words) {
             Some((at, from)) => placed(&words[at][from..], from),
@@ -1031,16 +1206,11 @@ fn argument_target(stage: &Stage<'_>, s: &str) -> Option<Target> {
     }
 }
 /// The code that the shell `stage` is given when the `xargs` in front of it
-/// reads `text`, where `argument_target` says that the shell takes its code
-/// from what `xargs` reads. `None` when Yopo cannot tell what `xargs` makes of
+/// reads `text`, where `code_target` says that the shell takes its code from
+/// what `xargs` reads. `None` when Yopo cannot tell what `xargs` makes of
 /// the text: it reads quotes and backslashes, which Yopo does not follow.
 fn handed_code(stage: &Stage<'_>, s: &str, text: &str) -> Option<String> {
-    let words: Vec<_> = stage
-        .words
-        .iter()
-        .map(|word| &s[word.byte_range()])
-        .map(|word| literal(word).unwrap_or(word))
-        .collect();
+    let words = stage_words(stage, s);
     // With `-I`, the placeholder stands for a line of the text.
     let lines = stage.placeholder.as_ref().is_some_and(|p| !p.whole);
     // What `xargs` hands on first: all of the text, its line or its first word.
@@ -1055,16 +1225,16 @@ fn handed_code(stage: &Stage<'_>, s: &str, text: &str) -> Option<String> {
     };
     Some(match (shell_code(&words)?, &stage.placeholder) {
         (Some(code), Some(placeholder)) if !placeholder.whole => {
-            code.replace(&placeholder.text, item)
+            words[code].replace(&placeholder.text, item)
         }
         _ => item.to_owned(),
     })
 }
 /// The process substitutions that redirects set as the standard input of the
 /// shell `n`, where the shell reads its program there.
-fn program_substitutions<'t>(n: Node<'t>, s: &str) -> Vec<Node<'t>> {
+fn program_substitutions<'t>(n: Node<'t>, s: &str, deadline: Instant) -> Vec<Node<'t>> {
     input_substitutions(n, s, |redirect, target| {
-        fed_by_redirect(redirect, target, s) == Some(Target::Shell)
+        fed_by_redirect(redirect, target, s, deadline) == Some(Target::Shell)
     })
 }
 /// The process substitutions that redirects set as the standard input of the
@@ -1158,9 +1328,14 @@ fn stdin_target(stage: &Stage<'_>, s: &str, exact: bool) -> (Option<Target>, boo
 /// The kind of sink that runs what `stage` is fed on standard input: read by
 /// the command itself, or by `xargs` in front of it. `exact` and the second
 /// value are as for `stdin_target`.
-fn fed_target(stage: &Stage<'_>, s: &str, exact: bool) -> (Option<Target>, bool) {
+fn fed_target(
+    stage: &Stage<'_>,
+    s: &str,
+    exact: bool,
+    deadline: Instant,
+) -> (Option<Target>, bool) {
     if stage.reads_pipe {
-        (argument_target(stage, s), false)
+        (argument_target(stage, s, deadline), false)
     } else {
         stdin_target(stage, s, exact)
     }
@@ -1185,7 +1360,7 @@ fn sets_standard_input(n: Node<'_>, target: Node<'_>, s: &str) -> bool {
 /// program, when the redirect `n` sets `target` as standard input: the `bash`
 /// in `bash < <(…)`, which reads what `… | bash` does. A shell that is given
 /// code or a script reads that input as data, as in `bash tool.sh < <(…)`.
-fn fed_by_redirect(n: Node<'_>, target: Node<'_>, s: &str) -> Option<Target> {
+fn fed_by_redirect(n: Node<'_>, target: Node<'_>, s: &str, deadline: Instant) -> Option<Target> {
     if !sets_standard_input(n, target, s) {
         return None;
     }
@@ -1199,7 +1374,7 @@ fn fed_by_redirect(n: Node<'_>, target: Node<'_>, s: &str) -> Option<Target> {
     // in `sudo grep bash`. Where an option that Yopo does not know leaves the
     // command open, any shell after the wrapper counts.
     match behind_wrappers(command, s, false).or_else(|| behind_wrappers(command, s, true))? {
-        Behind::Command(stage) => fed_target(&stage, s, true).0,
+        Behind::Command(stage) => fed_target(&stage, s, true, deadline).0,
         Behind::Input => Some(Target::Shell),
     }
 }
@@ -1344,8 +1519,14 @@ fn behind_wrappers<'t>(command: Node<'t>, source: &str, any_shell: bool) -> Opti
     (reads_pipe && current != "xargs" && placeholder.is_none()).then_some(Behind::Input)
 }
 /// The sink that runs what `n` prints, when a substitution around `n` stands
-/// where the enclosing command takes its code.
-fn substituted(n: Node<'_>, source: &str) -> Option<Target> {
+/// where the enclosing command takes its code. `fed` keeps what reads each
+/// substitution that a redirect sets as standard input.
+fn substituted(
+    n: Node<'_>,
+    source: &str,
+    deadline: Instant,
+    fed: &mut HashMap<usize, Option<Target>>,
+) -> Option<Target> {
     // `word` ends as the enclosing command's own argument.
     let (mut word, mut enclosing) = (n, n.parent()?);
     let mut printed = false;
@@ -1358,7 +1539,9 @@ fn substituted(n: Node<'_>, source: &str) -> Option<Target> {
         // The target of a redirect feeds a stream. It is not an argument. The
         // stream can be the standard input of a sink.
         if word.kind() == "process_substitution" && enclosing.kind() == "file_redirect" {
-            return fed_by_redirect(enclosing, word, source);
+            return *fed
+                .entry(enclosing.id())
+                .or_insert_with(|| fed_by_redirect(enclosing, word, source, deadline));
         }
         printed |= enclosing.kind() == "command_substitution";
         (word, enclosing) = (enclosing, enclosing.parent()?);
@@ -1807,7 +1990,7 @@ impl Scan {
         // Behind `xargs`, the next stage takes this output as arguments.
         match next.and_then(|x| behind_wrappers(x, s, true)) {
             Some(Behind::Command(stage)) => {
-                let (target, open) = fed_target(&stage, s, false);
+                let (target, open) = fed_target(&stage, s, false, self.deadline);
                 if open {
                     self.report.partial(line);
                 }
@@ -1847,7 +2030,7 @@ impl Scan {
         let target = match &destination {
             Some((_, target)) => Some(*target),
             None if shell_run => Some(Target::Shell),
-            None => substituted(n, s),
+            None => substituted(n, s, self.deadline, &mut layer.fed),
         };
         // rustup probes TLS backends with version-only commands. Keep checking
         // invocations with additional arguments or output sent to a shell.
@@ -2142,7 +2325,7 @@ impl Scan {
                     .filter(|_| xargs && n.parent().is_some_and(|p| p.kind() == "pipeline"))
                     .zip(unwrapped_stage(n, s))
                     .filter(|(_, stage)| {
-                        stage.reads_pipe && argument_target(stage, s) == Some(Target::Shell)
+                        stage.reads_pipe && code_target(stage, s) == Some(Target::Shell)
                     });
                 let built = handed.is_some_and(|(prev, stage)| {
                     self.shell_input(prev, s, (line, depth), decoded(prev), Some(&stage))
@@ -2177,7 +2360,7 @@ impl Scan {
                     let substitutions = if xargs {
                         Vec::new()
                     } else {
-                        program_substitutions(n, s)
+                        program_substitutions(n, s, self.deadline)
                     };
                     if let Some(prev) = prev {
                         self.shell_input(prev, s, (line, depth), decoded(prev), None);
