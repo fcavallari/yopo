@@ -768,6 +768,11 @@ fn taker<'t>(n: Node<'t>, word: Node<'_>, s: &str) -> Option<Node<'t>> {
     if !hung(n, s).iter().any(|hung| hung.id() == word.id()) {
         return None;
     }
+    owner(n)
+}
+/// The command that the redirect `n` belongs to. A redirect around a pipeline
+/// belongs to the last stage.
+fn owner(n: Node<'_>) -> Option<Node<'_>> {
     let mut statement = n.parent()?;
     if statement.kind() == "heredoc_redirect" {
         statement = statement.parent()?;
@@ -815,6 +820,54 @@ fn placed<'a, 'b>(lang: Lang, words: &'a [&'b str], own: usize) -> &'a [&'b str]
     } else {
         words
     }
+}
+/// The kind of sink that runs what `stage` reads on standard input, if it runs
+/// that. The second value says whether an option that Yopo does not know
+/// leaves that open.
+fn stdin_target(stage: &Stage<'_>, s: &str) -> (Option<Target>, bool) {
+    let words: Vec<_> = stage
+        .words
+        .iter()
+        .map(|word| &s[word.byte_range()])
+        .map(|word| literal(word).unwrap_or(word))
+        .collect();
+    match sinks::sink(&stage.name) {
+        Some(Sink::Shell) => (Some(Target::Shell), false),
+        Some(Sink::Source) if words.first() == Some(&"/dev/stdin") => (Some(Target::Shell), false),
+        Some(Sink::Interpreter(lang)) => {
+            match sinks::stdin(lang, placed(lang, &words, stage.own)) {
+                Stdin::Program => (Some(Target::Interpreter), false),
+                Stdin::Data => (None, false),
+                Stdin::Unknown => (None, true),
+            }
+        }
+        _ => (None, false),
+    }
+}
+/// The kind of sink that reads the process substitution `target` as its
+/// program, when the redirect `n` sets `target` as standard input: the `bash`
+/// in `bash < <(…)`, which reads what `… | bash` does.
+fn fed_by_redirect(n: Node<'_>, target: Node<'_>, s: &str) -> Option<Target> {
+    let mut cursor = n.walk();
+    let reads = n.children(&mut cursor).any(|part| part.kind() == "<");
+    let standard_input = n
+        .child_by_field_name("descriptor")
+        .is_none_or(|descriptor| &s[descriptor.byte_range()] == "0");
+    // Not a word that the grammar hung on the redirect, and not `>(…)`.
+    let is_target = n
+        .child_by_field_name("destination")
+        .is_some_and(|first| first.id() == target.id())
+        && s[target.byte_range()].starts_with("<(");
+    if !(reads && standard_input && is_target) {
+        return None;
+    }
+    // A redirect written before the command's name is part of the command.
+    let command = match n.parent() {
+        Some(command) if command.kind() == "command" => command,
+        _ => owner(n)?,
+    };
+    let stage = unwrapped_stage(command, s).filter(|stage| !stage.reads_pipe)?;
+    stdin_target(&stage, s).0
 }
 /// As `unwrapped`, with what a reader of the stage needs to know about it.
 fn unwrapped_stage<'t>(command: Node<'t>, source: &str) -> Option<Stage<'t>> {
@@ -892,9 +945,10 @@ fn substituted(n: Node<'_>, source: &str) -> Option<Target> {
             enclosing = command;
             break;
         }
-        // The target of a redirect feeds a stream. It is not an argument.
+        // The target of a redirect feeds a stream. It is not an argument. The
+        // stream can be the standard input of a sink.
         if word.kind() == "process_substitution" && enclosing.kind() == "file_redirect" {
-            return None;
+            return fed_by_redirect(enclosing, word, source);
         }
         printed |= enclosing.kind() == "command_substitution";
         (word, enclosing) = (enclosing, enclosing.parent()?);
@@ -1248,31 +1302,15 @@ impl Scan {
         // The next stage's name, when it runs what this command prints.
         let mut destination = None;
         // Behind `xargs`, the next stage takes this output as arguments.
-        if let Some(Stage {
-            name, words, own, ..
-        }) = next
+        if let Some(stage) = next
             .and_then(|x| unwrapped_stage(x, s))
             .filter(|stage| !stage.reads_pipe)
         {
-            let first = words.first().map(|w| literal(text(*w)).unwrap_or(text(*w)));
-            match sinks::sink(&name) {
-                Some(Sink::Source) if first == Some("/dev/stdin") => {
-                    destination = Some((name, Target::Shell));
-                }
-                Some(Sink::Shell) => destination = Some((name, Target::Shell)),
-                Some(Sink::Interpreter(lang)) => {
-                    let words: Vec<_> = words
-                        .iter()
-                        .map(|w| literal(text(*w)).unwrap_or(text(*w)))
-                        .collect();
-                    match sinks::stdin(lang, placed(lang, &words, own)) {
-                        Stdin::Program => destination = Some((name, Target::Interpreter)),
-                        Stdin::Data => (),
-                        Stdin::Unknown => self.report.partial(line),
-                    }
-                }
-                _ => (),
+            let (target, open) = stdin_target(&stage, s);
+            if open {
+                self.report.partial(line);
             }
+            destination = target.map(|target| (stage.name, target));
         }
         // The installer preview does not look through a redirect.
         let to_shell =

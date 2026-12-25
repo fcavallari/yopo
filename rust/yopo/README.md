@@ -209,7 +209,7 @@ The checks for commands, inline code, process substitution and uploads have thes
 - Backticks inside Perl, Ruby or PHP code are read as a command even in prose, such as a comment. An unpaired backtick can hide a later command.
 - In Perl and Ruby, a call without parentheses counts a decoder as inside only when the decoder's name starts the argument. Otherwise the decoder counts as beside it.
 - Code in a `$'…'` string is not read.
-- A process substitution fed through a redirect is not treated as code that runs.
+- A process substitution that a redirect sets as standard input, as in `bash < <(…)`, is linked as a pipe is: when the command is a shell, or an interpreter that reads its program from standard input. Fed through any other redirect, such as `3< <(…)` or `2> >(…)`, it is not treated as code that runs.
 - AppleScript whose `dscl . -authonly` command takes a part known only at run time does not reach the **Password check** finding.
 - Only `curl` and `wget` uploads are reported. One is a **High risk** upload of a store only when the command names a credential, browser or wallet store as its data, or when a command such as `cat` that reads one, or `security` reading the Keychain, is piped directly into it. Through an encoder or a redirect it is reported as an ordinary upload.
 - Text nested beyond the limits below, or beyond the 32 derived layers, is not read, and coverage is then **Partial**.
