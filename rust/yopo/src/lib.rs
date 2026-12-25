@@ -396,7 +396,9 @@ fn joined_lines(root: Node<'_>, s: &str, deadline: Instant) -> Option<Vec<usize>
             return None;
         }
         let n = cursor.node();
-        if matches!(n.kind(), "command" | "redirected_statement") {
+        // A node on one line holds no line break, and neither do its parts.
+        let lines = n.start_position().row != n.end_position().row;
+        if lines && matches!(n.kind(), "command" | "redirected_statement") {
             // The last part that is not a comment, and where the part before
             // the current one ends.
             let (mut last, mut from) = (None::<Node<'_>>, n.start_byte());
@@ -415,7 +417,7 @@ fn joined_lines(root: Node<'_>, s: &str, deadline: Instant) -> Option<Vec<usize>
                 }
             }
         }
-        if cursor.goto_first_child() {
+        if lines && cursor.goto_first_child() {
             continue;
         }
         while !cursor.goto_next_sibling() {
@@ -662,9 +664,9 @@ fn wrapper_setting(wrapper: &str, word: &str) -> usize {
 /// hands to the command: `dump-keychain` in `security 2>/dev/null dump-keychain`.
 /// A redirect has one target, which is not among them.
 fn hung<'t>(n: Node<'t>, s: &str) -> Vec<Node<'t>> {
-    let mut cursor = n.walk();
     match n.kind() {
         "file_redirect" => {
+            let mut cursor = n.walk();
             // `2>&-` closes a descriptor and has no target. The grammar takes
             // one word after it and reads any others as errors.
             if n.children(&mut cursor)
@@ -691,6 +693,7 @@ fn hung<'t>(n: Node<'t>, s: &str) -> Vec<Node<'t>> {
         // The words after the opening of a here-document, and those hung on a
         // redirect written there.
         "heredoc_redirect" => {
+            let mut cursor = n.walk();
             let mut words = Vec::new();
             let mut more = cursor.goto_first_child();
             while more {
@@ -707,11 +710,24 @@ fn hung<'t>(n: Node<'t>, s: &str) -> Vec<Node<'t>> {
         _ => Vec::new(),
     }
 }
+/// Whether a pipe comes next after the command `n`. Its output then goes to
+/// the next stage, and no redirect starts where the command ends, so the
+/// grammar hangs no words on it. `||` is not a pipe.
+fn piped_on(n: Node<'_>, s: &str) -> bool {
+    let rest = s[n.end_byte()..].trim_start_matches([' ', '\t']);
+    rest.starts_with('|') && !rest.starts_with("||")
+}
 /// The words of the command `n` that the grammar hangs on the redirects after
 /// it, in the order they are written. A redirect around a pipeline hands its
 /// words to the last stage.
 fn hung_words<'t>(n: Node<'t>, s: &str) -> Vec<Node<'t>> {
     let mut words = Vec::new();
+    // Finding a node's parent or sibling walks the stages before it. That is
+    // slow when done for every stage of a long pipeline, so the text is asked
+    // first.
+    if piped_on(n, s) {
+        return words;
+    }
     let mut stage = n;
     while let Some(parent) = stage.parent() {
         match parent.kind() {
