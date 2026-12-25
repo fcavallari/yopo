@@ -2,7 +2,7 @@
 
 use super::actions::upload_argument;
 use super::explain::command_name;
-use super::{Scan, literal, unwrapped};
+use super::{Scan, literal, unwrapped_stage};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -418,15 +418,16 @@ pub(crate) fn keeps_output(n: Node<'_>, s: &str, deadline: Instant) -> bool {
             })
 }
 
-/// The name and words of the command that a pipeline stage runs.
-fn stage_command<'t>(mut stage: Node<'t>, s: &str) -> Option<(String, Vec<Node<'t>>)> {
+/// The name and words of the command that a pipeline stage runs, and whether
+/// `xargs` in front of it reads the pipe in its place.
+fn stage_command<'t>(mut stage: Node<'t>, s: &str) -> Option<(String, Vec<Node<'t>>, bool)> {
     // A redirect wraps the command it belongs to.
     if stage.kind() == "redirected_statement" {
         stage = stage.child_by_field_name("body").unwrap_or(stage);
     }
     Some(stage)
         .filter(|p| p.kind() == "command")
-        .and_then(|command| unwrapped(command, s))
+        .and_then(|command| unwrapped_stage(command, s))
 }
 
 /// Whether a command reads a credential, browser or wallet store, or the
@@ -494,7 +495,7 @@ impl Feeds {
         };
         if self.read.insert(pipeline.id()) {
             let mut cursor = pipeline.walk();
-            let mut previous = None;
+            let mut previous: Option<(String, Vec<Node<'_>>, bool)> = None;
             for child in pipeline.named_children(&mut cursor) {
                 if Instant::now() > deadline {
                     return None;
@@ -502,7 +503,10 @@ impl Feeds {
                 if child.kind() == "comment" {
                     continue;
                 }
-                if let Some((name, words)) = previous.and_then(|stage| stage_command(stage, s)) {
+                let command = stage_command(child, s);
+                // Behind `xargs`, a command takes the stage before as arguments.
+                let reads = !matches!(command, Some((_, _, true)));
+                if let Some((name, words, _)) = previous.filter(|_| reads) {
                     if reads_store(&name, &words, s) {
                         self.fed.insert(child.id());
                     }
@@ -512,7 +516,7 @@ impl Feeds {
                         self.printed.insert(child.id(), only.byte_range());
                     }
                 }
-                previous = Some(child);
+                previous = command;
             }
         }
         Some(stage.id())

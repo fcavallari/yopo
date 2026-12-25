@@ -525,12 +525,37 @@ fn shell(name: &str) -> bool {
 }
 /// Commands that run the command named after them.
 fn wrapper(name: &str) -> bool {
-    matches!(name, "sudo" | "env" | "command" | "exec" | "nohup")
+    matches!(name, "sudo" | "env" | "command" | "exec" | "nohup") || sets_run(name)
+}
+/// Wrappers that also set how the command runs: a time limit, a priority, an
+/// architecture, whether the Mac may sleep, or arguments read from standard
+/// input. Yopo does not describe that, so the command keeps partial coverage.
+fn sets_run(name: &str) -> bool {
+    matches!(
+        name,
+        "timeout" | "time" | "nice" | "caffeinate" | "arch" | "xargs"
+    )
+}
+/// How many words a wrapper takes after its options and before the command it
+/// runs: the duration of `timeout`.
+fn wrapper_operands(name: &str) -> usize {
+    usize::from(name == "timeout")
 }
 /// How many words a wrapper's own setting takes up: one for an option or a
 /// `NAME=value` (`sudo -E`, `env X=1`), two for an option with a separate value
-/// (`sudo -u root`), none when the word is the command to run.
+/// (`sudo -u root`), none when the word is the command to run. The tables hold
+/// what the manual pages on macOS document.
 fn wrapper_setting(wrapper: &str, word: &str) -> usize {
+    // The options of `arch` are whole words, and an architecture is one too.
+    if wrapper == "arch" {
+        return match word {
+            "-arch" | "-d" | "-e" => 2,
+            "-32" | "-64" | "-c" | "-h" | "-i386" | "-x86_64" | "-x86_64h" | "-arm64"
+            | "-arm64e" => 1,
+            _ if word.starts_with('-') => usize::MAX,
+            _ => 0,
+        };
+    }
     // Short options that take a value, and the long forms that take one as a
     // separate word. Short options can be bundled (`-Eu root`); a value can
     // also be attached (`-uroot`), which is then a single word.
@@ -553,6 +578,11 @@ fn wrapper_setting(wrapper: &str, word: &str) -> usize {
         ),
         "env" => ("uCP", &["--unset", "--chdir"]),
         "exec" => ("a", &[]),
+        "timeout" => ("ks", &["--kill-after", "--signal"]),
+        "time" => ("o", &[]),
+        "nice" => ("n", &[]),
+        "caffeinate" => ("tw", &[]),
+        "xargs" => ("EIJLnPRSs", &[]),
         _ => ("", &[]),
     };
     let valued = match word.strip_prefix('-') {
@@ -591,6 +621,9 @@ fn wrapper_setting(wrapper: &str, word: &str) -> usize {
                 ) | (
                     "env",
                     "--ignore-environment" | "--null" | "--help" | "--version"
+                ) | (
+                    "timeout",
+                    "--foreground" | "--preserve-status" | "--verbose"
                 )
             )
     } else if let Some(cluster) = word.strip_prefix('-') {
@@ -600,6 +633,12 @@ fn wrapper_setting(wrapper: &str, word: &str) -> usize {
             "command" => "pVv",
             "exec" => "cla",
             "nohup" => "",
+            "timeout" => "fpvks",
+            "time" => "alhpo",
+            // `-5` is the older way to write `-n 5`.
+            "nice" => "n0123456789",
+            "caffeinate" => "dimsutw",
+            "xargs" => "0oprtxEIJLnPRSs",
             _ => "",
         };
         cluster
@@ -622,34 +661,51 @@ fn wrapper_setting(wrapper: &str, word: &str) -> usize {
 /// A command's name and arguments with wrappers skipped, so `curl … | sudo sh`
 /// still reads as a shell.
 fn unwrapped<'t>(command: Node<'t>, source: &str) -> Option<(String, Vec<Node<'t>>)> {
+    unwrapped_stage(command, source).map(|(name, args, _)| (name, args))
+}
+/// As `unwrapped`, and whether a wrapper in front reads the pipe itself. `xargs`
+/// does: it hands the words it reads to its command as arguments, so that
+/// command does not read the stage before as its program.
+fn unwrapped_stage<'t>(command: Node<'t>, source: &str) -> Option<(String, Vec<Node<'t>>, bool)> {
     let mut cursor = command.walk();
     let words: Vec<_> = std::iter::once(command.child_by_field_name("name")?)
         .chain(command.children_by_field_name("argument", &mut cursor))
         .collect();
     let name = |word: &Node| normalized_name(&source[word.byte_range()]);
-    if !wrapper(&name(&words[0])?) {
-        return Some((name(&words[0])?, words[1..].to_vec()));
+    let mut current = name(&words[0])?;
+    if !wrapper(&current) {
+        return Some((current, words[1..].to_vec(), false));
     }
     // An option may take a value (`sudo -u root sh`), so which word the wrapper
     // runs is not always knowable. Any shell after a wrapper counts as the
-    // command: that can only raise a verdict.
-    if let Some(at) = words
-        .iter()
-        .position(|word| name(word).is_some_and(|n| shell(&n)))
+    // command: that can only raise a verdict. A wrapper that sets how the
+    // command runs is read word by word instead, so `timeout 5 grep bash` stays
+    // a `grep`.
+    if !sets_run(&current)
+        && let Some(at) = words
+            .iter()
+            .position(|word| name(word).is_some_and(|n| shell(&n)))
     {
-        return Some((name(&words[at])?, words[at + 1..].to_vec()));
+        return Some((name(&words[at])?, words[at + 1..].to_vec(), false));
     }
-    let (mut at, mut current) = (1, name(&words[0])?);
+    let mut reads_pipe = current == "xargs";
+    // The words the wrapper takes before the command it runs.
+    let mut operands = wrapper_operands(&current);
+    let mut at = 1;
     while let Some(word) = words.get(at) {
         let skipped = wrapper_setting(&current, &source[word.byte_range()]);
         if skipped == usize::MAX {
             return None;
         }
-        if skipped == 0 {
+        if skipped == 0 && operands > 0 {
+            operands -= 1;
+        } else if skipped == 0 {
             current = name(word)?;
             if !wrapper(&current) {
-                return Some((current, words[at + 1..].to_vec()));
+                return Some((current, words[at + 1..].to_vec(), reads_pipe));
             }
+            reads_pipe |= current == "xargs";
+            operands = wrapper_operands(&current);
         }
         at += skipped.max(1);
     }
@@ -887,6 +943,11 @@ impl Scan {
         let mut nohup = false;
         let mut disguised = false;
         let mut value = false;
+        // Whether `xargs` is in front. It reads the pipe itself and hands the
+        // words to its command as arguments.
+        let mut xargs = false;
+        // Words the wrapper takes before its command, such as a duration.
+        let mut operands = 0;
         for word in words.by_ref() {
             if std::mem::take(&mut value) {
                 continue;
@@ -899,6 +960,10 @@ impl Scan {
                     return;
                 }
                 value = setting == 2;
+                continue;
+            }
+            if operands > 0 {
+                operands -= 1;
                 continue;
             }
             let Some(v) = command_name(word) else {
@@ -922,9 +987,14 @@ impl Scan {
                     .add(line, 0, "sudo", "The command requests elevated privileges.");
             }
             nohup |= name == "nohup";
+            xargs |= name == "xargs";
             if !wrapper(name) {
                 break;
             }
+            if sets_run(name) {
+                self.report.partial(line);
+            }
+            operands = wrapper_operands(name);
         }
         let name = basename(&resolved);
         let raw: Vec<_> = words.collect();
@@ -972,7 +1042,11 @@ impl Scan {
         let next = stage.next_named_sibling().filter(|_| piped(stage));
         // The next stage's name, when it runs what this command prints.
         let mut destination = None;
-        if let Some((name, words)) = next.and_then(|x| unwrapped(x, s)) {
+        // Behind `xargs`, the next stage takes this output as arguments.
+        if let Some((name, words, _)) = next
+            .and_then(|x| unwrapped_stage(x, s))
+            .filter(|(_, _, reads_pipe)| !reads_pipe)
+        {
             let first = words.first().map(|w| literal(text(*w)).unwrap_or(text(*w)));
             match sinks::sink(&name) {
                 Some(Sink::Source) if first == Some("/dev/stdin") => {
@@ -1156,9 +1230,12 @@ impl Scan {
             }
             "osascript" => {
                 let lang = Lang::Osascript;
-                self.piped_code(n, lang, args, line);
-                if let Some(code) = self.piped_program(n, s, lang, args, line, &mut layer.feeds) {
-                    self.inline(lang, &code, line, depth);
+                if !xargs {
+                    self.piped_code(n, lang, args, line);
+                    if let Some(code) = self.piped_program(n, s, lang, args, line, &mut layer.feeds)
+                    {
+                        self.inline(lang, &code, line, depth);
+                    }
                 }
                 self.javascript(&raw, line, depth);
                 self.applescript(&raw, line, depth);
@@ -1276,6 +1353,7 @@ impl Scan {
                     .prev_named_sibling()
                     .filter(|p| {
                         name == "base64"
+                            && !xargs
                             && n.parent().is_some_and(|par| par.kind() == "pipeline")
                             && p.children_by_field_name("argument", &mut p.walk()).count() == 1
                             && p.child_by_field_name("name")
@@ -1323,7 +1401,7 @@ impl Scan {
                     }
                 } else if let Some(prev) = n
                     .prev_named_sibling()
-                    .filter(|_| n.parent().is_some_and(|p| p.kind() == "pipeline"))
+                    .filter(|_| !xargs && n.parent().is_some_and(|p| p.kind() == "pipeline"))
                 {
                     let (source, piped) = unwrapped(prev, s).unwrap_or_default();
                     if !matches!(source.as_str(), "curl" | "wget") {
@@ -1386,10 +1464,13 @@ impl Scan {
                             self.inline(lang, &code, line, depth);
                         }
                     }
-                    self.piped_code(n, lang, args, line);
-                    if let Some(code) = self.piped_program(n, s, lang, args, line, &mut layer.feeds)
-                    {
-                        self.inline(lang, &code, line, depth);
+                    if !xargs {
+                        self.piped_code(n, lang, args, line);
+                        if let Some(code) =
+                            self.piped_program(n, s, lang, args, line, &mut layer.feeds)
+                        {
+                            self.inline(lang, &code, line, depth);
+                        }
                     }
                 }
                 self.report.partial(line);
