@@ -2422,7 +2422,24 @@ fn among_readers<'t, T>(
                     // command. The others read the input around them.
                     Some(body) if body.kind() == "list" => {
                         let mut parts = list_parts(body);
-                        parts.pop();
+                        match parts.pop() {
+                            // Of a pipeline at its end, the last stage alone.
+                            Some(last) if last.kind() == "pipeline" => {
+                                nodes.extend(reading_stages(last, s, through, true));
+                            }
+                            // Its words are expanded with the input around it.
+                            Some(last)
+                                if deep
+                                    && matches!(
+                                        last.kind(),
+                                        "command" | "variable_assignment" | "variable_assignments"
+                                    ) =>
+                            {
+                                let mut cursor = last.walk();
+                                nodes.extend(last.named_children(&mut cursor));
+                            }
+                            _ => (),
+                        }
                         nodes.extend(parts);
                     }
                     // The words of the command that sets its own input.
