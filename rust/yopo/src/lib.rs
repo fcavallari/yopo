@@ -1767,8 +1767,17 @@ fn reader_target(
     }
     let alone = reader.kind() == "command"
         && matches!(behind_wrappers(reader, s, true), Some(Behind::Streams));
+    // The grammar reads an assignment with a redirect as a command with no
+    // name. Shells differ on whether its substitutions read what the redirect
+    // sets, so they are asked.
+    let unnamed = reader.kind() == "command"
+        && reader
+            .child_by_field_name("name")
+            .is_none_or(|name| name.byte_range().is_empty());
     if alone {
         following_targets(reader, s, deadline, fed);
+    } else if unnamed {
+        fed.insert(reader.id(), worded_target(reader, s, deadline));
     } else if reader.kind() == "command" {
         fed.insert(reader.id(), command_target(reader, s, deadline, 0, &[]));
     } else {
@@ -1985,13 +1994,12 @@ fn hands_on(stage: Node<'_>, s: &str) -> bool {
 /// The first answer that `ask` gives for a command under `n` that reads the
 /// standard input `n` is given: a command of a group, the first stage of a
 /// pipeline, a branch, or the body of a loop. A command that sets its own
-/// input does not read it, nor does the body of a function. With `through`,
-/// which is how code is read, the commands of a substitution are asked too:
-/// `$(…)`, backticks and `<(…)` run them with the input of the command they
-/// are a word of, and a shell expands the words of a command before it
-/// applies the command's redirects, so they read it even where the command
-/// sets its own input. Whether that holds for an assignment with a redirect
-/// differs between shells, so there they are asked as well.
+/// input does not read it, nor does the body of a function. The commands of a
+/// substitution are asked too: `$(…)`, backticks and `<(…)` run them with the
+/// input of the command they are a word of, and a shell expands the words of
+/// a command before it applies the command's redirects, so they read it even
+/// where the command sets its own input. Whether that holds for an assignment
+/// with a redirect differs between shells, so there they are asked as well.
 /// A later stage of a pipeline reads what the stage before it prints. With
 /// `through`, it is asked as long as every stage before it may hand the input
 /// on. Without, it is not asked. `None` also when the deadline passes.
@@ -2007,7 +2015,7 @@ fn among_readers<'t, T>(
 ) -> Option<T> {
     // The words of a command are read only where one may hold a substitution,
     // which keeps long code fast.
-    let deep = through && may_substitute(&s[n.byte_range()]);
+    let deep = may_substitute(&s[n.byte_range()]);
     let mut nodes = vec![n];
     while let Some(n) = nodes.pop() {
         if Instant::now() > deadline {
@@ -2058,13 +2066,25 @@ fn among_readers<'t, T>(
                 }
             }
             "function_definition" => (),
-            "command_substitution" | "process_substitution" if !through => (),
             // `>(…)` reads what is written to it, which is not this input.
             "process_substitution" if !s[n.byte_range()].starts_with("<(") => (),
             _ => nodes.extend(n.named_children(&mut cursor)),
         }
     }
     None
+}
+/// The kind of sink, among the commands of a substitution in the words of
+/// `stage`, that runs the input `stage` is given: the `bash` in
+/// `… | echo $(bash)`. The stage itself is not asked.
+fn worded_target(stage: Node<'_>, s: &str, deadline: Instant) -> Option<Target> {
+    if !may_substitute(&s[stage.byte_range()]) {
+        return None;
+    }
+    let mut ask = |command| command_target(command, s, deadline, 0, &[]);
+    let mut cursor = stage.walk();
+    stage
+        .named_children(&mut cursor)
+        .find_map(|word| among_readers(word, s, deadline, false, &[], &mut ask))
 }
 /// The stages of `pipeline` that may read the input that the pipeline is
 /// given: the first, and with `through` each later one as long as every stage
@@ -2812,9 +2832,15 @@ impl Scan {
         }
         // A group, an `if`, a loop or a `case` hands what is piped to it to
         // the commands inside it. They are asked as they are for a redirect.
-        let grouped = next
-            .filter(|next| holds_commands(next.kind()))
-            .and_then(|group| reader_target(group, s, self.deadline, &mut layer.fed));
+        // So does a substitution among the words of the next stage, which
+        // runs its commands with that stage's input.
+        let grouped = match next {
+            Some(group) if holds_commands(group.kind()) => {
+                reader_target(group, s, self.deadline, &mut layer.fed)
+            }
+            Some(stage) if destination.is_none() => worded_target(stage, s, self.deadline),
+            _ => None,
+        };
         // The installer preview does not look through a redirect.
         let to_shell =
             redirected.is_none() && destination.as_ref().is_some_and(|(name, _)| shell(name));
