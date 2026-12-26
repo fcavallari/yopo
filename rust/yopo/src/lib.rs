@@ -826,6 +826,12 @@ fn wrapper_setting(wrapper: &str, word: &str) -> usize {
         _ => 0,
     }
 }
+/// Whether `word` is the descriptor of the redirect that follows it, which
+/// the grammar reads as a word: the `0` of `0<`. It is not a word of the
+/// command.
+fn descriptor(word: &Node<'_>, s: &str) -> bool {
+    word.kind() == "number" && s[word.end_byte()..].starts_with(['<', '>'])
+}
 /// The words that the grammar hangs on the redirect `n` and that the shell
 /// hands to the command: `dump-keychain` in `security 2>/dev/null dump-keychain`.
 /// A redirect has one target, which is not among them.
@@ -849,9 +855,7 @@ fn hung<'t>(n: Node<'t>, s: &str) -> Vec<Node<'t>> {
                 .collect();
             // The grammar reads the descriptor number of the redirect that
             // follows as a word here: the `0` in `>& /dev/tcp/… 0>&1`.
-            if words.last().is_some_and(|word| {
-                word.kind() == "number" && s[word.end_byte()..].starts_with(['<', '>'])
-            }) {
+            if words.last().is_some_and(|word| descriptor(word, s)) {
                 words.pop();
             }
             words
@@ -1193,10 +1197,11 @@ fn runs_parameter(code: &str, filled: &dyn Fn(&str) -> bool, deadline: Instant) 
 /// interpreter.
 fn runs_word(n: Node<'_>, s: &str, holds: &dyn Fn(&Node<'_>) -> bool) -> bool {
     let mut cursor = n.walk();
+    let arguments = n.children_by_field_name("argument", &mut cursor);
     let words: Vec<_> = n
         .child_by_field_name("name")
         .into_iter()
-        .chain(n.children_by_field_name("argument", &mut cursor))
+        .chain(arguments.filter(|word| !descriptor(word, s)))
         .chain(hung_words(n, s))
         .collect();
     let mut at = 0;
@@ -2606,14 +2611,9 @@ enum Behind<'t> {
 /// As `staged`, and also says when `xargs` runs what it reads as the command.
 fn behind_wrappers<'t>(command: Node<'t>, source: &str, any_shell: bool) -> Option<Behind<'t>> {
     let mut cursor = command.walk();
-    // The grammar reads the `0` of `0<` as an argument. It is the descriptor
-    // of the redirect that follows, not a word of the command.
-    let descriptor = |word: &Node<'_>| {
-        word.kind() == "number" && source[word.end_byte()..].starts_with(['<', '>'])
-    };
     let arguments = command.children_by_field_name("argument", &mut cursor);
     let words: Vec<_> = std::iter::once(command.child_by_field_name("name")?)
-        .chain(arguments.filter(|word| !descriptor(word)))
+        .chain(arguments.filter(|word| !descriptor(word, source)))
         .chain(hung_words(command, source))
         .collect();
     let name = |word: &Node| normalized_name(&source[word.byte_range()]);
@@ -3103,8 +3103,12 @@ impl Scan {
             return;
         };
         let mut cursor = n.walk();
+        // The descriptor of a redirect is left out, as the sinks leave it out.
+        let arguments = n
+            .children_by_field_name("argument", &mut cursor)
+            .filter(|word| !descriptor(word, s));
         let mut words = std::iter::once(text(cmd))
-            .chain(n.children_by_field_name("argument", &mut cursor).map(text))
+            .chain(arguments.map(text))
             .chain(hung.iter().map(|word| text(*word)));
         let mut resolved = String::new();
         let mut elevated = false;

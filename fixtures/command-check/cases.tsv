@@ -310,3 +310,5 @@
 10|0|-|sudo -E ls
 10|1|partial|sudo '--unknown' security dump-keychain
 10|1|partial|command '-v' security dump-keychain
+11|1|keychain-access|sudo 0</dev/null security dump-keychain
+10|0|-|sudo 0</dev/null ls
