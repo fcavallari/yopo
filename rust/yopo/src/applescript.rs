@@ -298,7 +298,9 @@ impl Scan {
                 }
             };
         }
-        if !whole {
+        // With no text to read, the script comes from somewhere else, such as
+        // standard input after `-l AppleScript` alone.
+        if !whole || parts.is_empty() {
             self.report.partial(line);
         }
         if parts.is_empty() {

@@ -172,6 +172,8 @@ fn option(lang: Lang, word: &str) -> Word {
             "-e" => Word::Code(2),
             "-l" | "-s" => Word::Valued,
             "-i" => Word::Alone,
+            // The language or the flags attached to their option.
+            _ if attached("-l") || attached("-s") => Word::Alone,
             _ => Word::Unknown,
         },
     }
