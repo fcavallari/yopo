@@ -1385,8 +1385,8 @@ fn handed_code(stage: &Stage<'_>, s: &str, text: &str) -> Option<String> {
         _ => Some(text.split_whitespace().next()?.to_owned()),
     }
 }
-/// The process substitutions that redirects set as the standard input of the
-/// command `n`.
+/// The process substitutions that redirects set as the standard input of `n`:
+/// a command, or a statement that holds commands, such as a group.
 pub(crate) fn input_substitutions<'t>(n: Node<'t>, s: &str) -> Vec<Node<'t>> {
     let linked = |redirect: Node<'t>| {
         redirect
@@ -1410,7 +1410,7 @@ pub(crate) fn input_substitutions<'t>(n: Node<'t>, s: &str) -> Vec<Node<'t>> {
                     parent
                         .children_by_field_name("redirect", &mut cursor)
                         .filter(|redirect| redirect.kind() == "file_redirect")
-                        .filter(|redirect| owner(*redirect).is_some_and(|c| c.id() == n.id()))
+                        .filter(|redirect| redirected(*redirect).is_some_and(|c| c.id() == n.id()))
                         .filter_map(linked),
                 );
             }
@@ -1498,7 +1498,8 @@ fn misread_here_string<'t>(n: Node<'t>, s: &str) -> Option<Node<'t>> {
     n.child_by_field_name("destination")
 }
 /// The text that each here-string and each here-document sets as the standard
-/// input of the command `n`: `None` for text that exists only at run time.
+/// input of `n`, a command or a statement that holds commands, such as a
+/// group: `None` for text that exists only at run time.
 fn here_texts(n: Node<'_>, s: &str) -> Vec<Option<String>> {
     let standard_input = |redirect: &Node<'_>| {
         let descriptor = match redirect.child_by_field_name("descriptor") {
@@ -1539,7 +1540,7 @@ fn here_texts(n: Node<'_>, s: &str) -> Vec<Option<String>> {
                     parent
                         .children(&mut cursor)
                         .filter(|redirect| redirect.kind().ends_with("_redirect"))
-                        .filter(|redirect| owner(*redirect).is_some_and(|c| c.id() == n.id()))
+                        .filter(|redirect| redirected(*redirect).is_some_and(|c| c.id() == n.id()))
                         .filter_map(text),
                 );
             }
@@ -2482,6 +2483,12 @@ impl Scan {
                     }
                     self.report.partial(at);
                 }
+                // A group, an `if`, a loop or a `case` hands the input that
+                // is set for it to the commands inside.
+                kind if holds_commands(kind) => {
+                    self.group_input(n, s, (at, depth), &mut layer);
+                    self.report.partial(at);
+                }
                 _ => self.report.partial(at),
             }
             let nodes = children(n).collect::<Vec<_>>();
@@ -3124,9 +3131,15 @@ impl Scan {
                         _ => self.report.partial(line),
                     }
                     // A shell that the code starts reads the input that is set
-                    // for this one.
+                    // for this one, and what the stage before a pipe prints.
                     if !xargs {
                         self.set_input(n, s, (line, depth), layer.decoded_stage);
+                    }
+                    if !xargs
+                        && let Some(prev) = stage_before(n, s, self.deadline)
+                        && command_target(n, s, self.deadline, 0) == Some(Target::Shell)
+                    {
+                        self.shell_input(prev, s, (line, depth), decoded(prev), Reader::Program);
                     }
                 } else {
                     let prev = (!xargs)
@@ -3207,7 +3220,6 @@ impl Scan {
         at: (usize, usize),
         decoded: Option<usize>,
     ) -> bool {
-        let (line, depth) = at;
         let substitutions = input_substitutions(n, s);
         let texts = here_texts(n, s);
         if substitutions.is_empty() && texts.is_empty()
@@ -3215,7 +3227,45 @@ impl Scan {
         {
             return false;
         }
-        for substitution in &substitutions {
+        self.read_input(&substitutions, &texts, s, at, decoded);
+        true
+    }
+
+    /// Read what is set as the standard input of `n`, a group in braces or in
+    /// parentheses, an `if`, a loop or a `case`, where the first command
+    /// inside that runs that input is a shell: what the stage before a pipe
+    /// prints, a process substitution, and the text of a here-string or a
+    /// here-document. Each is read as it is for the shell itself. `at` is the
+    /// line of the group and its depth.
+    fn group_input(&mut self, n: Node<'_>, s: &str, at: (usize, usize), layer: &mut Layer) {
+        let prev = stage_before(n, s, self.deadline);
+        let substitutions = input_substitutions(n, s);
+        let texts = here_texts(n, s);
+        if prev.is_none() && substitutions.is_empty() && texts.is_empty()
+            || reader_target(n, s, self.deadline, &mut layer.fed) != Some(Target::Shell)
+        {
+            return;
+        }
+        if let Some(prev) = prev {
+            let decoded = layer.decoded_stage == Some(prev.id());
+            self.shell_input(prev, s, at, decoded, Reader::Program);
+        }
+        self.read_input(&substitutions, &texts, s, at, layer.decoded_stage);
+    }
+
+    /// Read the process substitutions and the texts of here-strings and
+    /// here-documents that are set as the standard input of a shell, or of a
+    /// group whose shell reads it. `at` and `decoded` are as for `set_input`.
+    fn read_input(
+        &mut self,
+        substitutions: &[Node<'_>],
+        texts: &[Option<String>],
+        s: &str,
+        at: (usize, usize),
+        decoded: Option<usize>,
+    ) {
+        let (line, depth) = at;
+        for substitution in substitutions {
             // The output of one statement, or of the last stage of one
             // pipeline. Several statements all print there.
             let only = Some(*substitution)
@@ -3236,7 +3286,7 @@ impl Scan {
                 }
             }
         }
-        for text in &texts {
+        for text in texts {
             match text {
                 // The shell runs as its own process, as one given code does.
                 Some(text) if !text.trim().is_empty() => {
@@ -3245,7 +3295,6 @@ impl Scan {
                 _ => self.report.partial(line),
             }
         }
-        true
     }
 
     fn pipe_shell(&mut self, line: usize) {

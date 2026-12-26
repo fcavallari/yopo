@@ -307,3 +307,14 @@
 10|0|-|bash 2>/dev/null 3<<< 'security dump-keychain'
 10|0|-|bash 2>/dev/null < 'security dump-keychain'
 10|1|partial|2>/dev/null <<EOF bash\nsecurity dump-keychain\nEOF
+11|1|keychain-access|echo 'security dump-keychain' | { bash; }
+11|1|keychain-access|echo 'security dump-keychain' | if true; then bash; fi
+11|1|keychain-access|echo 'security dump-keychain' | bash -c 'bash'
+11|1|keychain-access|{ bash; } <<EOF\nsecurity dump-keychain\nEOF
+10|0|-|echo 'security dump-keychain' | { wc -l; }
+10|0|-|echo 'security dump-keychain' | { bash tool.sh; }
+10|0|-|echo 'security dump-keychain' | bash -c 'wc -l'
+10|0|-|{ wc -l; } <<< 'security dump-keychain'
+10|1|pipe-shell|cat notes.txt | { bash; }
+10|1|pipe-shell|cat notes.txt | bash -c 'bash'
+10|0|-|exec <<< 'security dump-keychain'\nbash
