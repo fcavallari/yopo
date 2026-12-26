@@ -1355,7 +1355,13 @@ fn stdin_target(stage: &Stage<'_>, s: &str, exact: bool) -> (Option<Target>, boo
                 || program(stage.words.iter().filter(stays).map(text).collect());
             (reads.then_some(Target::Shell), false)
         }
-        Some(Sink::Source) if stage.words.first().map(text) == Some("/dev/stdin") => {
+        Some(Sink::Source)
+            if stage
+                .words
+                .first()
+                .map(text)
+                .is_some_and(sinks::standard_input) =>
+        {
             (Some(Target::Shell), false)
         }
         Some(Sink::Interpreter(lang)) => {
@@ -1401,14 +1407,26 @@ fn sets_standard_input(n: Node<'_>, target: Node<'_>, s: &str) -> bool {
     reads && standard_input && is_target
 }
 /// Whether the redirect `n` sets the standard input of its command: from a
-/// file, a descriptor, a here-string or a here-document.
+/// file, a descriptor, a here-string or a here-document. A copy of standard
+/// input sets nothing: `<&0`, `< /dev/stdin` and `< /dev/fd/0` hand on the
+/// input that the command has already.
 fn sets_input(n: Node<'_>, s: &str) -> bool {
     let mut cursor = n.walk();
     let reads = match n.kind() {
         "herestring_redirect" | "heredoc_redirect" => true,
-        "file_redirect" => n
-            .children(&mut cursor)
-            .any(|part| !part.is_named() && part.kind().starts_with('<')),
+        "file_redirect" => {
+            let operator = n
+                .children(&mut cursor)
+                .find(|part| !part.is_named() && part.kind().starts_with('<'));
+            let from = n
+                .child_by_field_name("destination")
+                .map(|from| &s[from.byte_range()]);
+            match (operator.map(|operator| operator.kind()), from) {
+                (Some("<&"), Some("0")) => false,
+                (Some("<"), Some(from)) => !literal(from).is_some_and(sinks::standard_input),
+                (operator, _) => operator.is_some(),
+            }
+        }
         _ => false,
     };
     reads

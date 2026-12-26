@@ -226,7 +226,7 @@ fn walk(lang: Lang, args: &[&str]) -> Program {
     };
     let mut at = 0;
     while let Some(word) = args.get(at) {
-        if matches!(*word, "-" | "/dev/stdin") {
+        if *word == "-" || standard_input(word) {
             return settled(Stdin::Program);
         }
         if !word.starts_with('-') {
@@ -289,6 +289,11 @@ fn shell_file(args: &[&str], at: usize) -> bool {
     i == at
 }
 
+/// Whether `path` names standard input, as a file that a command is given.
+pub(crate) fn standard_input(path: &str) -> bool {
+    matches!(path, "/dev/stdin" | "/dev/fd/0")
+}
+
 /// What a shell given `args` does with its standard input. It reads its
 /// program there when no `-c` stands among its options and no script is named.
 /// It also does after `-s`, or when the script named is standard input itself.
@@ -303,7 +308,7 @@ pub(crate) fn shell_stdin(args: &[&str]) -> Stdin {
         match word {
             // The options end here, so the next word is the script.
             "-" | "--" => {
-                return program(forced || words.next().is_none_or(|w| w == "/dev/stdin"));
+                return program(forced || words.next().is_none_or(standard_input));
             }
             "--rcfile" | "--init-file" => {
                 words.next();
@@ -321,7 +326,7 @@ pub(crate) fn shell_stdin(args: &[&str]) -> Stdin {
                     words.next();
                 }
             }
-            _ => return program(forced || word == "/dev/stdin"),
+            _ => return program(forced || standard_input(word)),
         }
     }
     Stdin::Program
