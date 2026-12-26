@@ -436,34 +436,37 @@ fn stage_command<'t>(stage: Node<'t>, s: &str) -> Option<Stage<'t>> {
         .and_then(|command| unwrapped_stage(command, s))
 }
 
-/// Whether a statement inside the process substitution `n` prints what a store
-/// holds: a command that reads one, or a pipeline that ends in such a command.
-/// The statements of a list, a group, a branch and a loop are asked too. The
-/// body of a function and a substitution are not. False when the deadline
-/// passes; the walk of the layer records that.
+/// Whether `n` prints what a store holds. `n` is a statement, such as the
+/// group that is a stage of a pipeline, or a process substitution, whose
+/// statements are then asked: a command that reads a store, or a pipeline that
+/// ends in such a command. The statements of a list, a group, a branch and a
+/// loop are asked too. The body of a function and a substitution are not.
+/// False when the deadline passes; the walk of the layer records that.
 fn prints_store(n: Node<'_>, s: &str, deadline: Instant) -> bool {
-    let reads = |stage: Node<'_>| {
-        stage_command(stage, s).is_some_and(|stage| reads_store(&stage.name, &stage.words, s))
+    let mut nodes = if n.kind() == "process_substitution" {
+        let mut cursor = n.walk();
+        n.named_children(&mut cursor).collect()
+    } else {
+        vec![n]
     };
-    let mut cursor = n.walk();
-    let mut nodes: Vec<_> = n.named_children(&mut cursor).collect();
     while let Some(n) = nodes.pop() {
         if Instant::now() > deadline {
             return false;
         }
         match n.kind() {
-            "command" if reads(n) => return true,
-            "command" | "function_definition" | "command_substitution" | "process_substitution" => {
+            "command" => {
+                let reads = unwrapped_stage(n, s)
+                    .is_some_and(|stage| reads_store(&stage.name, &stage.words, s));
+                if reads {
+                    return true;
+                }
             }
+            "function_definition" | "command_substitution" | "process_substitution" => (),
             // The last stage prints what the pipeline prints.
             "pipeline" => nodes.extend(last_stage(n)),
-            // Around a command, or around a pipeline, whose last stage it then
-            // belongs to. Which stream the redirect names is not asked.
-            "redirected_statement" if reads(n) => return true,
-            "redirected_statement" => nodes.extend(
-                n.child_by_field_name("body")
-                    .filter(|body| !matches!(body.kind(), "command" | "pipeline")),
-            ),
+            // Around a command, a group, or a pipeline, whose last stage it
+            // then belongs to. Which stream the redirect names is not asked.
+            "redirected_statement" => nodes.extend(n.child_by_field_name("body")),
             _ if n.named_child_count() > 0 => {
                 let mut cursor = n.walk();
                 nodes.extend(n.named_children(&mut cursor));
@@ -591,7 +594,8 @@ impl Feeds {
         };
         if self.read.insert(pipeline.id()) {
             let mut cursor = pipeline.walk();
-            let mut previous: Option<Stage<'_>> = None;
+            // The stage before, and the command that it runs, if it is one.
+            let mut previous: Option<(Node<'_>, Option<Stage<'_>>)> = None;
             for child in pipeline.named_children(&mut cursor) {
                 if Instant::now() > deadline {
                     return None;
@@ -602,11 +606,19 @@ impl Feeds {
                 let command = stage_command(child, s);
                 // Behind `xargs`, a command takes the stage before as arguments.
                 let reads = !command.as_ref().is_some_and(|stage| stage.reads_pipe);
-                if let Some(Stage {
-                    name, words, own, ..
-                }) = previous
-                {
-                    if reads_store(&name, &words, s) {
+                // A stage that is no command is walked only for a command
+                // that can send what the stage prints, so that every other
+                // pipeline costs what it did.
+                let sends = command
+                    .as_ref()
+                    .is_some_and(|stage| matches!(stage.name.as_str(), "curl" | "wget"));
+                if let Some((before, stage)) = &previous {
+                    let prints = match stage {
+                        Some(stage) => reads_store(&stage.name, &stage.words, s),
+                        // A group, an `if`, a loop or a `case`.
+                        None => sends && prints_store(*before, s, deadline),
+                    };
+                    if prints {
                         let stages = if reads {
                             &mut self.fed
                         } else {
@@ -614,6 +626,14 @@ impl Feeds {
                         };
                         stages.insert(child.id());
                     }
+                }
+                if let Some((
+                    _,
+                    Some(Stage {
+                        name, words, own, ..
+                    }),
+                )) = previous
+                {
                     if !reads && names_store(&words, s) {
                         self.named.insert(child.id());
                     }
@@ -626,7 +646,7 @@ impl Feeds {
                         self.printed.insert(child.id(), only.byte_range());
                     }
                 }
-                previous = command;
+                previous = Some((child, command));
             }
         }
         Some(stage.id())
