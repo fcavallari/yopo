@@ -254,6 +254,9 @@ impl Scan {
         let mut parts = Vec::new();
         // Whether every word is one of those, or the `-e` in front of it.
         let mut whole = !raw.is_empty();
+        // Whether a `-l` names AppleScript, or a language that exists only at
+        // run time, and whether one names another language.
+        let (mut apple, mut other) = (false, false);
         let mut at = 0;
         while let Some(word) = raw.get(at) {
             at += match literal(word) {
@@ -275,16 +278,14 @@ impl Scan {
                         _ => (Some(Some(attached)), 1),
                     };
                     match language {
-                        Some(Some("AppleScript")) => (),
+                        Some(Some("AppleScript")) => apple = true,
+                        // In another letter case, or one that exists only at
+                        // run time, which may be AppleScript.
                         Some(Some(name)) if name.eq_ignore_ascii_case("AppleScript") => {
-                            whole = false;
+                            (apple, whole) = (true, false);
                         }
-                        // One that exists only at run time may be AppleScript.
-                        Some(None) => whole = false,
-                        _ => {
-                            self.report.partial(line);
-                            return;
-                        }
+                        Some(None) => (apple, whole) = (true, false),
+                        _ => other = true,
                     }
                     words
                 }
@@ -307,6 +308,15 @@ impl Scan {
                 }
             };
         }
+        // Another language is not read here. The manual of `osascript` does
+        // not say which `-l` it honours when several are given, so where they
+        // disagree the texts are read as AppleScript too, with partial
+        // coverage.
+        if other && !apple {
+            self.report.partial(line);
+            return;
+        }
+        whole &= !other;
         // With no text to read, the script comes from somewhere else, such as
         // standard input after `-l AppleScript` alone.
         if !whole || parts.is_empty() {
