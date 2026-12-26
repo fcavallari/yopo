@@ -291,9 +291,31 @@ fn shell_file(args: &[&str], at: usize) -> bool {
     i == at
 }
 
+/// The descriptor that `path` names as a file that a command is given: the
+/// `3` of `/dev/fd/3`, and `0` for `/dev/stdin`. A slash written twice and a
+/// `.` between two slashes change nothing in a path, so `/dev//stdin` and
+/// `/dev/./fd/0` name what the plain spellings name.
+pub(crate) fn descriptor(path: &str) -> Option<&str> {
+    if !path.starts_with('/') {
+        return None;
+    }
+    let mut parts = path
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".");
+    match (parts.next()?, parts.next()?, parts.next(), parts.next()) {
+        ("dev", "stdin", None, None) => Some("0"),
+        ("dev", "fd", Some(number), None)
+            if !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            Some(number)
+        }
+        _ => None,
+    }
+}
+
 /// Whether `path` names standard input, as a file that a command is given.
 pub(crate) fn standard_input(path: &str) -> bool {
-    matches!(path, "/dev/stdin" | "/dev/fd/0")
+    descriptor(path) == Some("0")
 }
 
 /// What a shell given `args` does with its standard input. It reads its
