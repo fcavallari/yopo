@@ -2,7 +2,7 @@
 
 use super::actions::upload_argument;
 use super::explain::command_name;
-use super::{Scan, Stage, input_substitutions, last_stage, literal, unwrapped_stage};
+use super::{Scan, Stage, input_files, input_substitutions, last_stage, literal, unwrapped_stage};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -126,6 +126,11 @@ pub(crate) fn wallet_file(path: &str) -> bool {
     path.ends_with("/wallet.dat")
         || path.contains("/Electrum/wallets/")
         || path.contains("/Exodus/exodus.wallet/")
+}
+
+/// Whether the path is a credential, browser or wallet store.
+fn store_file(path: &str) -> bool {
+    credential_file(path) || browser_file(path) || wallet_file(path)
 }
 
 pub(crate) fn launch_folder(path: &str) -> bool {
@@ -698,9 +703,7 @@ impl Scan {
             if let Some((value, from_stdin)) = upload_argument(name, &[option, next]) {
                 uploads = true;
                 stdin |= from_stdin || reads_stdin(option, value);
-                sensitive |= named_file(option, value).is_some_and(|path| {
-                    credential_file(path) || browser_file(path) || wallet_file(path)
-                });
+                sensitive |= named_file(option, value).is_some_and(store_file);
                 values.push((option, value, attached.is_empty()));
                 open = (attached.is_empty() && at + 1 == options.len()).then_some(option);
             }
@@ -711,11 +714,15 @@ impl Scan {
                 None => self.report.partial(line),
             }
             // A substitution set as standard input feeds the upload as the
-            // stage before a pipe does.
+            // stage before a pipe does, and a store set as standard input is
+            // what the upload sends.
             sensitive = sensitive
                 || input_substitutions(n, s)
                     .into_iter()
-                    .any(|inner| prints_store(inner, s, self.deadline));
+                    .any(|inner| prints_store(inner, s, self.deadline))
+                || input_files(n, s)
+                    .into_iter()
+                    .any(|file| store_file(&path_text(&s[file.byte_range()])));
         }
         // Behind `xargs`, what the stage before prints is the data where the
         // placeholder stands in the value of an upload option, or where such

@@ -1301,10 +1301,32 @@ fn handed_code(stage: &Stage<'_>, s: &str, text: &str) -> Option<String> {
 /// The process substitutions that redirects set as the standard input of the
 /// command `n`.
 pub(crate) fn input_substitutions<'t>(n: Node<'t>, s: &str) -> Vec<Node<'t>> {
+    input_targets(n, &|redirect, target| {
+        sets_standard_input(redirect, target, s)
+    })
+}
+/// The files that redirects set as the standard input of the command `n`, as
+/// in `< file` or `0< file`. A word that the grammar hung on the redirect is
+/// not among them: the shell hands it to the command.
+pub(crate) fn input_files<'t>(n: Node<'t>, s: &str) -> Vec<Node<'t>> {
+    input_targets(n, &|redirect, target| {
+        let mut cursor = redirect.walk();
+        target.kind() != "process_substitution"
+            && redirect
+                .children(&mut cursor)
+                .any(|part| part.kind() == "<")
+            && redirect
+                .child_by_field_name("descriptor")
+                .is_none_or(|descriptor| &s[descriptor.byte_range()] == "0")
+    })
+}
+/// The targets of the redirects of the command `n` for which `sets` holds.
+/// `sets` is given a redirect and its target.
+fn input_targets<'t>(n: Node<'t>, sets: &dyn Fn(Node<'t>, Node<'t>) -> bool) -> Vec<Node<'t>> {
     let linked = |redirect: Node<'t>| {
         redirect
             .child_by_field_name("destination")
-            .filter(|target| sets_standard_input(redirect, *target, s))
+            .filter(|target| sets(redirect, *target))
     };
     // A redirect written before the name is part of the command.
     let mut cursor = n.walk();
