@@ -2300,6 +2300,23 @@ fn shell_text_in_a_here_document_or_a_here_string_is_read() {
         assert!(!has(&report, "pipe-shell"), "{sample}");
         assert_ne!(report.coverage(), COMPLETE, "{sample}");
     }
+    // Not read, and never clean. The grammar does not accept a here-string
+    // after another redirect. Behind `xargs` the text is the words of the
+    // command. A group, and a command that prints the text on, are not
+    // followed.
+    for sample in [
+        "bash 2>/dev/null <<< 'security dump-keychain'",
+        "bash </dev/null <<< 'security dump-keychain'",
+        "xargs bash <<< 'security dump-keychain'",
+        "xargs -I{} bash <<< 'security dump-keychain'",
+        "{ bash; } <<< 'security dump-keychain'",
+        "cat <<EOF | bash\nsecurity dump-keychain\nEOF",
+    ] {
+        let report = check(sample);
+        assert_eq!(report.code(), 10, "{sample}: {report:?}");
+        assert!(has(&report, "partial"), "{sample}");
+        assert_ne!(report.coverage(), COMPLETE, "{sample}");
+    }
 }
 
 #[test]
