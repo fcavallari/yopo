@@ -1274,24 +1274,29 @@ fn code_target(stage: &Stage<'_>, s: &str) -> Option<Target> {
 /// the text: it reads quotes and backslashes, which Yopo does not follow.
 fn handed_code(stage: &Stage<'_>, s: &str, text: &str) -> Option<String> {
     let words = stage_words(stage, s);
-    // With `-I`, the placeholder stands for a line of the text.
-    let lines = stage.placeholder.as_ref().is_some_and(|p| !p.whole);
-    // What `xargs` hands on first: all of the text, its line or its first word.
-    let item = if stage.null {
-        text
-    } else if text.contains(['\'', '"', '\\']) {
+    let code = shell_code(&words)?;
+    if !stage.null && text.contains(['\'', '"', '\\']) {
         return None;
-    } else if lines {
-        Some(text.trim()).filter(|line| !line.contains('\n'))?
-    } else {
-        text.split_whitespace().next()?
-    };
-    Some(match (shell_code(&words)?, &stage.placeholder) {
+    }
+    // With `-I`, the placeholder stands for a line of the text, and the code
+    // runs once for each line. So every line is read, in order: a harmless
+    // first line does not hide the ones after it. `xargs` skips a line that is
+    // blank and drops the blanks around the others. With `-0`, all of the
+    // text is one item.
+    let lines = || text.lines().map(str::trim).filter(|line| !line.is_empty());
+    match (code, &stage.placeholder) {
         (Some(code), Some(placeholder)) if !placeholder.whole => {
-            words[code].replace(&placeholder.text, item)
+            let filled = |item: &str| words[code].replace(&placeholder.text, item);
+            if stage.null {
+                return Some(filled(text));
+            }
+            let runs: Vec<_> = lines().map(filled).collect();
+            (!runs.is_empty()).then(|| runs.join("\n"))
         }
-        _ => item.to_owned(),
-    })
+        // What `xargs` hands on first: all of the text, or its first word.
+        _ if stage.null => Some(text.to_owned()),
+        _ => Some(text.split_whitespace().next()?.to_owned()),
+    }
 }
 /// The process substitutions that redirects set as the standard input of the
 /// shell `n`, where the shell reads its program there.
