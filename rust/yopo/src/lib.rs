@@ -717,38 +717,7 @@ fn wrapper_setting(wrapper: &str, word: &str) -> usize {
             _ => 0,
         };
     }
-    // Short options that take a value, and the long forms that take one as a
-    // separate word. Short options can be bundled (`-Eu root`); a value can
-    // also be attached (`-uroot`), which is then a single word.
-    let (short, long): (&str, &[&str]) = match wrapper {
-        "sudo" => (
-            "ughpCDRTUrt",
-            &[
-                "--user",
-                "--group",
-                "--host",
-                "--prompt",
-                "--close-from",
-                "--chdir",
-                "--chroot",
-                "--command-timeout",
-                "--other-user",
-                "--role",
-                "--type",
-            ],
-        ),
-        "env" => ("uCP", &["--unset", "--chdir"]),
-        "exec" => ("a", &[]),
-        "timeout" => ("ks", &["--kill-after", "--signal"]),
-        "time" => ("o", &[]),
-        "nice" => ("n", &[]),
-        "caffeinate" => ("tw", &[]),
-        "xargs" => ("EIJLnPRSs", &[]),
-        "stdbuf" => ("eio", &["--error", "--input", "--output"]),
-        "script" => ("tT", &[]),
-        "doas" => ("aCu", &[]),
-        _ => ("", &[]),
-    };
+    let (short, long) = valued_options(wrapper);
     let valued = match word.strip_prefix('-') {
         Some(_) if word.starts_with("--") => long.contains(&word),
         Some(cluster) => {
@@ -825,6 +794,74 @@ fn wrapper_setting(wrapper: &str, word: &str) -> usize {
         _ if word.starts_with('-') || assignment => 1,
         _ => 0,
     }
+}
+/// The short options of a wrapper that take a value, and the long forms that
+/// take one as a separate word. Short options can be bundled (`-Eu root`); a
+/// value can also be attached (`-uroot`), which is then a single word.
+fn valued_options(wrapper: &str) -> (&'static str, &'static [&'static str]) {
+    match wrapper {
+        "sudo" => (
+            "ughpCDRTUrt",
+            &[
+                "--user",
+                "--group",
+                "--host",
+                "--prompt",
+                "--close-from",
+                "--chdir",
+                "--chroot",
+                "--command-timeout",
+                "--other-user",
+                "--role",
+                "--type",
+            ],
+        ),
+        "env" => ("uCP", &["--unset", "--chdir"]),
+        "exec" => ("a", &[]),
+        "timeout" => ("ks", &["--kill-after", "--signal"]),
+        "time" => ("o", &[]),
+        "nice" => ("n", &[]),
+        "caffeinate" => ("tw", &[]),
+        "xargs" => ("EIJLnPRSs", &[]),
+        "stdbuf" => ("eio", &["--error", "--input", "--output"]),
+        "script" => ("tT", &[]),
+        "doas" => ("aCu", &[]),
+        _ => ("", &[]),
+    }
+}
+/// Whether `word` is an option that makes a wrapper start a shell where no
+/// command is written after it: `-s` or `-i` of `sudo`, alone or in a cluster
+/// such as `-Es`, their long forms, and `-s` of `doas`. That shell reads its
+/// program from standard input.
+fn starts_shell(wrapper: &str, word: &str) -> bool {
+    let letters = match wrapper {
+        "sudo" if matches!(word, "--shell" | "--login") => return true,
+        "sudo" => "si",
+        "doas" => "s",
+        _ => return false,
+    };
+    let (valued, _) = valued_options(wrapper);
+    // The letters after one that takes a value are that value.
+    !word.starts_with("--")
+        && word.strip_prefix('-').is_some_and(|cluster| {
+            cluster
+                .chars()
+                .take_while(|c| !valued.contains(*c))
+                .any(|c| letters.contains(c))
+        })
+}
+/// Whether `word` is an option that makes `script` play a recorded session
+/// back: `-p`, or `-T`, which implies it. It then starts no shell.
+fn plays_back(wrapper: &str, word: &str) -> bool {
+    wrapper == "script"
+        && !word.starts_with("--")
+        && word.strip_prefix('-').is_some_and(|cluster| {
+            // The letters after `-t` are its value.
+            cluster
+                .chars()
+                .take_while(|c| *c != 't')
+                .any(|c| matches!(c, 'p' | 'T'))
+        })
 }
 /// Whether `word` is the descriptor of the redirect that follows it, which
 /// the grammar reads as a word: the `0` of `0<`. It is not a word of the
@@ -1843,7 +1880,7 @@ fn command_target(
         Behind::Command(stage) => fed_target(&stage, s, true, deadline, copies)
             .0
             .or_else(|| coded_target(&stage, s, deadline, depth)),
-        Behind::Input => Some(Target::Shell),
+        Behind::Input | Behind::Shell(_) => Some(Target::Shell),
         Behind::Streams => None,
     }
 }
@@ -2071,7 +2108,7 @@ fn coded_command(
         return Some(Target::Shell);
     }
     let base = basename(&name);
-    if !wrapper(base) && sinks::sink(base).is_none() && !matches!(base, "trap" | "find") {
+    if !wrapper(base) && sinks::sink(base).is_none() && !matches!(base, "trap" | "find" | "su") {
         return None;
     }
     if let Some(found) = command_target(command, s, deadline, depth, copies) {
@@ -2592,7 +2629,7 @@ fn unwrapped_stage<'t>(command: Node<'t>, source: &str) -> Option<Stage<'t>> {
 fn staged<'t>(command: Node<'t>, source: &str, any_shell: bool) -> Option<Stage<'t>> {
     match behind_wrappers(command, source, any_shell)? {
         Behind::Command(stage) => Some(stage),
-        Behind::Input | Behind::Streams => None,
+        Behind::Input | Behind::Shell(_) | Behind::Streams => None,
     }
 }
 /// What stands behind the wrappers in front of a command.
@@ -2603,6 +2640,11 @@ enum Behind<'t> {
     /// appends is the command, or its placeholder stands where the command's
     /// name does, as in `xargs -I{} {}`.
     Input,
+    /// No command is written, and the command that is named here starts a
+    /// shell, which reads its program from standard input: `sudo -s`, `sudo
+    /// -i`, `doas -s`, `script` with at most a file, and `su` with at most a
+    /// login.
+    Shell(String),
     /// No command is written: `exec` stands alone, or behind `builtin`,
     /// `command` or one of zsh's prefixes, and its redirects set the streams
     /// of the commands that follow.
@@ -2635,8 +2677,23 @@ fn behind_wrappers<'t>(command: Node<'t>, source: &str, any_shell: bool) -> Opti
             null: false,
         }
     };
+    // Whether the words after the `su` that is the word `at` are its own
+    // options and at most a login. It then starts the login's shell with no
+    // command. The words after a login go to that shell, and are not read.
+    let logs_in = |at: usize| {
+        let mut login = false;
+        words[at + 1..].iter().all(|word| {
+            match folded(&source[word.byte_range()]).strip_prefix('-') {
+                Some(cluster) => !login && cluster.chars().all(|c| "flm".contains(c)),
+                None => !std::mem::replace(&mut login, true),
+            }
+        })
+    };
     let mut current = name(&words[0])?;
     if !wrapper(&current) {
+        if current == "su" && logs_in(0) {
+            return Some(Behind::Shell(current));
+        }
         return Some(Behind::Command(stage(current, 0)));
     }
     // An option may take a value (`sudo -u root sh`), so which word the wrapper
@@ -2674,6 +2731,9 @@ fn behind_wrappers<'t>(command: Node<'t>, source: &str, any_shell: bool) -> Opti
     let mut reads_pipe = current == "xargs";
     let mut placeholder: Option<Placeholder> = None;
     let mut null = false;
+    // Whether an option of the wrapper starts a shell where no command
+    // follows, and whether one makes `script` play a session back.
+    let (mut starts, mut plays) = (false, false);
     // The words the wrapper takes before the command it runs.
     let mut operands = wrapper_operands(&current);
     let mut at = 1;
@@ -2687,6 +2747,8 @@ fn behind_wrappers<'t>(command: Node<'t>, source: &str, any_shell: bool) -> Opti
             let appended = reads_pipe && current != "xargs" && placeholder.is_none();
             return (appended && at + 1 == words.len()).then_some(Behind::Input);
         }
+        starts |= starts_shell(&current, text);
+        plays |= plays_back(&current, text);
         if current == "xargs" && skipped > 0 {
             let next = words
                 .get(at + 1)
@@ -2710,6 +2772,9 @@ fn behind_wrappers<'t>(command: Node<'t>, source: &str, any_shell: bool) -> Opti
             }
             current = name(word)?;
             if !wrapper(&current) {
+                if current == "su" && !reads_pipe && logs_in(at) {
+                    return Some(Behind::Shell(current));
+                }
                 return Some(Behind::Command(Stage {
                     reads_pipe,
                     placeholder,
@@ -2722,6 +2787,7 @@ fn behind_wrappers<'t>(command: Node<'t>, source: &str, any_shell: bool) -> Opti
             }
             reads_pipe |= current == "xargs";
             operands = wrapper_operands(&current);
+            (starts, plays) = (false, false);
             if loose(&current)
                 && let Some(at) = shell_after(at)
             {
@@ -2739,6 +2805,16 @@ fn behind_wrappers<'t>(command: Node<'t>, source: &str, any_shell: bool) -> Opti
     // nothing, and alone it runs its own `echo`.
     if reads_pipe && current != "xargs" && placeholder.is_none() {
         return Some(Behind::Input);
+    }
+    // The words end at a wrapper that starts a shell with no command. Behind
+    // `xargs`, that shell is given no input to read.
+    let shell = match current.as_str() {
+        "sudo" | "doas" => starts,
+        "script" => !plays,
+        _ => false,
+    };
+    if shell && !reads_pipe {
+        return Some(Behind::Shell(current));
     }
     // `exec` alone, or behind words that leave it the shell's own: `builtin
     // exec` and `command exec` set the shell's streams as `exec` does.
@@ -3247,6 +3323,8 @@ impl Scan {
             }
             // What this command prints is run as a command.
             Some(Behind::Input) => destination = Some(("xargs".to_owned(), Target::Shell)),
+            // The shell that the next stage starts runs it as its program.
+            Some(Behind::Shell(name)) => destination = Some((name, Target::Shell)),
             Some(Behind::Streams) | None => (),
         }
         // A group, an `if`, a loop or a `case` hands what is piped to it to
@@ -3582,6 +3660,22 @@ impl Scan {
                 } else if target.is_some() {
                     self.report.partial(line);
                 }
+            }
+            // A shell that is started with no command reads its program from
+            // standard input, as a shell that is named with no script does.
+            // Which shell it is, and what it reads first, is not known.
+            "sudo" | "doas" | "su" | "script"
+                if matches!(behind_wrappers(n, s, false), Some(Behind::Shell(_))) =>
+            {
+                let prev = n
+                    .prev_named_sibling()
+                    .filter(|_| n.parent().is_some_and(|p| p.kind() == "pipeline"));
+                if let Some(prev) = prev {
+                    let decoded = layer.decoded_stage == Some(prev.id());
+                    self.shell_input(prev, s, (line, depth), decoded, None);
+                }
+                self.set_input(n, s, (line, depth), layer.decoded_stage);
+                self.report.partial(line);
             }
             v if shell(v) => {
                 let decoded = |stage: Node<'_>| layer.decoded_stage == Some(stage.id());
