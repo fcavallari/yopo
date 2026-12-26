@@ -1302,8 +1302,9 @@ fn placed<'a, 'b>(lang: Lang, words: &'a [&'b str], own: usize) -> &'a [&'b str]
     if open { &words[..own] } else { words }
 }
 /// Whether a shell may expand the word `n` to no word at all: an expansion or
-/// a substitution that stands alone outside quotes, or `"$@"` and an array's
-/// `"${x[@]}"`, which leave nothing when there are no elements.
+/// a substitution that stands alone outside quotes, or quotes that hold only
+/// `$@`, `${@}` or an array's `${x[@]}`, which leave nothing when there are no
+/// elements.
 fn vanishes(n: Node<'_>, s: &str) -> bool {
     let bare = |n: Node<'_>| {
         matches!(
@@ -1311,13 +1312,23 @@ fn vanishes(n: Node<'_>, s: &str) -> bool {
             "simple_expansion" | "expansion" | "command_substitution"
         )
     };
-    let text = &s[n.byte_range()];
     match n.kind() {
         "concatenation" => {
             let mut cursor = n.walk();
             n.children(&mut cursor).all(bare)
         }
-        "string" => text == "\"$@\"" || text.starts_with("\"${") && text.ends_with("[@]}\""),
+        // The one expansion between the quotes, when it fills them.
+        "string" => n
+            .named_child(0)
+            .filter(|inner| {
+                n.named_child_count() == 1
+                    && inner.start_byte() == n.start_byte() + 1
+                    && inner.end_byte() + 1 == n.end_byte()
+            })
+            .is_some_and(|inner| {
+                let text = &s[inner.byte_range()];
+                text == "$@" || text.starts_with("${@") || text.contains("[@]")
+            }),
         _ => bare(n),
     }
 }
@@ -1334,11 +1345,14 @@ fn stdin_target(stage: &Stage<'_>, s: &str, exact: bool) -> (Option<Target>, boo
     match sinks::sink(&stage.name) {
         Some(Sink::Shell) => {
             // A word that may expand to nothing may leave the shell no
-            // script, so it is passed over: with `x` not set, `bash $x` is
-            // `bash`.
+            // script: with `x` not set, `bash $x` is `bash`. So the words are
+            // read as they are written and without such words, and the shell
+            // counts when either way leaves its program on standard input.
+            let program = |words: Vec<&str>| sinks::shell_stdin(&words) == Stdin::Program;
             let stays = |word: &&Node<'_>| !vanishes(**word, s);
-            let words: Vec<_> = stage.words.iter().filter(stays).map(text).collect();
-            let reads = !exact || sinks::shell_stdin(&words) == Stdin::Program;
+            let reads = !exact
+                || program(stage.words.iter().map(text).collect())
+                || program(stage.words.iter().filter(stays).map(text).collect());
             (reads.then_some(Target::Shell), false)
         }
         Some(Sink::Source) if stage.words.first().map(text) == Some("/dev/stdin") => {
