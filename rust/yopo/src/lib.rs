@@ -2000,7 +2000,7 @@ fn saved_and_run(
     takers: &[Node<'_>],
     deadline: Instant,
 ) -> Option<Target> {
-    let mut saved = Vec::new();
+    let mut saved = HashSet::new();
     for taker in takers {
         if Instant::now() > deadline {
             return None;
@@ -2010,7 +2010,7 @@ fn saved_and_run(
     if saved.is_empty() {
         return None;
     }
-    let is_saved = |word: &str| literal(word).is_some_and(|word| saved.contains(&basename(word)));
+    let is_saved = |word: &str| literal(word).is_some_and(|word| saved.contains(basename(word)));
     let mut nodes = vec![root];
     while let Some(n) = nodes.pop() {
         if Instant::now() > deadline {
@@ -2452,6 +2452,25 @@ fn among_readers<'t, T>(
 /// that is not written out does not count: it may hold the input of the code.
 fn own_input(n: Node<'_>, s: &str, coded: bool, copies: &[&str]) -> bool {
     sets_own_input(n, s, copies) && !(coded && unwritten_input(n, s))
+}
+/// Whether the stage `stage` is one command whose words a shell expands with
+/// the input of the stage, under a redirect or a `!`. A statement that holds
+/// commands is asked as a reader instead, and a function that is defined
+/// there does not run.
+fn expands_words(stage: Node<'_>) -> bool {
+    let mut n = stage;
+    loop {
+        let inner = match n.kind() {
+            "redirected_statement" => n.child_by_field_name("body"),
+            "negated_command" => n.named_child(0),
+            "function_definition" | "pipeline" | "list" => return false,
+            kind => return !holds_commands(kind),
+        };
+        match inner {
+            Some(inner) => n = inner,
+            None => return false,
+        }
+    }
 }
 /// The kind of sink, among the commands of a substitution in the words of
 /// `stage`, that runs the input `stage` is given: the `bash` in
@@ -3219,8 +3238,10 @@ impl Scan {
             Some(group) if holds_commands(group.kind()) => {
                 reader_target(group, s, self.deadline, &mut layer.fed)
             }
-            Some(stage) if destination.is_none() => worded_target(stage, s, self.deadline)
-                .or_else(|| poured_target(stage, s, self.deadline)),
+            Some(stage) if destination.is_none() && expands_words(stage) => {
+                worded_target(stage, s, self.deadline)
+                    .or_else(|| poured_target(stage, s, self.deadline))
+            }
             _ => None,
         };
         // The installer preview does not look through a redirect.
