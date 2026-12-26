@@ -377,7 +377,7 @@ pub(crate) fn scan(lang: Lang, code: &str, deadline: Instant) -> Option<Tokens> 
 }
 
 /// The positions of the code words when `osascript` is asked for JavaScript.
-fn javascript_words(words: &[&str]) -> Option<Vec<usize>> {
+pub(super) fn javascript_words(words: &[&str]) -> Option<Vec<usize>> {
     let (mut javascript, mut code) = (false, Vec::new());
     let mut at = 0;
     while let Some(option) = words.get(at).and_then(|word| command_name(word)) {

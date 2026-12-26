@@ -2935,8 +2935,20 @@ impl Scan {
                 {
                     self.inline(lang, &code, line, depth);
                 }
+                // The programs that here-strings and here-documents set on
+                // standard input, in the language that the words name.
+                let typed = if xargs {
+                    Vec::new()
+                } else {
+                    self.here_programs(n, s, lang, (args, own), line)
+                };
+                if inline::javascript_words(args).is_some() {
+                    for code in &typed {
+                        self.inline(lang, code, line, depth);
+                    }
+                }
                 self.javascript(&raw, line, depth);
-                self.applescript(&raw, line, depth);
+                self.applescript(&raw, &typed, line, depth);
             }
             "zip" | "tar" | "ditto" => {
                 self.report.add(line,0,"archive","An archive or copy utility appears in the command. Check which files it references.");
@@ -3176,7 +3188,32 @@ impl Scan {
                 self.report.partial(line);
             }
             "source" | "." => {
-                self.dynamic_shell(line);
+                // Given standard input as its file, `source` runs in this
+                // shell what it reads there: the text of a here-string or a
+                // here-document, read as `eval` reads its words, and what a
+                // pipe or a substitution prints, read as it is for a shell.
+                let reads = !xargs && command_target(n, s, self.deadline, 0) == Some(Target::Shell);
+                let texts = if reads { here_texts(n, s) } else { Vec::new() };
+                let mut written = !texts.is_empty();
+                for text in &texts {
+                    match text {
+                        Some(text) if !text.trim().is_empty() => {
+                            self.unobserved(line, "Text passed to the shell", text, depth);
+                        }
+                        _ => written = false,
+                    }
+                }
+                if reads {
+                    if let Some(prev) = stage_before(n, s, self.deadline) {
+                        let decoded = layer.decoded_stage == Some(prev.id());
+                        self.shell_input(prev, s, (line, depth), decoded, Reader::Program);
+                    }
+                    let substitutions = input_substitutions(n, s);
+                    self.read_input(&substitutions, &[], s, (line, depth), layer.decoded_stage);
+                }
+                if !written {
+                    self.dynamic_shell(line);
+                }
                 self.report.partial(line);
             }
             "echo" | "printf" | "ls" | "pwd" | "whoami" | "date" | "id" | "uname" | "base64"
@@ -3200,6 +3237,11 @@ impl Scan {
                             self.piped(n, s, lang, (args, own), line, &mut layer.feeds)
                     {
                         self.inline(lang, &code, line, depth);
+                    }
+                    if !xargs {
+                        for code in self.here_programs(n, s, lang, (args, own), line) {
+                            self.inline(lang, &code, line, depth);
+                        }
                     }
                 }
                 self.report.partial(line);
@@ -3427,6 +3469,36 @@ impl Scan {
         }
         self.piped_code(n, s, lang, placed, line);
         self.piped_program(n, s, lang, placed, line, feeds)
+    }
+
+    /// Note an interpreter `n` that reads its program from a here-string or a
+    /// here-document set as its standard input, and return each such program
+    /// that is static. `own` counts the arguments written before any
+    /// redirect. A program that exists only at run time keeps coverage
+    /// partial.
+    fn here_programs(
+        &mut self,
+        n: Node<'_>,
+        s: &str,
+        lang: Lang,
+        (args, own): (&[&str], usize),
+        line: usize,
+    ) -> Vec<String> {
+        if sinks::stdin(lang, placed(lang, args, own)) != Stdin::Program {
+            return Vec::new();
+        }
+        let texts = here_texts(n, s);
+        if texts.is_empty() {
+            return Vec::new();
+        }
+        // An AppleScript is noted as one after `-e` is, by its own findings.
+        if lang != Lang::Osascript || inline::javascript_words(args).is_some() {
+            self.inline_code(line);
+        }
+        if texts.iter().any(Option::is_none) {
+            self.report.partial(line);
+        }
+        texts.into_iter().flatten().collect()
     }
 
     /// Note an interpreter that reads its program from the previous pipeline stage.

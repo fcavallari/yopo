@@ -318,3 +318,15 @@
 10|1|pipe-shell|cat notes.txt | { bash; }
 10|1|pipe-shell|cat notes.txt | bash -c 'bash'
 10|0|-|exec <<< 'security dump-keychain'\nbash
+11|2|keychain-access|echo start\nsource /dev/stdin <<< 'security dump-keychain'
+11|1|keychain-access|. /dev/stdin <<EOF\nsecurity dump-keychain\nEOF
+11|1|keychain-access|echo 'security dump-keychain' | source /dev/stdin
+11|1|keychain-access|python3 <<EOF\nimport os\nos.system("security dump-keychain")\nEOF
+11|1|keychain-access|osascript <<EOF\ndo shell script "security dump-keychain"\nEOF
+11|1|inline-decode-run|osascript -l JavaScript <<'EOF'\neval(atob("YWxlcnQoMSk="))\nEOF
+10|1|inline-code|python3 <<EOF\nprint(1)\nEOF
+10|0|-|python3 tool.py <<EOF\nimport os\nos.system("security dump-keychain")\nEOF
+10|0|-|osascript tool.scpt <<EOF\ndo shell script "security dump-keychain"\nEOF
+10|1|dynamic-shell|source tool.sh <<< 'security dump-keychain'
+10|1|dynamic-shell|source /dev/stdin 3<<< 'security dump-keychain'
+10|1|dynamic-shell|eval "$(cat)" <<< 'security dump-keychain'
