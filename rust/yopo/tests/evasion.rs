@@ -2695,6 +2695,40 @@ fn a_redirect_after_a_list_belongs_to_its_last_command() {
 }
 
 #[test]
+fn osascript_texts_are_read_as_applescript_where_any_l_names_it() {
+    let has = |report: &yopo_rs::Report, id: &str| report.findings.iter().any(|f| f.id == id);
+    let dump = "'do shell script \"security dump-keychain\"'";
+    let script = "'var a = Application.currentApplication(); \
+                  a.includeStandardAdditions = true; \
+                  a.doShellScript(\"security dump-keychain\")'";
+    // The manual does not say which `-l` wins, so the texts are read under
+    // both languages, with partial coverage.
+    for sample in [
+        format!("osascript -l JavaScript -l AppleScript -e {dump}"),
+        format!("osascript -lJavaScript -lAppleScript -e {dump}"),
+        format!("osascript -l AppleScript -l JavaScript -e {dump}"),
+        format!("osascript -l AppleScript -l JavaScript -e {script}"),
+        format!("osascript -l JavaScript -l AppleScript -e {script}"),
+    ] {
+        let report = check(&sample);
+        assert_eq!(report.code(), 11, "{sample}: {report:?}");
+        assert!(has(&report, "keychain-access"), "{sample}");
+        assert!(has(&report, "partial"), "{sample}");
+    }
+    // Another language alone is still not read as AppleScript.
+    for sample in [
+        format!("osascript -l JavaScript -e {dump}"),
+        format!("osascript -lJavaScript -e {dump}"),
+        format!("osascript -e {dump} -l JavaScript"),
+        "osascript -l JavaScript -l AppleScript -e 'console.log(1)'".to_owned(),
+    ] {
+        let report = check(&sample);
+        assert_eq!(report.code(), 10, "{sample}: {report:?}");
+        assert!(!has(&report, "keychain-access"), "{sample}");
+    }
+}
+
+#[test]
 fn a_shell_inside_a_substitution_reads_what_a_pipe_or_a_group_is_given() {
     let has = |report: &yopo_rs::Report, id: &str| report.findings.iter().any(|f| f.id == id);
     for sample in [
