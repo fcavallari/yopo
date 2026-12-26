@@ -795,13 +795,107 @@ pub(crate) struct Feeds {
     /// hands them what that command prints as arguments.
     handed: HashSet<usize>,
     /// Stages behind `xargs` that follow a command naming a store. `xargs`
-    /// hands them the names that the command prints.
+    /// hands them the names that the command prints. A loop that such a
+    /// command is piped into is among them: it can read the names.
     named: HashSet<usize>,
     /// Stages fed by a command that prints one word, and where that word is.
     printed: HashMap<usize, Range<usize>>,
     /// Pipelines that a redirect wraps, and whether the names of a store
     /// leave their last stage.
     leaves: HashMap<usize, bool>,
+    /// Loops, and the variables that each sets for the commands in its body.
+    sets: HashMap<usize, Vec<String>>,
+    /// Loops, and whether what each hands to its body is the names of a store.
+    loops: HashMap<usize, bool>,
+}
+
+/// The variables that the path names, as `f` in `$f` and in `${f}`. Only the
+/// first few are given: a path names one or two.
+fn variables(path: &str) -> Vec<&str> {
+    const VARIABLES: usize = 8;
+    let named = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut found = Vec::new();
+    for (at, _) in path.match_indices('$') {
+        let rest = &path[at + 1..];
+        let (rest, braced) = match rest.strip_prefix('{') {
+            Some(inside) => (inside, true),
+            None => (rest, false),
+        };
+        let end = rest.find(|c| !named(c)).unwrap_or(rest.len());
+        let name = &rest[..end];
+        if name.is_empty() || (braced && !rest[end..].starts_with('}')) || found.contains(&name) {
+            continue;
+        }
+        found.push(name);
+        if found.len() == VARIABLES {
+            break;
+        }
+    }
+    found
+}
+
+/// The variables that the loop `looped` sets for the commands in its body:
+/// the one that a `for` names, or those that a `read` in the condition of a
+/// `while` reads a line into, `REPLY` when it names none. A word of `read`
+/// that reads as a name is taken as one, also where it is the value of an
+/// option. Only the start of a long condition is read.
+fn loop_variables(looped: Node<'_>, s: &str) -> Vec<String> {
+    /// How many parts of a condition are read.
+    const PARTS: usize = 64;
+    if looped.kind() == "for_statement" {
+        return looped
+            .child_by_field_name("variable")
+            .map(|variable| s[variable.byte_range()].to_owned())
+            .into_iter()
+            .collect();
+    }
+    let mut cursor = looped.walk();
+    // The parts still to read, the next one last.
+    let mut nodes: Vec<_> = looped
+        .children_by_field_name("condition", &mut cursor)
+        .collect();
+    nodes.reverse();
+    let mut found = Vec::new();
+    let mut seen = 0;
+    while let Some(node) = nodes.pop() {
+        seen += 1;
+        if seen > PARTS {
+            break;
+        }
+        match node.kind() {
+            "command" => {
+                let reads = node
+                    .child_by_field_name("name")
+                    .is_some_and(|name| &s[name.byte_range()] == "read");
+                if !reads {
+                    continue;
+                }
+                let mut cursor = node.walk();
+                let before = found.len();
+                found.extend(
+                    node.children_by_field_name("argument", &mut cursor)
+                        .take(PARTS)
+                        .map(|word| &s[word.byte_range()])
+                        .filter(|word| {
+                            !word.starts_with(|c: char| c.is_ascii_digit())
+                                && !word.is_empty()
+                                && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                        })
+                        .map(str::to_owned),
+                );
+                if found.len() == before {
+                    found.push("REPLY".to_owned());
+                }
+            }
+            // What runs in a substitution sets nothing for the loop.
+            "command_substitution" | "process_substitution" | "subshell" => (),
+            _ => {
+                let inside: Vec<_> = super::children(node).collect();
+                nodes.extend(inside.into_iter().rev());
+            }
+        }
+    }
+    found
 }
 
 /// The pipeline that a redirect on a stage wraps: the stages before it and
@@ -834,6 +928,130 @@ impl Feeds {
     fn names(&mut self, n: Node<'_>, s: &str, deadline: Instant) -> Option<bool> {
         let stage = self.stage(n, s, deadline)?;
         Some(self.named.contains(&stage))
+    }
+
+    /// Whether one of the statements `nodes` prints the names of a store: a
+    /// command that names one, or a pipeline whose last stage such names
+    /// leave, each with or without a redirect around it. The statements of a
+    /// list or a group are not asked. `None` when the deadline passes.
+    fn print_names(&mut self, nodes: Vec<Node<'_>>, s: &str, deadline: Instant) -> Option<bool> {
+        for mut node in nodes {
+            if Instant::now() > deadline {
+                return None;
+            }
+            if node.kind() == "redirected_statement"
+                && let Some(body) = node.child_by_field_name("body")
+            {
+                node = body;
+            }
+            let names = match node.kind() {
+                "pipeline" => self.names_leave(node, s, deadline)?,
+                "command" => unwrapped_stage(node, s)
+                    .is_some_and(|stage| names_store(&stage.name, &stage.words, s)),
+                _ => false,
+            };
+            if names {
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+
+    /// Whether what the loop `looped` hands to the commands in its body, in
+    /// the variables it sets, is the names of a store. A `for` hands on its
+    /// words: one of them names a store, as in `for f in ~/.ssh/id_*`, or is
+    /// a command substitution that prints such names, as in `for f in $(find
+    /// ~/.ssh -type f)`. A `while` hands on what its `read` is given: the
+    /// names that are piped into the loop, as in `find ~/.ssh -type f | while
+    /// read -r f`, or that a process substitution prints as its input, as in
+    /// `done < <(find ~/.ssh -type f)`. Each loop is read once. `None` when
+    /// the deadline passes.
+    fn loop_names(&mut self, looped: Node<'_>, s: &str, deadline: Instant) -> Option<bool> {
+        if let Some(known) = self.loops.get(&looped.id()) {
+            return Some(*known);
+        }
+        let mut printed = Vec::new();
+        let names = if looped.kind() == "for_statement" {
+            let mut cursor = looped.walk();
+            let words: Vec<_> = looped
+                .children_by_field_name("value", &mut cursor)
+                .collect();
+            for word in &words {
+                if Instant::now() > deadline {
+                    return None;
+                }
+                // What `$(< file)` prints is no name.
+                printed_substitutions(*word, s, &mut printed);
+            }
+            names_store("", &words, s) || self.print_names(printed, s, deadline)?
+        } else {
+            // A redirect after `done` hangs on a statement around the loop.
+            let around = looped.parent().filter(|around| {
+                around.kind() == "redirected_statement"
+                    && around
+                        .child_by_field_name("body")
+                        .is_some_and(|body| body.id() == looped.id())
+            });
+            if let Some(around) = around {
+                let mut cursor = around.walk();
+                for redirect in around.children_by_field_name("redirect", &mut cursor) {
+                    // `<` with no descriptor, or with that of standard input.
+                    let mut parts = redirect.walk();
+                    let input = redirect.kind() == "file_redirect"
+                        && redirect.children(&mut parts).any(|part| part.kind() == "<")
+                        && redirect
+                            .child_by_field_name("descriptor")
+                            .is_none_or(|descriptor| &s[descriptor.byte_range()] == "0");
+                    let inner = redirect
+                        .child_by_field_name("destination")
+                        .filter(|target| input && target.kind() == "process_substitution");
+                    if let Some(inner) = inner {
+                        printed.extend(super::children(inner));
+                    }
+                }
+            }
+            self.names(looped, s, deadline)? || self.print_names(printed, s, deadline)?
+        };
+        self.loops.insert(looped.id(), names);
+        Some(names)
+    }
+
+    /// Whether the variable `name` holds the name of a file of a store where
+    /// the command `n` stands: the nearest loop around `n` that sets the
+    /// variable hands on such names. Any other way a variable gets its value
+    /// is not followed, nor is a variable once its loop has ended. `None`
+    /// when the deadline passes.
+    fn names_in_loop(
+        &mut self,
+        n: Node<'_>,
+        name: &str,
+        s: &str,
+        deadline: Instant,
+    ) -> Option<bool> {
+        /// The walk over a layer reads no node that lies deeper than this.
+        const DEPTH: usize = 96;
+        let mut inner = n;
+        for _ in 0..DEPTH {
+            if Instant::now() > deadline {
+                return None;
+            }
+            let Some(outer) = inner.parent() else {
+                break;
+            };
+            if inner.kind() == "do_group"
+                && matches!(outer.kind(), "for_statement" | "while_statement")
+            {
+                let sets = self
+                    .sets
+                    .entry(outer.id())
+                    .or_insert_with(|| loop_variables(outer, s));
+                if sets.iter().any(|variable| variable == name) {
+                    return self.loop_names(outer, s, deadline);
+                }
+            }
+            inner = outer;
+        }
+        Some(false)
     }
 
     /// The only argument of the `echo` or `printf` just before the command `n`,
@@ -962,9 +1180,11 @@ impl Feeds {
                 // A stage that only passes lines on hands the names it is fed
                 // to the stage after it.
                 let passes = command.as_ref().is_some_and(passes_lines);
+                // A loop can read the names that it is fed, one by one.
+                let loops = child.kind() == "while_statement";
                 let mut names = false;
                 if let Some((before, Some(stage))) = previous {
-                    if !reads || passes {
+                    if !reads || passes || loops {
                         names = carried || names_store(&stage.name, &stage.words, s);
                         // A redirect on the stage before wraps the stages
                         // that feed it.
@@ -975,7 +1195,7 @@ impl Feeds {
                             names = self.names_leave(inner, s, deadline)?;
                         }
                     }
-                    if !reads && names {
+                    if (!reads || loops) && names {
                         self.named.insert(child.id());
                     }
                     let Stage {
@@ -1070,14 +1290,35 @@ impl Scan {
             // A substitution set as standard input feeds the upload as the
             // stage before a pipe does, a store set as standard input is what
             // the upload sends, and so is a here-text that holds one.
+            let files: Vec<_> = input_files(n, s)
+                .into_iter()
+                .map(|file| path_text(&s[file.byte_range()]))
+                .collect();
             sensitive = sensitive
                 || input_substitutions(n, s)
                     .into_iter()
                     .any(|inner| prints_store(inner, s, self.deadline))
-                || input_files(n, s)
-                    .into_iter()
-                    .any(|file| store_file(&path_text(&s[file.byte_range()])))
+                || files.iter().any(|file| store_file(file))
                 || here_text_holds_store(n, s, self.deadline);
+            // The file can be one that a loop or `xargs` names, as below for
+            // the file that an upload option names.
+            sensitive = sensitive
+                || self
+                    .handed_names
+                    .as_ref()
+                    .is_some_and(|named| files.iter().any(|file| file.contains(named.as_str())));
+            for variable in files.iter().flat_map(|file| variables(file)) {
+                if sensitive {
+                    break;
+                }
+                match feeds.names_in_loop(n, variable, s, self.deadline) {
+                    Some(named) => sensitive = named,
+                    None => {
+                        self.report.partial(line);
+                        break;
+                    }
+                }
+            }
         }
         // Behind `xargs`, what the stage before prints is the data where the
         // placeholder stands in the value of an upload option, or where such
@@ -1122,6 +1363,34 @@ impl Scan {
                 match feeds.names(n, s, self.deadline) {
                     Some(named) => sensitive = named,
                     None => self.report.partial(line),
+                }
+            }
+        }
+        // The file that an upload option names can also be a name that a
+        // loop hands on in its variable, as in `for f in ~/.ssh/id_*; do curl
+        // -T "$f" …; done`, or that `xargs` puts into the code of a shell.
+        if uploads && !sensitive {
+            let files = || {
+                values
+                    .iter()
+                    .filter_map(|(option, value, _)| named_file(option, value))
+            };
+            sensitive = self
+                .handed_names
+                .as_ref()
+                .is_some_and(|named| files().any(|path| path.contains(named.as_str())));
+            let mut asked: Vec<&str> = Vec::new();
+            for variable in files().flat_map(variables) {
+                if sensitive || asked.contains(&variable) {
+                    continue;
+                }
+                asked.push(variable);
+                match feeds.names_in_loop(n, variable, s, self.deadline) {
+                    Some(named) => sensitive = named,
+                    None => {
+                        self.report.partial(line);
+                        break;
+                    }
                 }
             }
         }
@@ -1181,6 +1450,29 @@ impl Scan {
             Some(true) => self.upload_sensitive(line),
             Some(false) => (),
             None => self.report.partial(line),
+        }
+    }
+
+    /// The placeholder of the `xargs` in front of the shell `n`, where it
+    /// stands for the name of a file of a store in the shell's code: `-I`
+    /// puts a line of what the stage before prints wherever its placeholder
+    /// is written, and that stage names a store, as in `find ~/.ssh -type f
+    /// | xargs -I{} sh -c 'curl -T {} …'`.
+    pub(super) fn names_for_code(
+        &mut self,
+        n: Node<'_>,
+        s: &str,
+        line: usize,
+        feeds: &mut Feeds,
+    ) -> Option<String> {
+        let stage = unwrapped_stage(n, s).filter(|stage| stage.reads_pipe)?;
+        let placeholder = stage.placeholder.filter(|placeholder| !placeholder.whole)?;
+        match feeds.names(n, s, self.deadline) {
+            Some(named) => named.then_some(placeholder.text),
+            None => {
+                self.report.partial(line);
+                None
+            }
         }
     }
 

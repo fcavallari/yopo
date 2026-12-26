@@ -315,6 +315,7 @@ pub(crate) fn analyze_local(input: &str, input_kind: Input) -> Report {
         deadline: Instant::now() + Duration::from_secs(2),
         commands: 0,
         shadowed: false,
+        handed_names: None,
         own_shell: true,
         unread: false,
     };
@@ -345,6 +346,10 @@ struct Scan {
     /// name of a command that a port check may use. Kept for every layer,
     /// because `eval` defines names for the text after it.
     shadowed: bool,
+    /// The text that stands for the name of a file of a store in the layer
+    /// being read: the placeholder of an `xargs` that is handed such names
+    /// and puts each into the code of a shell, which is that layer.
+    handed_names: Option<String>,
     /// Whether the layer being read is the text as given, or the code argument
     /// of a shell that runs as its own process. Text from any other origin,
     /// such as `eval`, can run inside a substitution that its tree lacks.
@@ -3056,6 +3061,7 @@ impl Scan {
                 deadline: self.deadline,
                 commands: 0,
                 shadowed: self.shadowed,
+                handed_names: self.handed_names.clone(),
                 own_shell: self.own_shell,
                 unread: false,
             };
@@ -3587,13 +3593,23 @@ impl Scan {
                         self.report.partial(line);
                     }
                     match raw.get(i + 1) {
-                        Some(a) if literal(a).is_some() => self.derived(
-                            line,
-                            "Text passed to the shell",
-                            literal(a).unwrap(),
-                            depth,
-                            true,
-                        ),
+                        Some(a) if literal(a).is_some() => {
+                            // Behind `xargs`, the placeholder in the code can
+                            // stand for the names of a store.
+                            let named = self.names_for_code(n, s, line, &mut layer.feeds);
+                            let outer = match named {
+                                Some(named) => self.handed_names.replace(named),
+                                None => self.handed_names.clone(),
+                            };
+                            self.derived(
+                                line,
+                                "Text passed to the shell",
+                                literal(a).unwrap(),
+                                depth,
+                                true,
+                            );
+                            self.handed_names = outer;
+                        }
                         // The nested curl is analyzed independently by the AST walk.
                         Some(
                             &r#""$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)""#,
