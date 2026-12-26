@@ -649,7 +649,13 @@ fn literal(s: &str) -> Option<&str> {
     (!value.contains(['$', '\\', '\u{60}', '"', '\'', '*', '?', '[', '{', '}'])).then_some(value)
 }
 fn shell(name: &str) -> bool {
-    matches!(name, "sh" | "bash" | "zsh" | "dash" | "ksh")
+    matches!(name, "sh" | "bash" | "zsh" | "dash" | "ksh") || other_grammar(name)
+}
+/// Shells whose grammar is not the one that Yopo reads. They are linked as
+/// the others are, and their text is read as shell text, but what is read of
+/// it is a part: a word may mean something else to them.
+fn other_grammar(name: &str) -> bool {
+    matches!(name, "csh" | "tcsh" | "fish")
 }
 /// Commands that run the command named after them.
 fn wrapper(name: &str) -> bool {
@@ -3678,6 +3684,11 @@ impl Scan {
                 self.report.partial(line);
             }
             v if shell(v) => {
+                // The text of `csh`, `tcsh` or `fish` is read with a grammar
+                // that is not theirs.
+                if other_grammar(v) {
+                    self.report.partial(line);
+                }
                 let decoded = |stage: Node<'_>| layer.decoded_stage == Some(stage.id());
                 // Behind `xargs`, the stage before can print what the shell
                 // takes as its code.
