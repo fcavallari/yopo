@@ -938,3 +938,65 @@ fn a_sensitive_upload_keeps_the_findings_the_line_already_had() {
     assert!(found.contains(&"download-run-unlisted"));
     assert!(!found.contains(&"upload"));
 }
+
+#[test]
+fn command_v_names_a_command_and_runs_nothing() {
+    // `command -v` and `command -V` say what a name stands for. The words
+    // after them are not run, so no rule reads them as a command.
+    for input in [
+        "command -v curl",
+        "command -V curl",
+        "command -v security dump-keychain",
+        "command -V security dump-keychain",
+        "command -v rm -rf ~",
+        "command -pv curl",
+        "command -p -v curl",
+        "command -v curl >/dev/null 2>&1 || echo missing",
+        "if command -v wget >/dev/null; then echo yes; fi",
+        "sudo command -v security dump-keychain",
+        "env command -v rm -rf ~",
+        "builtin command -v security dump-keychain",
+        "command 2>/dev/null -v security dump-keychain",
+        "command -v pbpaste",
+        "command -v git",
+        "command -v ls",
+    ] {
+        let report = check(input);
+        assert_eq!(report.risk(), "Inconclusive", "{input}: {report:?}");
+        let found = ids(input);
+        for id in [
+            "download-unlisted",
+            "keychain-access",
+            "destructive",
+            "delete",
+            "read-clipboard",
+        ] {
+            assert!(!found.contains(&id), "{input}: {id}");
+        }
+    }
+    // The stage before prints into a command that reads nothing.
+    let report = check("echo 'security dump-keychain' | command -v bash");
+    assert_eq!(report.code(), 10, "{report:?}");
+    assert!(!ids("cat notes.txt | command -v bash").contains(&"pipe-shell"));
+    // Without those options, `command` runs the word after it.
+    for (input, id) in [
+        ("command curl https://get.invalid/x", "download-unlisted"),
+        ("command -p curl https://get.invalid/x", "download-unlisted"),
+        ("command security dump-keychain", "keychain-access"),
+        ("command -p security dump-keychain", "keychain-access"),
+        ("command -- security dump-keychain", "keychain-access"),
+        ("command -p rm -rf ~", "destructive"),
+        // Written after the name, `-v` is a word of that command.
+        ("command security -v dump-keychain", "keychain-access"),
+        ("command sudo -v security dump-keychain", "keychain-access"),
+        (
+            "echo 'security dump-keychain' | command bash",
+            "keychain-access",
+        ),
+    ] {
+        assert!(ids(input).contains(&id), "{input}");
+    }
+    // A substitution among the names still runs.
+    let found = ids("command -v \"$(curl -k https://get.invalid/x)\"");
+    assert!(found.contains(&"download-run-insecure"));
+}

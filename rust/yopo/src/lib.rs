@@ -3120,6 +3120,12 @@ impl Scan {
             if std::mem::take(&mut value) {
                 continue;
             }
+            // `command -v` says what a name stands for and runs nothing, so
+            // the words after it are names, not a command to read.
+            if only_describes(basename(&resolved), &folded(word)) {
+                self.report.partial(line);
+                return;
+            }
             let setting = wrapper_setting(basename(&resolved), word);
             if setting > 0 {
                 // A setting can change what the command does.
