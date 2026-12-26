@@ -944,7 +944,9 @@ fn holds_commands(kind: &str) -> bool {
     )
 }
 /// The command that the redirect `n` belongs to, or the statement that holds
-/// commands: a group, an `if`, a loop, or a `case`.
+/// commands: a group, an `if`, a loop, or a `case`. The grammar hangs a
+/// redirect that follows `a && b` on the two together. A shell gives it to
+/// `b` alone, so the last command of such a list is its owner.
 fn redirected(n: Node<'_>) -> Option<Node<'_>> {
     let mut statement = n.parent()?;
     if statement.kind() == "heredoc_redirect" {
@@ -959,11 +961,27 @@ fn redirected(n: Node<'_>) -> Option<Node<'_>> {
             "command" => return Some(stage),
             kind if holds_commands(kind) => return Some(stage),
             "redirected_statement" => stage.child_by_field_name("body")?,
-            "pipeline" => last_stage(stage)?,
+            "pipeline" | "list" => last_stage(stage)?,
             "negated_command" => stage.named_child(0)?,
             _ => return None,
         };
     }
+}
+/// The commands of the list `list` in the order they are written, where
+/// `a && b || c` holds `a && b` as a list of its own.
+fn list_parts(list: Node<'_>) -> Vec<Node<'_>> {
+    let mut parts = Vec::new();
+    let mut nodes = vec![list];
+    while let Some(n) = nodes.pop() {
+        if n.kind() == "list" {
+            let mut cursor = n.walk();
+            let inner: Vec<_> = n.named_children(&mut cursor).collect();
+            nodes.extend(inner.into_iter().rev());
+        } else {
+            parts.push(n);
+        }
+    }
+    parts
 }
 /// A command's name and arguments with wrappers skipped, so `curl … | sudo sh`
 /// still reads as a shell.
@@ -1327,7 +1345,7 @@ pub(crate) fn input_substitutions<'t>(n: Node<'t>, s: &str) -> Vec<Node<'t>> {
                         .filter_map(linked),
                 );
             }
-            "pipeline" | "negated_command" => (),
+            "pipeline" | "negated_command" | "list" => (),
             _ => break,
         }
         stage = parent;
@@ -2400,6 +2418,13 @@ fn among_readers<'t, T>(
                         nodes.extend(reading_stages(body, s, through, own));
                     }
                     Some(body) if !own => nodes.push(body),
+                    // A redirect that follows a list belongs to its last
+                    // command. The others read the input around them.
+                    Some(body) if body.kind() == "list" => {
+                        let mut parts = list_parts(body);
+                        parts.pop();
+                        nodes.extend(parts);
+                    }
                     // The words of the command that sets its own input.
                     Some(body)
                         if deep
