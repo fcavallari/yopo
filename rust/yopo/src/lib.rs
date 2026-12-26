@@ -1487,6 +1487,20 @@ fn vanishes(n: Node<'_>, s: &str) -> bool {
         _ => bare(n),
     }
 }
+/// Whether the word `n` is or holds a process substitution. It stands for a
+/// file that exists only at run time and holds what its commands print.
+fn substitutes(n: Node<'_>) -> bool {
+    let mut cursor = n.walk();
+    n.kind() == "process_substitution"
+        || n.kind() == "concatenation"
+            && n.children(&mut cursor)
+                .any(|part| part.kind() == "process_substitution")
+}
+/// Whether `text` may hold a substitution whose commands run with the
+/// standard input of the command around it: `$(…)`, backticks or `<(…)`.
+fn may_substitute(text: &str) -> bool {
+    text.contains("$(") || text.contains('`') || text.contains("<(")
+}
 /// The kind of sink that runs what `stage` reads on standard input, if it runs
 /// that. With `exact`, a shell counts only when its words leave its program on
 /// standard input. Without, any shell counts, whatever its words: a pipe into
@@ -1516,7 +1530,7 @@ fn stdin_target(
             // substitution is such a word: the file that `<(…)` stands for
             // holds what its commands print, which may be the input.
             let written = |word: &Node<'_>| {
-                if word.kind() == "process_substitution" {
+                if substitutes(*word) {
                     return None;
                 }
                 let word = &s[word.byte_range()];
@@ -1544,12 +1558,13 @@ fn stdin_target(
                 || open(stage.words.iter().filter(stays).map(written).collect());
             (reads.then_some(Target::Shell), false)
         }
+        // The file of `source` is standard input, or a process substitution,
+        // whose commands may print the input.
         Some(Sink::Source)
             if stage
                 .words
                 .first()
-                .map(text)
-                .is_some_and(sinks::standard_input) =>
+                .is_some_and(|word| substitutes(*word) || sinks::standard_input(text(word))) =>
         {
             (Some(Target::Shell), false)
         }
@@ -1888,7 +1903,8 @@ fn coded_command(
     functions: &Functions<'_>,
     copies: &[&str],
 ) -> Option<Target> {
-    let unseen = |word: &Node<'_>| command_name(&s[word.byte_range()]).is_none();
+    let unseen =
+        |word: &Node<'_>| substitutes(*word) || command_name(&s[word.byte_range()]).is_none();
     // Most commands have a name that is written out and is neither a wrapper
     // nor a sink. Their other words are not read, which keeps long code fast.
     let name = command.child_by_field_name("name")?;
@@ -1969,7 +1985,13 @@ fn hands_on(stage: Node<'_>, s: &str) -> bool {
 /// The first answer that `ask` gives for a command under `n` that reads the
 /// standard input `n` is given: a command of a group, the first stage of a
 /// pipeline, a branch, or the body of a loop. A command that sets its own
-/// input does not read it, nor does the body of a function, or a substitution.
+/// input does not read it, nor does the body of a function. With `through`,
+/// which is how code is read, the commands of a substitution are asked too:
+/// `$(…)`, backticks and `<(…)` run them with the input of the command they
+/// are a word of, and a shell expands the words of a command before it
+/// applies the command's redirects, so they read it even where the command
+/// sets its own input. Whether that holds for an assignment with a redirect
+/// differs between shells, so there they are asked as well.
 /// A later stage of a pipeline reads what the stage before it prints. With
 /// `through`, it is asked as long as every stage before it may hand the input
 /// on. Without, it is not asked. `None` also when the deadline passes.
@@ -1983,13 +2005,15 @@ fn among_readers<'t, T>(
     copies: &[&str],
     ask: &mut dyn FnMut(Node<'t>) -> Option<T>,
 ) -> Option<T> {
+    // The words of a command are read only where one may hold a substitution,
+    // which keeps long code fast.
+    let deep = through && may_substitute(&s[n.byte_range()]);
     let mut nodes = vec![n];
     while let Some(n) = nodes.pop() {
         if Instant::now() > deadline {
             return None;
         }
-        // A word holds no command, unless it holds a substitution, which is
-        // not read here either.
+        // A word holds no command, unless it holds a substitution.
         if n.named_child_count() == 0 {
             continue;
         }
@@ -2001,21 +2025,42 @@ fn among_readers<'t, T>(
                 {
                     return Some(found);
                 }
+                if deep {
+                    nodes.extend(n.named_children(&mut cursor));
+                }
             }
             "pipeline" => nodes.extend(reading_stages(n, s, through, false)),
             "redirected_statement" => {
                 let body = n.child_by_field_name("body");
                 let own = sets_own_input(n, s, copies);
+                // The targets of the redirects may be substitutions.
+                if deep {
+                    nodes.extend(n.children_by_field_name("redirect", &mut cursor));
+                }
                 match body {
                     // A redirect around a pipeline belongs to its last stage.
                     Some(body) if body.kind() == "pipeline" => {
                         nodes.extend(reading_stages(body, s, through, own));
                     }
                     Some(body) if !own => nodes.push(body),
+                    // The words of the command that sets its own input.
+                    Some(body)
+                        if deep
+                            && matches!(
+                                body.kind(),
+                                "command" | "variable_assignment" | "variable_assignments"
+                            ) =>
+                    {
+                        let mut cursor = body.walk();
+                        nodes.extend(body.named_children(&mut cursor));
+                    }
                     _ => (),
                 }
             }
-            "function_definition" | "command_substitution" | "process_substitution" => (),
+            "function_definition" => (),
+            "command_substitution" | "process_substitution" if !through => (),
+            // `>(…)` reads what is written to it, which is not this input.
+            "process_substitution" if !s[n.byte_range()].starts_with("<(") => (),
             _ => nodes.extend(n.named_children(&mut cursor)),
         }
     }
