@@ -18,7 +18,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use explain::{command_name, normalized_name};
 use rules::{Named, Upload};
 use sinks::{Lang, Sink, Stdin, Target};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 const FINDING_LIMIT: usize = 64;
@@ -1466,7 +1466,8 @@ fn reader_target(
         fed.insert(reader.id(), command_target(reader, s, deadline, 0));
     } else {
         let mut ask = |command| command_target(command, s, deadline, 0);
-        fed.insert(reader.id(), among_readers(reader, s, deadline, &mut ask));
+        let found = among_readers(reader, s, deadline, false, &mut ask);
+        fed.insert(reader.id(), found);
     }
     *fed.entry(reader.id()).or_insert(None)
 }
@@ -1488,36 +1489,196 @@ fn command_target(command: Node<'_>, s: &str, deadline: Instant, depth: usize) -
         Behind::Streams => None,
     }
 }
-/// The kind of sink, among the commands of the code that is written out for
-/// the shell `stage`, that runs the shell's standard input. The commands of
-/// the code read that input as the commands of a group do.
+/// The kind of sink that runs the standard input of the shell `stage`, where
+/// the shell is given code. The commands of code that is written out read
+/// that input as the commands of a group do. Code that is not one static text
+/// may run it, so the shell is then linked.
 fn coded_target(stage: &Stage<'_>, s: &str, deadline: Instant, depth: usize) -> Option<Target> {
-    if depth >= 3 || stage.reads_pipe || sinks::sink(&stage.name) != Some(Sink::Shell) {
+    if stage.reads_pipe || sinks::sink(&stage.name) != Some(Sink::Shell) {
         return None;
     }
     let words = stage_words(stage, s);
     let at = shell_code(&words)??;
-    let code = literal(&s[stage.words[at].byte_range()])?;
-    let parsed = parse(code, deadline)?;
+    match literal(&s[stage.words[at].byte_range()]) {
+        Some(code) => read_target(code, deadline, depth, None),
+        None => Some(Target::Shell),
+    }
+}
+/// The names of the functions that a shell's code defines, and those of the
+/// code around it.
+struct Functions<'a> {
+    names: HashSet<String>,
+    around: Option<&'a Functions<'a>>,
+}
+impl Functions<'_> {
+    fn defines(&self, name: &str) -> bool {
+        self.names.contains(name) || self.around.is_some_and(|around| around.defines(name))
+    }
+}
+/// The kind of sink, among the commands of the shell code `code`, that runs
+/// the standard input of the shell that runs the code. The answer is a shell
+/// where Yopo cannot read the code and so cannot tell: it does not parse, it
+/// is nested too deep, or the deadline passes. `around` names the functions
+/// of the code around this one.
+fn read_target(
+    code: &str,
+    deadline: Instant,
+    depth: usize,
+    around: Option<&Functions<'_>>,
+) -> Option<Target> {
+    let open = Some(Target::Shell);
+    if depth >= 3 {
+        return open;
+    }
+    let Some(parsed) = parse(code, deadline) else {
+        return open;
+    };
+    let root = parsed.tree.root_node();
+    if root.has_error() {
+        return open;
+    }
     let text = parsed.text.as_deref().unwrap_or(code);
-    let mut ask = |command| command_target(command, text, deadline, depth + 1);
-    among_readers(parsed.tree.root_node(), text, deadline, &mut ask)
+    let mut functions = Functions {
+        names: HashSet::new(),
+        around,
+    };
+    // A definition is written with parentheses or with the word `function`.
+    let mut nodes = Vec::new();
+    if text.contains('(') || text.contains("function") {
+        nodes.push(root);
+    }
+    while let Some(n) = nodes.pop() {
+        if Instant::now() > deadline {
+            return open;
+        }
+        if n.kind() == "function_definition" {
+            let name = n.child_by_field_name("name");
+            let name = name.and_then(|name| command_name(&text[name.byte_range()]));
+            functions.names.extend(name);
+        }
+        if n.named_child_count() > 0 {
+            let mut cursor = n.walk();
+            nodes.extend(n.named_children(&mut cursor));
+        }
+    }
+    let mut ask = |command| coded_command(command, text, deadline, depth + 1, &functions);
+    among_readers(root, text, deadline, true, &mut ask)
+}
+/// As `command_target`, for a command of the code that is written out for a
+/// shell. A shell is linked unless its words show that its input is data, so
+/// the answer is also a shell where Yopo cannot tell what the command runs:
+/// its name, the command behind its wrappers, a word of `eval`, the file of
+/// `source` or the code of a shell or an interpreter exists only at run time,
+/// or it calls one of `functions`, which the code defines. The words of an
+/// `eval` that are written out are read as code.
+fn coded_command(
+    command: Node<'_>,
+    s: &str,
+    deadline: Instant,
+    depth: usize,
+    functions: &Functions<'_>,
+) -> Option<Target> {
+    let unseen = |word: &Node<'_>| command_name(&s[word.byte_range()]).is_none();
+    // Most commands have a name that is written out and is neither a wrapper
+    // nor a sink. Their other words are not read, which keeps long code fast.
+    let name = command.child_by_field_name("name")?;
+    let Some(name) = command_name(&s[name.byte_range()]) else {
+        return Some(Target::Shell);
+    };
+    if functions.defines(&name) {
+        return Some(Target::Shell);
+    }
+    if !wrapper(basename(&name)) && sinks::sink(basename(&name)).is_none() {
+        return None;
+    }
+    if let Some(found) = command_target(command, s, deadline, depth) {
+        return Some(found);
+    }
+    if runs_word(command, s, &unseen) {
+        return Some(Target::Shell);
+    }
+    let Some(Behind::Command(stage)) = behind_wrappers(command, s, false) else {
+        return None;
+    };
+    match sinks::sink(&stage.name)? {
+        Sink::Eval => {
+            let words: Option<Vec<_>> = stage
+                .words
+                .iter()
+                .map(|word| command_name(&s[word.byte_range()]))
+                .collect();
+            match words {
+                Some(words) => read_target(&words.join(" "), deadline, depth, Some(functions)),
+                None => Some(Target::Shell),
+            }
+        }
+        Sink::Source => stage
+            .words
+            .first()
+            .is_some_and(unseen)
+            .then_some(Target::Shell),
+        // An option that Yopo does not know leaves open where the program is.
+        Sink::Interpreter(_) => fed_target(&stage, s, true, deadline)
+            .1
+            .then_some(Target::Interpreter),
+        Sink::Shell => None,
+    }
+}
+/// Whether the pipeline stage `stage` may print the input that it is given,
+/// as the `cat` in `cat | bash` does. Yopo cannot tell for most commands, so
+/// any stage may, but a command that is known to read no input.
+fn hands_on(stage: Node<'_>, s: &str) -> bool {
+    let mut command = stage;
+    while command.kind() == "redirected_statement" {
+        match command.child_by_field_name("body") {
+            Some(body) => command = body,
+            None => return true,
+        }
+    }
+    let name = Some(command)
+        .filter(|command| command.kind() == "command")
+        .and_then(|command| command.child_by_field_name("name"))
+        .and_then(|name| command_name(&s[name.byte_range()]));
+    !name.is_some_and(|name| {
+        matches!(
+            name.as_str(),
+            "echo"
+                | "printf"
+                | ":"
+                | "true"
+                | "false"
+                | "ls"
+                | "pwd"
+                | "date"
+                | "whoami"
+                | "id"
+                | "uname"
+        )
+    })
 }
 /// The first answer that `ask` gives for a command under `n` that reads the
 /// standard input `n` is given: a command of a group, the first stage of a
 /// pipeline, a branch, or the body of a loop. A command that sets its own
-/// input does not read it, nor does a later stage of a pipeline, the body of a
-/// function, or a substitution. `None` also when the deadline passes.
+/// input does not read it, nor does the body of a function, or a substitution.
+/// A later stage of a pipeline reads what the stage before it prints. With
+/// `through`, it is asked as long as every stage before it may hand the input
+/// on. Without, it is not asked. `None` also when the deadline passes.
 fn among_readers<'t, T>(
     n: Node<'t>,
     s: &str,
     deadline: Instant,
+    through: bool,
     ask: &mut dyn FnMut(Node<'t>) -> Option<T>,
 ) -> Option<T> {
     let mut nodes = vec![n];
     while let Some(n) = nodes.pop() {
         if Instant::now() > deadline {
             return None;
+        }
+        // A word holds no command, unless it holds a substitution, which is
+        // not read here either.
+        if n.named_child_count() == 0 {
+            continue;
         }
         let mut cursor = n.walk();
         match n.kind() {
@@ -1527,18 +1688,19 @@ fn among_readers<'t, T>(
                     return Some(found);
                 }
             }
-            "pipeline" => nodes.extend(
-                n.named_children(&mut cursor)
-                    .find(|stage| stage.kind() != "comment"),
-            ),
+            "pipeline" => nodes.extend(reading_stages(n, s, through, false)),
             "redirected_statement" => {
                 let body = n.child_by_field_name("body");
-                // A redirect around a pipeline belongs to its last stage.
-                let own = body.is_some_and(|body| body.kind() != "pipeline")
-                    && n.children_by_field_name("redirect", &mut cursor)
-                        .any(|redirect| sets_input(redirect, s));
-                if !own {
-                    nodes.extend(body);
+                let own = n
+                    .children_by_field_name("redirect", &mut cursor)
+                    .any(|redirect| sets_input(redirect, s));
+                match body {
+                    // A redirect around a pipeline belongs to its last stage.
+                    Some(body) if body.kind() == "pipeline" => {
+                        nodes.extend(reading_stages(body, s, through, own));
+                    }
+                    Some(body) if !own => nodes.push(body),
+                    _ => (),
                 }
             }
             "function_definition" | "command_substitution" | "process_substitution" => (),
@@ -1546,6 +1708,29 @@ fn among_readers<'t, T>(
         }
     }
     None
+}
+/// The stages of `pipeline` that may read the input that the pipeline is
+/// given: the first, and with `through` each later one as long as every stage
+/// before it may hand the input on. `own_last` says that a redirect around the
+/// pipeline sets the input of its last stage, which then reads that instead.
+fn reading_stages<'t>(pipeline: Node<'t>, s: &str, through: bool, own_last: bool) -> Vec<Node<'t>> {
+    let mut cursor = pipeline.walk();
+    let mut stages: Vec<_> = pipeline
+        .named_children(&mut cursor)
+        .filter(|stage| stage.kind() != "comment")
+        .collect();
+    let all = stages.len();
+    let reads = if through {
+        let stops = stages.iter().position(|stage| !hands_on(*stage, s));
+        stops.map_or(all, |stops| stops + 1)
+    } else {
+        1
+    };
+    stages.truncate(reads);
+    if own_last && reads == all && all > 1 {
+        stages.pop();
+    }
+    stages
 }
 /// The `exec` with no command that `statement` is, when a redirect sets its
 /// standard input.
@@ -1609,7 +1794,7 @@ fn following_targets(
             open = Some(exec.id());
         } else if let Some(exec) = open {
             let mut ask = |command| command_target(command, s, deadline, 0);
-            if let Some(target) = among_readers(next, s, deadline, &mut ask) {
+            if let Some(target) = among_readers(next, s, deadline, false, &mut ask) {
                 fed.insert(exec, Some(target));
                 open = None;
             }

