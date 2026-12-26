@@ -1779,7 +1779,10 @@ fn reader_target(
     } else if unnamed {
         fed.insert(reader.id(), worded_target(reader, s, deadline));
     } else if reader.kind() == "command" {
-        fed.insert(reader.id(), command_target(reader, s, deadline, 0, &[]));
+        // The command runs its input, or writes it into a `>(…)` that does.
+        let found = command_target(reader, s, deadline, 0, &[])
+            .or_else(|| poured_target(reader, s, deadline));
+        fed.insert(reader.id(), found);
     } else {
         let copies = exec_copies(reader, s, deadline);
         let mut ask = |command| command_target(command, s, deadline, 0, &copies);
@@ -2044,7 +2047,8 @@ fn coded_command(
     if functions.defines(&name) {
         return Some(Target::Shell);
     }
-    if !wrapper(basename(&name)) && sinks::sink(basename(&name)).is_none() {
+    let base = basename(&name);
+    if !wrapper(base) && sinks::sink(base).is_none() && !matches!(base, "trap" | "find") {
         return None;
     }
     if let Some(found) = command_target(command, s, deadline, depth, copies) {
@@ -2056,6 +2060,30 @@ fn coded_command(
     let Some(Behind::Command(stage)) = behind_wrappers(command, s, false) else {
         return None;
     };
+    // The code that `trap` keeps runs later in the same shell, with its input.
+    if stage.name == "trap" {
+        let mut words = stage.words.iter().map(|word| &s[word.byte_range()]);
+        let action = words.find(|word| !matches!(*word, "--" | "-p" | "-l"))?;
+        // With no signal after it, the word names a signal. `-` and an empty
+        // word set no code.
+        words.next()?;
+        if matches!(action, "-" | "''" | "\"\"") {
+            return None;
+        }
+        return match command_name(action) {
+            Some(code) => read_target(&code, deadline, depth, Some(functions)),
+            None => Some(Target::Shell),
+        };
+    }
+    // The commands that `find` runs read its input.
+    if stage.name == "find" {
+        return exec_runs(&stage.words, s).into_iter().find_map(|run| {
+            let run = run_stage(run, s)?;
+            fed_target(&run, s, true, deadline, copies)
+                .0
+                .or_else(|| coded_target(&run, s, deadline, depth))
+        });
+    }
     match sinks::sink(&stage.name)? {
         Sink::Eval => {
             let words: Option<Vec<_>> = stage
@@ -2073,12 +2101,132 @@ fn coded_command(
             .first()
             .is_some_and(unseen)
             .then_some(Target::Shell),
-        // An option that Yopo does not know leaves open where the program is.
-        Sink::Interpreter(_) => fed_target(&stage, s, true, deadline, copies)
-            .1
-            .then_some(Target::Interpreter),
+        Sink::Interpreter(lang) => {
+            // An option that Yopo does not know leaves open where the
+            // program is.
+            if fed_target(&stage, s, true, deadline, copies).1 {
+                return Some(Target::Interpreter);
+            }
+            // Code written for the interpreter may start a shell or run text,
+            // which Yopo does not follow: the `exec` in `perl -e "exec
+            // q(bash)"`. What it starts reads the input of the code around
+            // it. `osascript` starts its commands with no input.
+            if lang == Lang::Osascript {
+                return None;
+            }
+            let words = stage_words(&stage, s);
+            let (at, from) = sinks::code_word(lang, &words)?;
+            let runs = inline::scan(lang, &words[at][from..], deadline)
+                .is_none_or(|tokens| tokens.execute);
+            runs.then_some(Target::Interpreter)
+        }
         Sink::Shell => None,
     }
+}
+/// The commands that `find` runs, among its `words`: for each `-exec`,
+/// `-execdir`, `-ok` or `-okdir`, the words up to the `;` or the `+` that
+/// closes it, or to the end where none does. `{}` stands for a file's name.
+pub(crate) fn exec_runs<'a, 't>(words: &'a [Node<'t>], s: &str) -> Vec<&'a [Node<'t>]> {
+    let text = |word: &Node<'_>| command_name(&s[word.byte_range()]);
+    let mut runs = Vec::new();
+    let mut at = 0;
+    while at < words.len() {
+        let opens = text(&words[at])
+            .is_some_and(|word| matches!(word.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir"));
+        at += 1;
+        if !opens {
+            continue;
+        }
+        let closes = |word: &Node<'_>| text(word).is_some_and(|word| word == ";" || word == "+");
+        let end = words[at..]
+            .iter()
+            .position(closes)
+            .map_or(words.len(), |end| at + end);
+        runs.push(&words[at..end]);
+        at = end + 1;
+    }
+    runs
+}
+/// The words that `find` runs, from `exec_runs`, as a command. A shell's name
+/// after a wrapper is taken as the command, as it is behind `sudo`.
+fn run_stage<'t>(run: &[Node<'t>], s: &str) -> Option<Stage<'t>> {
+    let name = |word: &Node<'_>| normalized_name(&s[word.byte_range()]);
+    let first = name(run.first()?)?;
+    let at = if wrapper(&first) {
+        run.iter()
+            .position(|word| name(word).is_some_and(|name| sinks::sink(&name).is_some()))?
+    } else {
+        0
+    };
+    let words = run[at + 1..].to_vec();
+    Some(Stage {
+        name: name(&run[at])?,
+        own: words.len(),
+        words,
+        reads_pipe: false,
+        placeholder: None,
+        null: false,
+    })
+}
+/// The process substitutions that the command `n`, or the statement around
+/// one, writes into: a `>(…)` among its words, or as the target of a redirect
+/// of its standard output.
+fn poured<'t>(n: Node<'t>, s: &str) -> Vec<Node<'t>> {
+    let writes = |inner: &Node<'t>| {
+        inner.kind() == "process_substitution" && s[inner.byte_range()].starts_with(">(")
+    };
+    let mut found = Vec::new();
+    let mut cursor = n.walk();
+    for part in n.children(&mut cursor) {
+        match part.kind() {
+            "process_substitution" if writes(&part) => found.push(part),
+            "concatenation" => {
+                let mut cursor = part.walk();
+                found.extend(part.children(&mut cursor).filter(writes));
+            }
+            "file_redirect" => {
+                let output = part
+                    .child_by_field_name("descriptor")
+                    .is_none_or(|descriptor| &s[descriptor.byte_range()] == "1");
+                let to = part.child_by_field_name("destination");
+                found.extend(to.filter(|to| output && writes(to)));
+            }
+            _ => (),
+        }
+    }
+    found
+}
+/// The kind of sink, among the commands inside a `>(…)` that `command` writes
+/// into, that runs what `command` is given or downloads: the `bash` in
+/// `tee >(bash)` and in `curl … > >(bash)`. A command that is known to print
+/// none of its input hands none on.
+fn poured_target(command: Node<'_>, s: &str, deadline: Instant) -> Option<Target> {
+    // The statements around the command whose redirects are its own. One
+    // around a pipeline belongs to the last stage.
+    let mut statement = command;
+    while let Some(parent) = statement.parent().filter(|parent| match parent.kind() {
+        "redirected_statement" => true,
+        "pipeline" => statement.next_named_sibling().is_none(),
+        _ => false,
+    }) {
+        statement = parent;
+    }
+    if !s[statement.byte_range()].contains(">(") || !hands_on(command, s) {
+        return None;
+    }
+    let mut inner = poured(command, s);
+    let mut around = command;
+    while around.id() != statement.id() {
+        around = around.parent()?;
+        inner.extend(poured(around, s));
+    }
+    let mut ask = |command| command_target(command, s, deadline, 0, &[]);
+    inner.into_iter().find_map(|inner| {
+        let mut cursor = inner.walk();
+        inner
+            .named_children(&mut cursor)
+            .find_map(|statement| among_readers(statement, s, deadline, false, &[], &mut ask))
+    })
 }
 /// Whether the pipeline stage `stage` may print the input that it is given,
 /// as the `cat` in `cat | bash` does. Yopo cannot tell for most commands, so
@@ -2205,6 +2353,9 @@ fn among_readers<'t, T>(
     // The words of a command are read only where one may hold a substitution,
     // which keeps long code fast.
     let deep = may_substitute(&s[n.byte_range()]);
+    // In code, what a command writes into `>(…)` may be its input, as what
+    // it prints to the next stage of a pipeline may be.
+    let pours = through && s[n.byte_range()].contains(">(");
     let mut nodes = vec![n];
     while let Some(n) = nodes.pop() {
         if Instant::now() > deadline {
@@ -2217,19 +2368,28 @@ fn among_readers<'t, T>(
         let mut cursor = n.walk();
         match n.kind() {
             "command" => {
-                if !own_input(n, s, through, copies)
-                    && let Some(found) = ask(n)
-                {
+                let own = own_input(n, s, through, copies);
+                if !own && let Some(found) = ask(n) {
                     return Some(found);
                 }
                 if deep {
                     nodes.extend(n.named_children(&mut cursor));
+                }
+                if pours && !own && hands_on(n, s) {
+                    for inner in poured(n, s) {
+                        nodes.extend(inner.named_children(&mut cursor));
+                    }
                 }
             }
             "pipeline" => nodes.extend(reading_stages(n, s, through, false)),
             "redirected_statement" => {
                 let body = n.child_by_field_name("body");
                 let own = own_input(n, s, through, copies);
+                if pours && !own && hands_on(n, s) {
+                    for inner in poured(n, s) {
+                        nodes.extend(inner.named_children(&mut cursor));
+                    }
+                }
                 // The targets of the redirects may be substitutions.
                 if deep {
                     nodes.extend(n.children_by_field_name("redirect", &mut cursor));
@@ -3028,12 +3188,14 @@ impl Scan {
         // A group, an `if`, a loop or a `case` hands what is piped to it to
         // the commands inside it. They are asked as they are for a redirect.
         // So does a substitution among the words of the next stage, which
-        // runs its commands with that stage's input.
+        // runs its commands with that stage's input, and a `>(…)` that the
+        // next stage writes into.
         let grouped = match next {
             Some(group) if holds_commands(group.kind()) => {
                 reader_target(group, s, self.deadline, &mut layer.fed)
             }
-            Some(stage) if destination.is_none() => worded_target(stage, s, self.deadline),
+            Some(stage) if destination.is_none() => worded_target(stage, s, self.deadline)
+                .or_else(|| poured_target(stage, s, self.deadline)),
             _ => None,
         };
         // The installer preview does not look through a redirect.
@@ -3066,7 +3228,10 @@ impl Scan {
         let target = match &destination {
             Some((_, target)) => Some(*target),
             None if shell_run => Some(Target::Shell),
-            None => grouped.or_else(|| substituted(n, s, self.deadline, &mut layer.fed)),
+            // The command itself may write what it prints into `>(…)`.
+            None => grouped
+                .or_else(|| substituted(n, s, self.deadline, &mut layer.fed))
+                .or_else(|| poured_target(n, s, self.deadline)),
         };
         // rustup probes TLS backends with version-only commands. Keep checking
         // invocations with additional arguments or output sent to a shell.
