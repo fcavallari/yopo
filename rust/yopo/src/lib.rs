@@ -1894,8 +1894,129 @@ fn read_target(
         }
     }
     let copies = exec_copies(root, text, deadline);
-    let mut ask = |command| coded_command(command, text, deadline, depth + 1, &functions, &copies);
+    // The commands that read the input and run none of it.
+    let mut takers = Vec::new();
+    let mut ask = |command| {
+        let found = coded_command(command, text, deadline, depth + 1, &functions, &copies);
+        if found.is_none() {
+            takers.push(command);
+        }
+        found
+    };
     among_readers(root, text, deadline, true, &copies, &mut ask)
+        .or_else(|| saved_and_run(root, text, &takers, deadline))
+}
+/// The files that the command `taker` may save its input in: the target of a
+/// redirect of its output, the files that `tee` or `sponge` is given, the
+/// `of=` of `dd`, and the words of `cp`, `mv`, `ln` or `install` when one of
+/// them is standard input. Each is the last part of its path.
+fn saved_files<'a>(taker: Node<'_>, s: &'a str) -> Vec<&'a str> {
+    let Some(Behind::Command(stage)) = behind_wrappers(taker, s, false) else {
+        return Vec::new();
+    };
+    if sinks::sink(&stage.name).is_some() || reads_nothing(&stage.name) {
+        return Vec::new();
+    }
+    fn file(word: &str) -> Option<&str> {
+        let name = basename(literal(word)?);
+        (!name.is_empty() && name != "null" && !word.starts_with('-')).then_some(name)
+    }
+    let words = stage.words.iter().map(|word| &s[word.byte_range()]);
+    let mut found: Vec<_> = match stage.name.as_str() {
+        "tee" | "sponge" => words.filter_map(file).collect(),
+        "dd" => words
+            .filter_map(|word| word.strip_prefix("of="))
+            .filter_map(file)
+            .collect(),
+        "cp" | "mv" | "ln" | "install" => {
+            let words: Vec<_> = words.collect();
+            let copies = words
+                .iter()
+                .any(|word| literal(word).is_some_and(sinks::standard_input));
+            let files = words.into_iter().filter_map(file);
+            files.filter(|_| copies).collect()
+        }
+        _ => Vec::new(),
+    };
+    // The redirects of its output: those written before the name, and those
+    // that hang on the statements around the command.
+    let written = |redirect: Node<'_>| {
+        let mut cursor = redirect.walk();
+        let writes = redirect.kind() == "file_redirect"
+            && redirect
+                .children(&mut cursor)
+                .any(|part| !part.is_named() && part.kind().contains('>'));
+        let to = redirect.child_by_field_name("destination")?;
+        writes.then(|| file(&s[to.byte_range()])).flatten()
+    };
+    let mut cursor = taker.walk();
+    found.extend(
+        taker
+            .children_by_field_name("redirect", &mut cursor)
+            .filter_map(written),
+    );
+    let mut statement = taker;
+    while let Some(parent) = statement
+        .parent()
+        .filter(|parent| parent.kind() == "redirected_statement")
+    {
+        let mut cursor = parent.walk();
+        let redirects = parent.children_by_field_name("redirect", &mut cursor);
+        found.extend(redirects.filter_map(written));
+        statement = parent;
+    }
+    found
+}
+/// A shell, where the code under `root` saves its input in a file and then
+/// runs that file: `cat > /tmp/x; bash /tmp/x`. `takers` are the commands
+/// that read the input, and `saved_files` names the files they may save it
+/// in. A file is run when a shell, an interpreter or `source` is given it as
+/// a word, or when it is the name of a command, written with a slash. The
+/// order of the commands is not read.
+fn saved_and_run(
+    root: Node<'_>,
+    s: &str,
+    takers: &[Node<'_>],
+    deadline: Instant,
+) -> Option<Target> {
+    let mut saved = Vec::new();
+    for taker in takers {
+        if Instant::now() > deadline {
+            return None;
+        }
+        saved.extend(saved_files(*taker, s));
+    }
+    if saved.is_empty() {
+        return None;
+    }
+    let is_saved = |word: &str| literal(word).is_some_and(|word| saved.contains(&basename(word)));
+    let mut nodes = vec![root];
+    while let Some(n) = nodes.pop() {
+        if Instant::now() > deadline {
+            return None;
+        }
+        if n.kind() == "command" {
+            let name = n.child_by_field_name("name");
+            let name = name.map_or("", |name| &s[name.byte_range()]);
+            if name.contains('/') && is_saved(name) {
+                return Some(Target::Shell);
+            }
+            if let Some(Behind::Command(stage)) = behind_wrappers(n, s, false)
+                && sinks::sink(&stage.name).is_some_and(|sink| sink != Sink::Eval)
+                && stage
+                    .words
+                    .iter()
+                    .any(|word| is_saved(&s[word.byte_range()]))
+            {
+                return Some(Target::Shell);
+            }
+        }
+        if n.named_child_count() > 0 {
+            let mut cursor = n.walk();
+            nodes.extend(n.named_children(&mut cursor));
+        }
+    }
+    None
 }
 /// As `command_target`, for a command of the code that is written out for a
 /// shell. A shell is linked unless its words show that its input is data, so
@@ -1974,21 +2095,89 @@ fn hands_on(stage: Node<'_>, s: &str) -> bool {
         .filter(|command| command.kind() == "command")
         .and_then(|command| command.child_by_field_name("name"))
         .and_then(|name| command_name(&s[name.byte_range()]));
-    !name.is_some_and(|name| {
-        matches!(
-            name.as_str(),
-            "echo"
-                | "printf"
-                | ":"
-                | "true"
-                | "false"
-                | "ls"
-                | "pwd"
-                | "date"
-                | "whoami"
-                | "id"
-                | "uname"
-        )
+    match name.as_deref() {
+        // These print their words, which may hold the input: the `"$x"` in
+        // `x=$(cat); echo "$x" | bash`, or `echo "$(cat)" | bash`.
+        Some("echo" | "printf") => expands(command),
+        Some(name) => !reads_nothing(name),
+        None => true,
+    }
+}
+/// Whether the command `name` is known to read no input and to print none of
+/// it. `echo` and `printf` print their words, which `hands_on` reads.
+fn reads_nothing(name: &str) -> bool {
+    matches!(
+        name,
+        "echo"
+            | "printf"
+            | ":"
+            | "true"
+            | "false"
+            | "ls"
+            | "pwd"
+            | "date"
+            | "whoami"
+            | "id"
+            | "uname"
+    )
+}
+/// Whether `n` is or holds an expansion or a substitution, which the shell
+/// fills in at run time.
+fn expands(n: Node<'_>) -> bool {
+    let mut nodes = vec![n];
+    while let Some(n) = nodes.pop() {
+        if matches!(
+            n.kind(),
+            "simple_expansion" | "expansion" | "command_substitution" | "process_substitution"
+        ) {
+            return true;
+        }
+        let mut cursor = n.walk();
+        nodes.extend(n.named_children(&mut cursor));
+    }
+    false
+}
+/// Whether the commands of the process substitution `n` may print the input
+/// they are given, as the `cat` in `<(cat)` does: any command may, but one
+/// that is known to read none, and a pipeline that such a command cuts.
+fn prints_input(n: Node<'_>, s: &str) -> bool {
+    let mut cursor = n.walk();
+    n.named_children(&mut cursor)
+        .any(|statement| match statement.kind() {
+            "pipeline" => {
+                let mut cursor = statement.walk();
+                statement
+                    .named_children(&mut cursor)
+                    .filter(|stage| stage.kind() != "comment")
+                    .all(|stage| hands_on(stage, s))
+            }
+            _ => hands_on(statement, s),
+        })
+}
+/// Whether a redirect on `n`, a command or a statement around one, sets a
+/// standard input that is not written out: a here-string or a here-document
+/// that the shell expands, or `< <(…)` whose commands may print the input they
+/// are given. In code, such an input may hold the input of the code: the
+/// `"$x"` in `x=$(cat); bash <<< "$x"`.
+fn unwritten_input(n: Node<'_>, s: &str) -> bool {
+    let mut cursor = n.walk();
+    n.children(&mut cursor).any(|part| {
+        if !sets_input(part, s, &[]) {
+            return false;
+        }
+        match part.kind() {
+            "herestring_redirect" => expands(part),
+            // The words that the grammar hangs on the redirect are not its text.
+            "heredoc_redirect" => {
+                let mut cursor = part.walk();
+                part.children(&mut cursor)
+                    .any(|body| body.kind() == "heredoc_body" && expands(body))
+            }
+            _ => part
+                .child_by_field_name("destination")
+                .filter(|from| from.kind() == "process_substitution")
+                .is_some_and(|from| prints_input(from, s)),
+        }
     })
 }
 /// The first answer that `ask` gives for a command under `n` that reads the
@@ -2028,7 +2217,7 @@ fn among_readers<'t, T>(
         let mut cursor = n.walk();
         match n.kind() {
             "command" => {
-                if !sets_own_input(n, s, copies)
+                if !own_input(n, s, through, copies)
                     && let Some(found) = ask(n)
                 {
                     return Some(found);
@@ -2040,7 +2229,7 @@ fn among_readers<'t, T>(
             "pipeline" => nodes.extend(reading_stages(n, s, through, false)),
             "redirected_statement" => {
                 let body = n.child_by_field_name("body");
-                let own = sets_own_input(n, s, copies);
+                let own = own_input(n, s, through, copies);
                 // The targets of the redirects may be substitutions.
                 if deep {
                     nodes.extend(n.children_by_field_name("redirect", &mut cursor));
@@ -2072,6 +2261,12 @@ fn among_readers<'t, T>(
         }
     }
     None
+}
+/// Whether a redirect on `n` sets a standard input of its own, so that `n`
+/// does not read the input around it. In code, which `coded` says, an input
+/// that is not written out does not count: it may hold the input of the code.
+fn own_input(n: Node<'_>, s: &str, coded: bool, copies: &[&str]) -> bool {
+    sets_own_input(n, s, copies) && !(coded && unwritten_input(n, s))
 }
 /// The kind of sink, among the commands of a substitution in the words of
 /// `stage`, that runs the input `stage` is given: the `bash` in
