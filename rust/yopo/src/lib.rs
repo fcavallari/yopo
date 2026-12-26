@@ -1301,6 +1301,26 @@ fn placed<'a, 'b>(lang: Lang, words: &'a [&'b str], own: usize) -> &'a [&'b str]
     };
     if open { &words[..own] } else { words }
 }
+/// Whether a shell may expand the word `n` to no word at all: an expansion or
+/// a substitution that stands alone outside quotes, or `"$@"` and an array's
+/// `"${x[@]}"`, which leave nothing when there are no elements.
+fn vanishes(n: Node<'_>, s: &str) -> bool {
+    let bare = |n: Node<'_>| {
+        matches!(
+            n.kind(),
+            "simple_expansion" | "expansion" | "command_substitution"
+        )
+    };
+    let text = &s[n.byte_range()];
+    match n.kind() {
+        "concatenation" => {
+            let mut cursor = n.walk();
+            n.children(&mut cursor).all(bare)
+        }
+        "string" => text == "\"$@\"" || text.starts_with("\"${") && text.ends_with("[@]}\""),
+        _ => bare(n),
+    }
+}
 /// The kind of sink that runs what `stage` reads on standard input, if it runs
 /// that. With `exact`, a shell counts only when its words leave its program on
 /// standard input. Without, any shell counts, whatever its words: a pipe into
@@ -1313,7 +1333,11 @@ fn stdin_target(stage: &Stage<'_>, s: &str, exact: bool) -> (Option<Target>, boo
     };
     match sinks::sink(&stage.name) {
         Some(Sink::Shell) => {
-            let words: Vec<_> = stage.words.iter().map(text).collect();
+            // A word that may expand to nothing may leave the shell no
+            // script, so it is passed over: with `x` not set, `bash $x` is
+            // `bash`.
+            let stays = |word: &&Node<'_>| !vanishes(**word, s);
+            let words: Vec<_> = stage.words.iter().filter(stays).map(text).collect();
             let reads = !exact || sinks::shell_stdin(&words) == Stdin::Program;
             (reads.then_some(Target::Shell), false)
         }

