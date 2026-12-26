@@ -928,8 +928,23 @@ fn taker<'t>(n: Node<'t>, word: Node<'_>, s: &str) -> Option<Node<'t>> {
 fn owner(n: Node<'_>) -> Option<Node<'_>> {
     redirected(n).filter(|part| part.kind() == "command")
 }
-/// The command or the group, in braces or in parentheses, that the redirect
-/// `n` belongs to.
+/// Whether a statement of this kind hands the standard input that is set for
+/// it to the commands inside it: a group in braces or in parentheses, an `if`,
+/// a loop, or a `case`.
+fn holds_commands(kind: &str) -> bool {
+    matches!(
+        kind,
+        "compound_statement"
+            | "subshell"
+            | "if_statement"
+            | "while_statement"
+            | "for_statement"
+            | "c_style_for_statement"
+            | "case_statement"
+    )
+}
+/// The command that the redirect `n` belongs to, or the statement that holds
+/// commands: a group, an `if`, a loop, or a `case`.
 fn redirected(n: Node<'_>) -> Option<Node<'_>> {
     let mut statement = n.parent()?;
     if statement.kind() == "heredoc_redirect" {
@@ -941,7 +956,8 @@ fn redirected(n: Node<'_>) -> Option<Node<'_>> {
     let mut stage = statement.child_by_field_name("body")?;
     loop {
         stage = match stage.kind() {
-            "command" | "compound_statement" | "subshell" => return Some(stage),
+            "command" => return Some(stage),
+            kind if holds_commands(kind) => return Some(stage),
             "redirected_statement" => stage.child_by_field_name("body")?,
             "pipeline" => last_stage(stage)?,
             "negated_command" => stage.named_child(0)?,
@@ -2503,10 +2519,10 @@ impl Scan {
             Some(Behind::Input) => destination = Some(("xargs".to_owned(), Target::Shell)),
             Some(Behind::Streams) | None => (),
         }
-        // A group hands what is piped to it to the commands inside it. They
-        // are asked as they are for a redirect.
+        // A group, an `if`, a loop or a `case` hands what is piped to it to
+        // the commands inside it. They are asked as they are for a redirect.
         let grouped = next
-            .filter(|next| matches!(next.kind(), "compound_statement" | "subshell"))
+            .filter(|next| holds_commands(next.kind()))
             .and_then(|group| reader_target(group, s, self.deadline, &mut layer.fed));
         // The installer preview does not look through a redirect.
         let to_shell =

