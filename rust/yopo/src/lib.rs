@@ -1029,10 +1029,14 @@ fn runs_argument(stage: &Stage<'_>, s: &str, deadline: Instant) -> bool {
     let Some(Some(at)) = shell_code(&words) else {
         return false;
     };
-    let code = words[at];
-    if !s[stage.words[at].byte_range()].starts_with('\'') || !code.contains('$') {
+    // One word in single quotes and nothing else: in any other word, the
+    // shell that runs `xargs` fills the parameters.
+    let written = &s[stage.words[at].byte_range()];
+    let Some(code) =
+        literal(written).filter(|code| written.starts_with('\'') && code.contains('$'))
+    else {
         return false;
-    }
+    };
     // The words after the code are `$0`, `$1` and so on.
     let after = &words[at + 1..];
     let filled = |parameter: &str| {
@@ -1084,9 +1088,9 @@ fn runs_parameter(code: &str, filled: &dyn Fn(&str) -> bool, deadline: Instant) 
                 "simple_expansion" | "expansion" if simple || !other => {
                     let name = part.named_child(0).map(|name| &text[name.byte_range()]);
                     // `$10` is `$1` and a `0`. In braces the number is whole.
-                    let name = name.map(|name| match simple {
-                        true => &name[..name.len().min(1)],
-                        false => name,
+                    let name = name.map(|name| match name.chars().next() {
+                        Some(first) if simple => &name[..first.len_utf8()],
+                        _ => name,
                     });
                     let positional = |name: &str| {
                         matches!(name, "@" | "*")
@@ -1577,8 +1581,9 @@ enum Behind<'t> {
     /// appends is the command, or its placeholder stands where the command's
     /// name does, as in `xargs -I{} {}`.
     Input,
-    /// No command is written: `exec` stands alone, and its redirects set the
-    /// streams of the commands that follow.
+    /// No command is written: `exec` stands alone, or behind `builtin`,
+    /// `command` or one of zsh's prefixes, and its redirects set the streams
+    /// of the commands that follow.
     Streams,
 }
 /// As `staged`, and also says when `xargs` runs what it reads as the command.
@@ -1700,7 +1705,12 @@ fn behind_wrappers<'t>(command: Node<'t>, source: &str, any_shell: bool) -> Opti
     if reads_pipe && current != "xargs" && placeholder.is_none() {
         return Some(Behind::Input);
     }
-    (words.len() == 1 && current == "exec").then_some(Behind::Streams)
+    // `exec` alone, or behind words that leave it the shell's own: `builtin
+    // exec` and `command exec` set the shell's streams as `exec` does.
+    let own = |word: &Node<'_>| {
+        name(word).is_some_and(|name| prefix(&name) || matches!(name.as_str(), "command" | "exec"))
+    };
+    (current == "exec" && words.iter().all(own)).then_some(Behind::Streams)
 }
 /// The sink that runs what `n` prints, when a substitution around `n` stands
 /// where the enclosing command takes its code. `fed` keeps what reads each
