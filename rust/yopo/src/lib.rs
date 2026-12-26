@@ -1299,15 +1299,6 @@ fn handed_code(stage: &Stage<'_>, s: &str, text: &str) -> Option<String> {
     }
 }
 /// The process substitutions that redirects set as the standard input of the
-/// shell `n`, where the shell reads its program there.
-fn program_substitutions<'t>(n: Node<'t>, s: &str, deadline: Instant) -> Vec<Node<'t>> {
-    let found = input_substitutions(n, s);
-    if found.is_empty() || command_target(n, s, deadline, 0) != Some(Target::Shell) {
-        return Vec::new();
-    }
-    found
-}
-/// The process substitutions that redirects set as the standard input of the
 /// command `n`.
 pub(crate) fn input_substitutions<'t>(n: Node<'t>, s: &str) -> Vec<Node<'t>> {
     let linked = |redirect: Node<'t>| {
@@ -1334,6 +1325,111 @@ pub(crate) fn input_substitutions<'t>(n: Node<'t>, s: &str) -> Vec<Node<'t>> {
                         .filter(|redirect| redirect.kind() == "file_redirect")
                         .filter(|redirect| owner(*redirect).is_some_and(|c| c.id() == n.id()))
                         .filter_map(linked),
+                );
+            }
+            "pipeline" | "negated_command" => (),
+            _ => break,
+        }
+        stage = parent;
+    }
+    found
+}
+/// The body of the here-document `n` as the command reads it, where the text
+/// is written out: the delimiter is quoted, or the body holds nothing that the
+/// shell expands. `<<-` drops the tabs in front of each line. Under a
+/// delimiter that is not quoted, a backslash joins its line to the next one
+/// and two backslashes stand for one.
+fn here_document(n: Node<'_>, s: &str) -> Option<String> {
+    let mut cursor = n.walk();
+    let (mut tabs, mut start, mut body, mut end) = (false, None, None, None);
+    for part in n.children(&mut cursor) {
+        match part.kind() {
+            "<<-" => tabs = true,
+            "heredoc_start" => start = Some(part),
+            "heredoc_body" => body = Some(part),
+            "heredoc_end" => end = Some(part),
+            _ => (),
+        }
+    }
+    // Without its closing line, the grammar did not find where the body ends.
+    end.filter(|end| !end.byte_range().is_empty())?;
+    let quoted = s[start?.byte_range()].contains(['\'', '"', '\\']);
+    let body = &s[body?.byte_range()];
+    if !quoted && body.contains(['$', '`']) {
+        return None;
+    }
+    let mut text = if tabs {
+        let lines: Vec<_> = body
+            .split('\n')
+            .map(|line| line.trim_start_matches('\t'))
+            .collect();
+        lines.join("\n")
+    } else {
+        body.to_owned()
+    };
+    if !quoted && text.contains('\\') {
+        let mut read = String::with_capacity(text.len());
+        let mut rest = text.chars().peekable();
+        while let Some(c) = rest.next() {
+            match (c, rest.peek()) {
+                ('\\', Some('\n')) => {
+                    rest.next();
+                }
+                ('\\', Some('\\')) => {
+                    rest.next();
+                    read.push('\\');
+                }
+                _ => read.push(c),
+            }
+        }
+        text = read;
+    }
+    Some(text)
+}
+/// The text that each here-string and each here-document sets as the standard
+/// input of the command `n`: `None` for text that exists only at run time.
+fn here_texts(n: Node<'_>, s: &str) -> Vec<Option<String>> {
+    let standard_input = |redirect: &Node<'_>| {
+        let descriptor = match redirect.child_by_field_name("descriptor") {
+            Some(descriptor) => Some(descriptor),
+            // The grammar reads the `0` of `0<<<` as an argument in front.
+            None => redirect
+                .prev_sibling()
+                .filter(|word| word.kind() == "number" && word.end_byte() == redirect.start_byte()),
+        };
+        descriptor.is_none_or(|descriptor| &s[descriptor.byte_range()] == "0")
+    };
+    let text = |redirect: Node<'_>| match redirect.kind() {
+        "herestring_redirect" => {
+            let word = &s[redirect.named_child(0)?.byte_range()];
+            literal(word)
+                .map(str::to_owned)
+                .or_else(|| command_name(word))
+        }
+        _ => here_document(redirect, s),
+    };
+    let here =
+        |redirect: &Node<'_>| matches!(redirect.kind(), "herestring_redirect" | "heredoc_redirect");
+    // The grammar reads a here-string as a part of the command.
+    let mut cursor = n.walk();
+    let mut found: Vec<_> = n
+        .children(&mut cursor)
+        .filter(|part| here(part) && standard_input(part))
+        .map(text)
+        .collect();
+    // A here-document, and a here-string before another redirect, hang on a
+    // statement around the command.
+    let mut stage = n;
+    while let Some(parent) = stage.parent() {
+        match parent.kind() {
+            "redirected_statement" => {
+                let mut cursor = parent.walk();
+                found.extend(
+                    parent
+                        .children_by_field_name("redirect", &mut cursor)
+                        .filter(|redirect| here(redirect) && standard_input(redirect))
+                        .filter(|redirect| owner(*redirect).is_some_and(|c| c.id() == n.id()))
+                        .map(text),
                 );
             }
             "pipeline" | "negated_command" => (),
@@ -2880,41 +2976,20 @@ impl Scan {
                         ) => {}
                         _ => self.report.partial(line),
                     }
+                    // A shell that the code starts reads the input that is set
+                    // for this one.
+                    if !xargs {
+                        self.set_input(n, s, (line, depth), layer.decoded_stage);
+                    }
                 } else {
                     let prev = n
                         .prev_named_sibling()
                         .filter(|_| !xargs && n.parent().is_some_and(|p| p.kind() == "pipeline"));
-                    // A substitution set as standard input is read as the
-                    // stage before a pipe is.
-                    let substitutions = if xargs {
-                        Vec::new()
-                    } else {
-                        program_substitutions(n, s, self.deadline)
-                    };
                     if let Some(prev) = prev {
                         self.shell_input(prev, s, (line, depth), decoded(prev), None);
                     }
-                    for substitution in &substitutions {
-                        // The output of one statement, or of the last stage of
-                        // one pipeline. Several statements all print there.
-                        let only = Some(*substitution)
-                            .filter(|inner| inner.named_child_count() == 1)
-                            .and_then(|inner| inner.named_child(0))
-                            .and_then(|inner| match inner.kind() {
-                                "pipeline" => last_stage(inner),
-                                _ => Some(inner),
-                            });
-                        match only {
-                            Some(prev) => {
-                                self.shell_input(prev, s, (line, depth), decoded(prev), None);
-                            }
-                            None => {
-                                self.pipe_shell(line);
-                                self.report.partial(line);
-                            }
-                        }
-                    }
-                    if prev.is_none() && substitutions.is_empty() || !args.is_empty() {
+                    let set = !xargs && self.set_input(n, s, (line, depth), layer.decoded_stage);
+                    if prev.is_none() && !set || !args.is_empty() {
                         self.report.partial(line);
                     }
                 }
@@ -2970,6 +3045,60 @@ impl Scan {
                 self.report.partial(line);
             }
         }
+    }
+
+    /// Read what a redirect sets as the standard input of the shell `n`, where
+    /// the shell, or a shell that its code starts, reads its program there: a
+    /// process substitution, as the stage before a pipe is read, and the text
+    /// of a here-string or a here-document. `at` is the shell's line and
+    /// depth, and `decoded` the decoder stage of the layer. Returns whether
+    /// such an input is set.
+    fn set_input(
+        &mut self,
+        n: Node<'_>,
+        s: &str,
+        at: (usize, usize),
+        decoded: Option<usize>,
+    ) -> bool {
+        let (line, depth) = at;
+        let substitutions = input_substitutions(n, s);
+        let texts = here_texts(n, s);
+        if substitutions.is_empty() && texts.is_empty()
+            || command_target(n, s, self.deadline, 0) != Some(Target::Shell)
+        {
+            return false;
+        }
+        for substitution in &substitutions {
+            // The output of one statement, or of the last stage of one
+            // pipeline. Several statements all print there.
+            let only = Some(*substitution)
+                .filter(|inner| inner.named_child_count() == 1)
+                .and_then(|inner| inner.named_child(0))
+                .and_then(|inner| match inner.kind() {
+                    "pipeline" => last_stage(inner),
+                    _ => Some(inner),
+                });
+            match only {
+                Some(prev) => {
+                    let decoded = decoded == Some(prev.id());
+                    self.shell_input(prev, s, at, decoded, None);
+                }
+                None => {
+                    self.pipe_shell(line);
+                    self.report.partial(line);
+                }
+            }
+        }
+        for text in &texts {
+            match text {
+                // The shell runs as its own process, as one given code does.
+                Some(text) if !text.trim().is_empty() => {
+                    self.derived(line, "Text passed to the shell", text, depth, true);
+                }
+                _ => self.report.partial(line),
+            }
+        }
+        true
     }
 
     fn pipe_shell(&mut self, line: usize) {
