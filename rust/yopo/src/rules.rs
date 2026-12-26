@@ -622,7 +622,7 @@ impl Scan {
             // A substitution set as standard input feeds the upload as the
             // stage before a pipe does.
             sensitive = sensitive
-                || input_substitutions(n, s, |_, _| true)
+                || input_substitutions(n, s)
                     .into_iter()
                     .any(|inner| prints_store(inner, s));
         }
