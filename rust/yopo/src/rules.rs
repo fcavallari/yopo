@@ -441,12 +441,45 @@ fn stage_command<'t>(stage: Node<'t>, s: &str) -> Option<Stage<'t>> {
         .and_then(|command| unwrapped_stage(command, s))
 }
 
+/// The statements of the command substitutions among the parts of `word`,
+/// added to `nodes`: `echo` and `printf` print what those print. Returns
+/// whether one of the substitutions reads a store with `$(< file)`. A process
+/// substitution stands for a path and is not among them.
+fn printed_substitutions<'t>(word: Node<'t>, s: &str, nodes: &mut Vec<Node<'t>>) -> bool {
+    let mut parts = vec![word];
+    while let Some(part) = parts.pop() {
+        let mut cursor = part.walk();
+        match part.kind() {
+            "command_substitution" => {
+                let reads = part
+                    .children_by_field_name("redirect", &mut cursor)
+                    .any(|redirect| {
+                        redirect.child(0).is_some_and(|sign| sign.kind() == "<")
+                            && redirect
+                                .child_by_field_name("destination")
+                                .is_some_and(|file| store_file(&path_text(&s[file.byte_range()])))
+                    });
+                if reads {
+                    return true;
+                }
+                nodes.extend(part.named_children(&mut cursor));
+            }
+            "string" | "concatenation" => parts.extend(part.named_children(&mut cursor)),
+            _ => (),
+        }
+    }
+    false
+}
+
 /// Whether `n` prints what a store holds. `n` is a statement, such as the
 /// group that is a stage of a pipeline, or a process substitution, whose
 /// statements are then asked: a command that reads a store, or a pipeline that
 /// ends in such a command. The statements of a list, a group, a branch and a
-/// loop are asked too. The body of a function and a substitution are not.
-/// False when the deadline passes; the walk of the layer records that.
+/// loop are asked too, and so are the body of a function that the walk meets
+/// and finds called, and the command substitutions among the words of an
+/// `echo` or a `printf`. Any other substitution is not, nor is a function
+/// that is defined outside `n`. False when the deadline passes; the walk of
+/// the layer records that.
 fn prints_store(n: Node<'_>, s: &str, deadline: Instant) -> bool {
     let mut nodes = if n.kind() == "process_substitution" {
         let mut cursor = n.walk();
@@ -454,19 +487,48 @@ fn prints_store(n: Node<'_>, s: &str, deadline: Instant) -> bool {
     } else {
         vec![n]
     };
+    // The bodies of the functions that are defined and not yet called, and
+    // the names that are called and not yet defined. The walk meets the two
+    // in no fixed order, and it reads each body once.
+    let mut defined: HashMap<String, Node<'_>> = HashMap::new();
+    let mut called: HashSet<String> = HashSet::new();
     while let Some(n) = nodes.pop() {
         if Instant::now() > deadline {
             return false;
         }
         match n.kind() {
             "command" => {
-                let reads = unwrapped_stage(n, s)
-                    .is_some_and(|stage| reads_store(&stage.name, &stage.words, s));
-                if reads {
+                let Some(stage) = unwrapped_stage(n, s) else {
+                    continue;
+                };
+                if reads_store(&stage.name, &stage.words, s) {
                     return true;
                 }
+                if matches!(stage.name.as_str(), "echo" | "printf") {
+                    for word in &stage.words {
+                        if printed_substitutions(*word, s, &mut nodes) {
+                            return true;
+                        }
+                    }
+                } else if let Some(body) = defined.remove(&stage.name) {
+                    nodes.push(body);
+                } else {
+                    called.insert(stage.name);
+                }
             }
-            "function_definition" | "command_substitution" | "process_substitution" => (),
+            "function_definition" => {
+                let name = n
+                    .child_by_field_name("name")
+                    .and_then(|name| command_name(&s[name.byte_range()]));
+                if let (Some(name), Some(body)) = (name, n.child_by_field_name("body")) {
+                    if called.contains(&name) {
+                        nodes.push(body);
+                    } else {
+                        defined.insert(name, body);
+                    }
+                }
+            }
+            "command_substitution" | "process_substitution" => (),
             // The last stage prints what the pipeline prints.
             "pipeline" => nodes.extend(last_stage(n)),
             // Around a command, a group, or a pipeline, whose last stage it
@@ -625,7 +687,14 @@ impl Feeds {
                     .is_some_and(|stage| matches!(stage.name.as_str(), "curl" | "wget"));
                 if let Some((before, stage)) = &previous {
                     let prints = match stage {
-                        Some(stage) => reads_store(&stage.name, &stage.words, s),
+                        // What `echo` and `printf` print can come from a
+                        // substitution among their words.
+                        Some(stage) => {
+                            reads_store(&stage.name, &stage.words, s)
+                                || (sends
+                                    && matches!(stage.name.as_str(), "echo" | "printf")
+                                    && prints_store(*before, s, deadline))
+                        }
                         // A group, an `if`, a loop or a `case`.
                         None => sends && prints_store(*before, s, deadline),
                     };
