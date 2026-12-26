@@ -237,27 +237,94 @@ impl Scan {
             "automation",
             "The command invokes macOS automation.",
         );
-        if raw.is_empty() || raw.len() > 128 || !raw.len().is_multiple_of(2) || depth >= 3 {
+        if raw.len() > 128 || depth >= 3 {
+            self.unread(line);
+            return;
+        }
+        // The lines of the script: each static text that follows `-e`.
+        let mut parts = Vec::new();
+        // Whether every word is one of those, or the `-e` in front of it.
+        let mut whole = !raw.is_empty();
+        // Whether a `-l` names AppleScript, or a language that exists only at
+        // run time, and whether one names another language.
+        let (mut apple, mut other) = (false, false);
+        let mut at = 0;
+        while let Some(word) = raw.get(at) {
+            at += match literal(word) {
+                Some("-e") => {
+                    match raw.get(at + 1).and_then(|text| literal(text)) {
+                        Some(text) => parts.push(text),
+                        None => whole = false,
+                    }
+                    2
+                }
+                // The language of the texts, apart from `-l` or attached to
+                // it. AppleScript is the one that `osascript` reads without
+                // the option, in any letter case as for JavaScript. Another
+                // language is not read here.
+                Some(option) if option.starts_with("-l") => {
+                    let attached = &option[2..];
+                    let (language, words) = match attached {
+                        "" => (raw.get(at + 1).map(|value| literal(value)), 2),
+                        _ => (Some(Some(attached)), 1),
+                    };
+                    match language {
+                        Some(Some("AppleScript")) => apple = true,
+                        // In another letter case, or one that exists only at
+                        // run time, which may be AppleScript.
+                        Some(Some(name)) if name.eq_ignore_ascii_case("AppleScript") => {
+                            (apple, whole) = (true, false);
+                        }
+                        Some(None) => (apple, whole) = (true, false),
+                        _ => other = true,
+                    }
+                    words
+                }
+                Some("-s") => {
+                    whole = false;
+                    2
+                }
+                // The options end, or a file or an argument is named: the
+                // words after it are handed to the script.
+                Some(other) if other == "--" || !other.starts_with('-') => {
+                    whole = false;
+                    break;
+                }
+                // Another option, or a word that exists only at run time,
+                // which can be an option or nothing at all. The texts after
+                // it are still read.
+                _ => {
+                    whole = false;
+                    1
+                }
+            };
+        }
+        // Another language is not read here. The manual of `osascript` does
+        // not say which `-l` it honours when several are given, so where they
+        // disagree the texts are read as AppleScript too, with partial
+        // coverage.
+        if other && !apple {
             self.report.partial(line);
             return;
         }
-        let mut parts = Vec::new();
-        for pair in raw.as_chunks::<2>().0 {
-            let Some(text) = literal(pair[1]).filter(|_| pair[0] == "-e") else {
-                self.report.partial(line);
-                return;
-            };
-            parts.push(text);
+        whole &= !other;
+        // With no text to read, the script comes from somewhere else, such as
+        // standard input after `-l AppleScript` alone.
+        if !whole || parts.is_empty() {
+            self.report.partial(line);
+        }
+        if parts.is_empty() {
+            return;
         }
         let source = parts.join("\n");
         if source.len() > self.remaining {
-            self.report.partial(line);
+            self.unread(line);
             return;
         }
         self.remaining -= source.len();
         let parent = self.report.evidence.position;
         let Some(layer) = self.report.preview(line, "Inline AppleScript", &source) else {
-            self.report.partial(line);
+            self.unread(line);
             return;
         };
         self.report.evidence.position.layer = layer;
@@ -287,7 +354,7 @@ impl Scan {
             }
             offset += raw.len() + 1;
             if Instant::now() > self.deadline || statements >= 2048 || decoded.len() > LIMIT {
-                self.report.partial(line);
+                self.unread(line);
                 decoded.push_str("[truncated]");
                 break;
             }

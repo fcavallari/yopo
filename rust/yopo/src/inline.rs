@@ -389,6 +389,11 @@ fn javascript_words(words: &[&str]) -> Option<Vec<usize>> {
                     .is_some_and(|name| name.eq_ignore_ascii_case("JavaScript"));
                 2
             }
+            // The name of the language attached to its option.
+            attached if attached.starts_with("-l") => {
+                javascript |= attached[2..].eq_ignore_ascii_case("JavaScript");
+                1
+            }
             "-e" => {
                 code.extend(value.map(|_| at + 1));
                 2
@@ -407,7 +412,7 @@ impl Scan {
     /// coverage, because the language is not parsed.
     pub(super) fn inline(&mut self, lang: Lang, code: &str, line: usize, depth: usize) {
         let Some(tokens) = scan(lang, code, self.deadline) else {
-            self.report.partial(line);
+            self.unread(line);
             return;
         };
         if tokens.fetch && tokens.execute {

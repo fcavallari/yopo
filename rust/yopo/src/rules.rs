@@ -2,7 +2,7 @@
 
 use super::actions::upload_argument;
 use super::explain::command_name;
-use super::{Scan, Stage, last_stage, literal, unwrapped_stage};
+use super::{Scan, Stage, input_substitutions, last_stage, literal, unwrapped_stage};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -436,6 +436,76 @@ fn stage_command<'t>(stage: Node<'t>, s: &str) -> Option<Stage<'t>> {
         .and_then(|command| unwrapped_stage(command, s))
 }
 
+/// Whether a statement inside the process substitution `n` prints what a store
+/// holds: a command that reads one, or a pipeline that ends in such a command.
+/// The statements of a list, a group, a branch and a loop are asked too. The
+/// body of a function and a substitution are not. False when the deadline
+/// passes; the walk of the layer records that.
+fn prints_store(n: Node<'_>, s: &str, deadline: Instant) -> bool {
+    let reads = |stage: Node<'_>| {
+        stage_command(stage, s).is_some_and(|stage| reads_store(&stage.name, &stage.words, s))
+    };
+    let mut cursor = n.walk();
+    let mut nodes: Vec<_> = n.named_children(&mut cursor).collect();
+    while let Some(n) = nodes.pop() {
+        if Instant::now() > deadline {
+            return false;
+        }
+        match n.kind() {
+            "command" if reads(n) => return true,
+            "command" | "function_definition" | "command_substitution" | "process_substitution" => {
+            }
+            // The last stage prints what the pipeline prints.
+            "pipeline" => nodes.extend(last_stage(n)),
+            // Around a command, or around a pipeline, whose last stage it then
+            // belongs to. Which stream the redirect names is not asked.
+            "redirected_statement" if reads(n) => return true,
+            "redirected_statement" => nodes.extend(
+                n.child_by_field_name("body")
+                    .filter(|body| !matches!(body.kind(), "command" | "pipeline")),
+            ),
+            _ if n.named_child_count() > 0 => {
+                let mut cursor = n.walk();
+                nodes.extend(n.named_children(&mut cursor));
+            }
+            _ => (),
+        }
+    }
+    false
+}
+
+/// Whether the path is a folder that holds credentials or wallets, or every
+/// file in one, as in `~/.ssh` and `~/.ssh/*`.
+fn store_folder(path: &str) -> bool {
+    let path = path.trim_end_matches('*').trim_end_matches('/');
+    [
+        ".ssh",
+        ".aws",
+        ".gnupg",
+        ".kube",
+        ".config/gcloud",
+        "Keychains",
+        "Electrum/wallets",
+        "Exodus/exodus.wallet",
+    ]
+    .iter()
+    .any(|folder| {
+        path.strip_suffix(folder)
+            .is_some_and(|before| before.is_empty() || before.ends_with('/'))
+    })
+}
+
+/// Whether a word of a command names a store: a credential, browser or wallet
+/// file, or a folder that holds credentials or wallets. What the command
+/// prints is then taken as the names of such files, as for `find ~/.ssh -type
+/// f`, `ls ~/.ssh/id_rsa` and `echo ~/.ssh/id_rsa`.
+fn names_store(words: &[Node<'_>], s: &str) -> bool {
+    words.iter().any(|word| {
+        let path = path_text(&s[word.byte_range()]);
+        credential_file(&path) || browser_file(&path) || wallet_file(&path) || store_folder(&path)
+    })
+}
+
 /// Whether a command reads a credential, browser or wallet store, or the
 /// Keychain.
 fn reads_store(name: &str, words: &[Node<'_>], s: &str) -> bool {
@@ -460,6 +530,12 @@ pub(crate) struct Feeds {
     read: HashSet<usize>,
     /// Stages fed by a command reading a store.
     fed: HashSet<usize>,
+    /// Stages behind `xargs` that follow a command reading a store. `xargs`
+    /// hands them what that command prints as arguments.
+    handed: HashSet<usize>,
+    /// Stages behind `xargs` that follow a command naming a store. `xargs`
+    /// hands them the names that the command prints.
+    named: HashSet<usize>,
     /// Stages fed by a command that prints one word, and where that word is.
     printed: HashMap<usize, Range<usize>>,
 }
@@ -470,6 +546,20 @@ impl Feeds {
     fn feeds(&mut self, n: Node<'_>, s: &str, deadline: Instant) -> Option<bool> {
         let stage = self.stage(n, s, deadline)?;
         Some(self.fed.contains(&stage))
+    }
+
+    /// Whether the stage just before the command `n` reads a store and `xargs`
+    /// in front of `n` reads what it prints. `None` when the deadline passes.
+    fn hands(&mut self, n: Node<'_>, s: &str, deadline: Instant) -> Option<bool> {
+        let stage = self.stage(n, s, deadline)?;
+        Some(self.handed.contains(&stage))
+    }
+
+    /// Whether the stage just before the command `n` names a store and `xargs`
+    /// in front of `n` reads what it prints. `None` when the deadline passes.
+    fn names(&mut self, n: Node<'_>, s: &str, deadline: Instant) -> Option<bool> {
+        let stage = self.stage(n, s, deadline)?;
+        Some(self.named.contains(&stage))
     }
 
     /// The only argument of the `echo` or `printf` just before the command `n`,
@@ -514,14 +604,23 @@ impl Feeds {
                 let reads = !command.as_ref().is_some_and(|stage| stage.reads_pipe);
                 if let Some(Stage {
                     name, words, own, ..
-                }) = previous.filter(|_| reads)
+                }) = previous
                 {
                     if reads_store(&name, &words, s) {
-                        self.fed.insert(child.id());
+                        let stages = if reads {
+                            &mut self.fed
+                        } else {
+                            &mut self.handed
+                        };
+                        stages.insert(child.id());
+                    }
+                    if !reads && names_store(&words, s) {
+                        self.named.insert(child.id());
                     }
                     // The only word, or the only one written before a redirect:
                     // a word after it leaves that one to read.
-                    if matches!(name.as_str(), "echo" | "printf")
+                    if reads
+                        && matches!(name.as_str(), "echo" | "printf")
                         && let ([only], _) | (_, [only]) = (words.as_slice(), &words[..own])
                     {
                         self.printed.insert(child.id(), only.byte_range());
@@ -558,6 +657,11 @@ impl Scan {
             })
             .collect();
         let (mut uploads, mut stdin, mut sensitive) = (false, false, false);
+        // Each upload option with its value, and whether the value is a word
+        // of its own.
+        let mut values = Vec::new();
+        // The upload option that is written last, with its value still to come.
+        let mut open = None;
         // Every upload option counts, so each is asked about on its own.
         for (at, option) in options.iter().map(String::as_str).enumerate() {
             if option == "--" {
@@ -567,9 +671,9 @@ impl Scan {
                 self.report.partial(line);
                 break;
             }
-            if upload_argument(name, &[option]).is_none() {
+            let Some((attached, _)) = upload_argument(name, &[option]) else {
                 continue;
-            }
+            };
             let next = words.get(at + 1).copied().unwrap_or_default();
             if let Some((value, from_stdin)) = upload_argument(name, &[option, next]) {
                 uploads = true;
@@ -577,12 +681,66 @@ impl Scan {
                 sensitive |= named_file(option, value).is_some_and(|path| {
                     credential_file(path) || browser_file(path) || wallet_file(path)
                 });
+                values.push((option, value, attached.is_empty()));
+                open = (attached.is_empty() && at + 1 == options.len()).then_some(option);
             }
         }
         if stdin && !sensitive {
             match feeds.feeds(n, s, self.deadline) {
                 Some(fed) => sensitive = fed,
                 None => self.report.partial(line),
+            }
+            // A substitution set as standard input feeds the upload as the
+            // stage before a pipe does.
+            sensitive = sensitive
+                || input_substitutions(n, s)
+                    .into_iter()
+                    .any(|inner| prints_store(inner, s, self.deadline));
+        }
+        // Behind `xargs`, what the stage before prints is the data where the
+        // placeholder stands in the value of an upload option, or where such
+        // an option is written last and takes the first word that is appended.
+        // It is the name of the file to send where it stands for the file
+        // that the option names, as in `-T {}`, `-F f=@{}` and `-d @{}`.
+        if uploads
+            && !sensitive
+            && let Some(stage) = unwrapped_stage(n, s).filter(|stage| stage.reads_pipe)
+        {
+            let (handed, file) = match &stage.placeholder {
+                Some(placeholder) if placeholder.whole => {
+                    let mut whole = values
+                        .iter()
+                        .filter(|(_, value, own)| *own && *value == placeholder.text);
+                    (
+                        whole.clone().next().is_some(),
+                        whole.any(|(option, value, _)| named_file(option, value) == Some(*value)),
+                    )
+                }
+                Some(placeholder) => (
+                    values
+                        .iter()
+                        .any(|(_, value, _)| value.contains(&placeholder.text)),
+                    values.iter().any(|(option, value, _)| {
+                        named_file(option, value)
+                            .is_some_and(|path| path.contains(&placeholder.text))
+                    }),
+                ),
+                None => (
+                    open.is_some(),
+                    open.is_some_and(|option| named_file(option, "x") == Some("x")),
+                ),
+            };
+            if handed {
+                match feeds.hands(n, s, self.deadline) {
+                    Some(fed) => sensitive = fed,
+                    None => self.report.partial(line),
+                }
+            }
+            if file && !sensitive {
+                match feeds.names(n, s, self.deadline) {
+                    Some(named) => sensitive = named,
+                    None => self.report.partial(line),
+                }
             }
         }
         if sensitive {

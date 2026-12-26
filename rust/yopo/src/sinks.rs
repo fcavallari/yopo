@@ -172,6 +172,8 @@ fn option(lang: Lang, word: &str) -> Word {
             "-e" => Word::Code(2),
             "-l" | "-s" => Word::Valued,
             "-i" => Word::Alone,
+            // The language or the flags attached to their option.
+            _ if attached("-l") || attached("-s") => Word::Alone,
             _ => Word::Unknown,
         },
     }
@@ -226,7 +228,7 @@ fn walk(lang: Lang, args: &[&str]) -> Program {
     };
     let mut at = 0;
     while let Some(word) = args.get(at) {
-        if matches!(*word, "-" | "/dev/stdin") {
+        if *word == "-" || standard_input(word) {
             return settled(Stdin::Program);
         }
         if !word.starts_with('-') {
@@ -287,6 +289,86 @@ fn shell_file(args: &[&str], at: usize) -> bool {
         };
     }
     i == at
+}
+
+/// The descriptor that `path` names as a file that a command is given: the
+/// `3` of `/dev/fd/3`, and `0` for `/dev/stdin`. A slash written twice and a
+/// `.` between two slashes change nothing in a path, so `/dev//stdin` and
+/// `/dev/./fd/0` name what the plain spellings name.
+pub(crate) fn descriptor(path: &str) -> Option<&str> {
+    if !path.starts_with('/') {
+        return None;
+    }
+    let mut parts = path
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".");
+    match (parts.next()?, parts.next()?, parts.next(), parts.next()) {
+        ("dev", "stdin", None, None) => Some("0"),
+        ("dev", "fd", Some(number), None)
+            if !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            Some(number)
+        }
+        _ => None,
+    }
+}
+
+/// Whether `path` names standard input, as a file that a command is given.
+pub(crate) fn standard_input(path: &str) -> bool {
+    descriptor(path) == Some("0")
+}
+
+/// What a shell given `args` does with its standard input. It reads its
+/// program there when no `-c` stands among its options and no script is named.
+/// It also does after `-s`, or when the script named is standard input itself.
+/// With code or a script, standard input is data for that program.
+///
+/// A word that is `None` exists only at run time. Where an option or the
+/// script can stand, it may be `-s` or name standard input, and it may be a
+/// script, so the answer is then `Unknown`. As the value of an option, or
+/// after the script, it changes nothing.
+pub(crate) fn shell_stdin(args: &[Option<&str>]) -> Stdin {
+    let program = |reads: bool| if reads { Stdin::Program } else { Stdin::Data };
+    // Whether `-s` stands among the options: the words after them are then
+    // arguments, not a script.
+    let mut forced = false;
+    let mut words = args.iter().copied();
+    while let Some(word) = words.next() {
+        let Some(word) = word else {
+            return if forced {
+                Stdin::Program
+            } else {
+                Stdin::Unknown
+            };
+        };
+        match word {
+            // The options end here, so the next word is the script.
+            "-" | "--" => {
+                return match words.next() {
+                    Some(None) if !forced => Stdin::Unknown,
+                    script => program(forced || script.flatten().is_none_or(standard_input)),
+                };
+            }
+            "--rcfile" | "--init-file" => {
+                words.next();
+            }
+            _ if word.starts_with("--") => (),
+            _ if word.starts_with(['-', '+']) => {
+                if word.starts_with('-') {
+                    if word.contains('c') {
+                        return Stdin::Data;
+                    }
+                    forced |= word.contains('s');
+                }
+                // Each `o` or `O` takes one of the next words as its value.
+                for _ in word.matches(['o', 'O']) {
+                    words.next();
+                }
+            }
+            _ => return program(forced || standard_input(word)),
+        }
+    }
+    Stdin::Program
 }
 
 /// Whether the sink runs the file named by word `at`.
