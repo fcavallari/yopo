@@ -576,6 +576,20 @@ fn names_store(words: &[Node<'_>], s: &str) -> bool {
     })
 }
 
+/// Whether a stage prints lines that it is fed and nothing else: it puts them
+/// in order or selects among them. The names of a store that reach it are
+/// then the names that leave it, as in `find ~/.ssh -type f | sort`. Behind
+/// `xargs` it takes them as arguments and prints what the files hold. Which
+/// options it is given is not asked, nor whether it reads a file of its own
+/// in place of the pipe.
+fn passes_lines(stage: &Stage<'_>) -> bool {
+    !stage.reads_pipe
+        && matches!(
+            stage.name.as_str(),
+            "sort" | "uniq" | "grep" | "egrep" | "fgrep" | "head" | "tail" | "tee"
+        )
+}
+
 /// Whether a command reads a credential, browser or wallet store, or the
 /// Keychain. An archiver reads every file of a folder it is given, and `cat`
 /// every file that a glob names, so for them a folder that holds credentials
@@ -614,6 +628,19 @@ pub(crate) struct Feeds {
     named: HashSet<usize>,
     /// Stages fed by a command that prints one word, and where that word is.
     printed: HashMap<usize, Range<usize>>,
+    /// Pipelines that a redirect wraps, and whether the names of a store
+    /// leave their last stage.
+    leaves: HashMap<usize, bool>,
+}
+
+/// The pipeline that a redirect on a stage wraps: the stages before it and
+/// the stage itself, as `find ~/.ssh -type f | sort` in `find ~/.ssh -type f |
+/// sort 2>/dev/null | xargs …`.
+fn wrapped_pipeline(stage: Node<'_>) -> Option<Node<'_>> {
+    Some(stage)
+        .filter(|stage| stage.kind() == "redirected_statement")
+        .and_then(|stage| stage.child_by_field_name("body"))
+        .filter(|body| body.kind() == "pipeline")
 }
 
 impl Feeds {
@@ -650,6 +677,56 @@ impl Feeds {
         Some(self.printed.get(&stage).cloned())
     }
 
+    /// Whether the names of a store leave the last stage of `pipeline`: it
+    /// names one, or it only passes lines on and such names reach it. A
+    /// redirect on a stage wraps the stages before it in a pipeline of their
+    /// own, so the pipelines are read from the innermost out, each once.
+    /// Finding the words that hang on a redirect walks down from the root, so
+    /// only `WRAPPED` of them are read, one inside the other: no names leave
+    /// one that lies deeper. `None` when the deadline passes.
+    fn names_leave(&mut self, pipeline: Node<'_>, s: &str, deadline: Instant) -> Option<bool> {
+        /// The walk over a layer reads no node more than 96 levels deep, and
+        /// each of these pipelines lies two levels below the one around it.
+        const WRAPPED: usize = 48;
+        let mut nested = vec![pipeline];
+        while nested.len() <= WRAPPED
+            && let Some(inner) = nested
+                .last()
+                .and_then(|outer| outer.named_child(0))
+                .and_then(wrapped_pipeline)
+                .filter(|inner| !self.leaves.contains_key(&inner.id()))
+        {
+            nested.push(inner);
+        }
+        let mut names = false;
+        while let Some(pipeline) = nested.pop() {
+            if let Some(known) = self.leaves.get(&pipeline.id()) {
+                names = *known;
+                continue;
+            }
+            names = false;
+            let mut cursor = pipeline.walk();
+            for child in pipeline.named_children(&mut cursor) {
+                if Instant::now() > deadline {
+                    return None;
+                }
+                if child.kind() == "comment" {
+                    continue;
+                }
+                let command = stage_command(child, s);
+                let carried = match wrapped_pipeline(child) {
+                    Some(inner) => self.leaves.get(&inner.id()).copied().unwrap_or_default(),
+                    None => names,
+                };
+                names = command.is_some_and(|stage| {
+                    names_store(&stage.words, s) || (carried && passes_lines(&stage))
+                });
+            }
+            self.leaves.insert(pipeline.id(), names);
+        }
+        Some(names)
+    }
+
     /// The stage that holds the command `n`, once its pipeline has been read.
     /// Each pipeline is walked once, because asking a node for its neighbor
     /// walks the pipeline again each time. `None` when the deadline passes
@@ -669,6 +746,10 @@ impl Feeds {
             let mut cursor = pipeline.walk();
             // The stage before, and the command that it runs, if it is one.
             let mut previous: Option<(Node<'_>, Option<Stage<'_>>)> = None;
+            // Whether the stage before passes on the names of a store that
+            // it is fed. Asked only where the stage before only passes lines
+            // on, so that every other pipeline costs what it did.
+            let mut carried = false;
             for child in pipeline.named_children(&mut cursor) {
                 if Instant::now() > deadline {
                     return None;
@@ -707,16 +788,28 @@ impl Feeds {
                         stages.insert(child.id());
                     }
                 }
-                if let Some((
-                    _,
-                    Some(Stage {
-                        name, words, own, ..
-                    }),
-                )) = previous
-                {
-                    if !reads && names_store(&words, s) {
+                // A stage that only passes lines on hands the names it is fed
+                // to the stage after it.
+                let passes = command.as_ref().is_some_and(passes_lines);
+                let mut names = false;
+                if let Some((before, Some(stage))) = previous {
+                    if !reads || passes {
+                        names = carried || names_store(&stage.words, s);
+                        // A redirect on the stage before wraps the stages
+                        // that feed it.
+                        if !names
+                            && passes_lines(&stage)
+                            && let Some(inner) = wrapped_pipeline(before)
+                        {
+                            names = self.names_leave(inner, s, deadline)?;
+                        }
+                    }
+                    if !reads && names {
                         self.named.insert(child.id());
                     }
+                    let Stage {
+                        name, words, own, ..
+                    } = stage;
                     // The only word, or the only one written before a redirect:
                     // a word after it leaves that one to read.
                     if reads
@@ -726,6 +819,7 @@ impl Feeds {
                         self.printed.insert(child.id(), only.byte_range());
                     }
                 }
+                carried = passes && names;
                 previous = Some((child, command));
             }
         }
