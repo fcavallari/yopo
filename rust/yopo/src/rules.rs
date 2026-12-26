@@ -515,7 +515,11 @@ fn names_store(words: &[Node<'_>], s: &str) -> bool {
 }
 
 /// Whether a command reads a credential, browser or wallet store, or the
-/// Keychain.
+/// Keychain. An archiver reads every file of a folder it is given, and `cat`
+/// every file that a glob names, so for them a folder that holds credentials
+/// or wallets is a store too, as in `tar czf - ~/.ssh` and `cat ~/.ssh/*`.
+/// A command that prints the names of the files in it, such as `find`, reads
+/// none of them.
 fn reads_store(name: &str, words: &[Node<'_>], s: &str) -> bool {
     let raw: Vec<_> = words.iter().map(|w| &s[w.byte_range()]).collect();
     let args: Vec<_> = raw.iter().map(|a| literal(a).unwrap_or(a)).collect();
@@ -530,6 +534,8 @@ fn reads_store(name: &str, words: &[Node<'_>], s: &str) -> bool {
         || sensitive_files(name, &args, &raw)
             .iter()
             .any(|sort| *sort != Named::Privacy)
+        || (matches!(name, "cat" | "tar" | "zip" | "ditto")
+            && raw.iter().any(|word| store_folder(&path_text(word))))
 }
 
 /// What the pipeline stages of one parsed layer are fed by the stage before.
