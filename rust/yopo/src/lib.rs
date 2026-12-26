@@ -653,7 +653,24 @@ fn shell(name: &str) -> bool {
 }
 /// Commands that run the command named after them.
 fn wrapper(name: &str) -> bool {
-    matches!(name, "sudo" | "env" | "command" | "exec" | "nohup") || prefix(name) || sets_run(name)
+    matches!(name, "sudo" | "doas" | "env" | "command" | "exec" | "nohup")
+        || prefix(name)
+        || sets_run(name)
+}
+/// Whether `word` is an option that makes `command` say what a name stands
+/// for and run nothing: `-v` or `-V`, alone or in a cluster such as `-pv`.
+fn only_describes(wrapper: &str, word: &str) -> bool {
+    wrapper == "command"
+        && !word.starts_with("--")
+        && word
+            .strip_prefix('-')
+            .is_some_and(|cluster| cluster.contains(['v', 'V']))
+}
+/// The text of `word` without its quotes and backslashes where it is written
+/// out, and as it is written otherwise. A wrapper's option keeps its meaning
+/// in quotes, as in `sudo '-E' bash`.
+fn folded(word: &str) -> std::borrow::Cow<'_, str> {
+    command_name(word).map_or(std::borrow::Cow::Borrowed(word), std::borrow::Cow::Owned)
 }
 /// The shell's own words in front of a command: zsh's `noglob` and `nocorrect`,
 /// and `builtin`, which runs a command that the shell has built in. They take
@@ -662,18 +679,28 @@ fn prefix(name: &str) -> bool {
     matches!(name, "noglob" | "nocorrect" | "builtin")
 }
 /// Wrappers that also set how the command runs: a time limit, a priority, an
-/// architecture, whether the Mac may sleep, or arguments read from standard
-/// input. Yopo does not describe that, so the command keeps partial coverage.
+/// architecture, whether the Mac may sleep, arguments read from standard
+/// input, how its streams are buffered, a session of its own, or a terminal
+/// that is recorded. Yopo does not describe that, so the command keeps partial
+/// coverage.
 fn sets_run(name: &str) -> bool {
     matches!(
         name,
-        "timeout" | "time" | "nice" | "caffeinate" | "arch" | "xargs"
+        "timeout"
+            | "time"
+            | "nice"
+            | "caffeinate"
+            | "arch"
+            | "xargs"
+            | "stdbuf"
+            | "setsid"
+            | "script"
     )
 }
 /// How many words a wrapper takes after its options and before the command it
-/// runs: the duration of `timeout`.
+/// runs: the duration of `timeout`, and the file that `script` records to.
 fn wrapper_operands(name: &str) -> usize {
-    usize::from(name == "timeout")
+    usize::from(matches!(name, "timeout" | "script"))
 }
 /// How many words a wrapper's own setting takes up: one for an option or a
 /// `NAME=value` (`sudo -E`, `env X=1`), two for an option with a separate value
@@ -717,6 +744,9 @@ fn wrapper_setting(wrapper: &str, word: &str) -> usize {
         "nice" => ("n", &[]),
         "caffeinate" => ("tw", &[]),
         "xargs" => ("EIJLnPRSs", &[]),
+        "stdbuf" => ("eio", &["--error", "--input", "--output"]),
+        "script" => ("tT", &[]),
+        "doas" => ("aCu", &[]),
         _ => ("", &[]),
     };
     let valued = match word.strip_prefix('-') {
@@ -758,7 +788,7 @@ fn wrapper_setting(wrapper: &str, word: &str) -> usize {
                 ) | (
                     "timeout",
                     "--foreground" | "--preserve-status" | "--verbose"
-                )
+                ) | ("setsid", "--ctty" | "--fork" | "--wait")
             )
     } else if let Some(cluster) = word.strip_prefix('-') {
         let known = match wrapper {
@@ -773,6 +803,10 @@ fn wrapper_setting(wrapper: &str, word: &str) -> usize {
             "nice" => "n0123456789",
             "caffeinate" => "dimsutw",
             "xargs" => "0oprtxEIJLnPRSs",
+            "stdbuf" => "eio",
+            "setsid" => "cfw",
+            "script" => "adeFkpqrtT",
+            "doas" => "LnsaCu",
             _ => "",
         };
         cluster
@@ -1149,7 +1183,11 @@ fn runs_word(n: Node<'_>, s: &str, holds: &dyn Fn(&Node<'_>) -> bool) -> bool {
         let mut operands = wrapper_operands(&name);
         at += 1;
         while let Some(word) = words.get(at) {
-            match wrapper_setting(&name, &s[word.byte_range()]) {
+            let text = folded(&s[word.byte_range()]);
+            if only_describes(&name, &text) {
+                return false;
+            }
+            match wrapper_setting(&name, &text) {
                 // An option that Yopo does not know: any word after it can be
                 // the command.
                 usize::MAX => return words[at..].iter().any(holds),
@@ -1891,6 +1929,18 @@ fn behind_wrappers<'t>(command: Node<'t>, source: &str, any_shell: bool) -> Opti
             .position(|word| name(word).is_some_and(|n| shell(&n)))?;
         Some(at + 1 + found)
     };
+    // Whether the options of the `command` that is the word `at` make it say
+    // what a name stands for. It then runs nothing, whatever word follows.
+    let describes = |at: usize| {
+        words[at + 1..]
+            .iter()
+            .map(|word| folded(&source[word.byte_range()]))
+            .take_while(|word| word.starts_with('-') && word != "--")
+            .any(|word| only_describes("command", &word))
+    };
+    if current == "command" && describes(0) {
+        return None;
+    }
     if loose(&current)
         && let Some(at) = shell_after(0)
     {
@@ -1903,7 +1953,8 @@ fn behind_wrappers<'t>(command: Node<'t>, source: &str, any_shell: bool) -> Opti
     let mut operands = wrapper_operands(&current);
     let mut at = 1;
     while let Some(word) = words.get(at) {
-        let text = &source[word.byte_range()];
+        let text = folded(&source[word.byte_range()]);
+        let text = text.as_ref();
         let skipped = wrapper_setting(&current, text);
         if skipped == usize::MAX {
             // An option that Yopo does not know. Written last, it leaves what
@@ -1912,8 +1963,10 @@ fn behind_wrappers<'t>(command: Node<'t>, source: &str, any_shell: bool) -> Opti
             return (appended && at + 1 == words.len()).then_some(Behind::Input);
         }
         if current == "xargs" && skipped > 0 {
-            let next = words.get(at + 1).map(|next| &source[next.byte_range()]);
-            placeholder = xargs_placeholder(text, next).or(placeholder);
+            let next = words
+                .get(at + 1)
+                .map(|next| folded(&source[next.byte_range()]));
+            placeholder = xargs_placeholder(text, next.as_deref()).or(placeholder);
             null |= xargs_flags(text).contains('0');
         }
         if skipped == 0 && operands > 0 {
@@ -1938,6 +1991,9 @@ fn behind_wrappers<'t>(command: Node<'t>, source: &str, any_shell: bool) -> Opti
                     null,
                     ..stage(current, at)
                 }));
+            }
+            if current == "command" && describes(at) {
+                return None;
             }
             reads_pipe |= current == "xargs";
             operands = wrapper_operands(&current);
@@ -2368,7 +2424,7 @@ impl Scan {
             {
                 self.report.partial(line);
             }
-            if name == "sudo" {
+            if matches!(name, "sudo" | "doas") {
                 elevated = true;
                 self.report
                     .add(line, 0, "sudo", "The command requests elevated privileges.");

