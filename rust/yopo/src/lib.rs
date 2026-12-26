@@ -3120,13 +3120,23 @@ impl Scan {
             if std::mem::take(&mut value) {
                 continue;
             }
+            // The wrapper that this word stands behind, if any.
+            let front = basename(&resolved);
+            // Behind a wrapper, an option or an assignment keeps its meaning
+            // in quotes or behind a backslash, as in `sudo '-E' rm`. The first
+            // word is a command's name and is read as it is written.
+            let written = if front.is_empty() {
+                std::borrow::Cow::Borrowed(word)
+            } else {
+                folded(word)
+            };
             // `command -v` says what a name stands for and runs nothing, so
             // the words after it are names, not a command to read.
-            if only_describes(basename(&resolved), &folded(word)) {
+            if only_describes(front, &written) {
                 self.report.partial(line);
                 return;
             }
-            let setting = wrapper_setting(basename(&resolved), word);
+            let setting = wrapper_setting(front, &written);
             if setting > 0 {
                 // A setting can change what the command does.
                 self.report.partial(line);

@@ -300,3 +300,13 @@
 10|1|partial|command -v rm -rf ~
 10|1|partial|command -v git
 11|1|keychain-access|command -- security dump-keychain
+11|1|keychain-access|sudo '-E' security dump-keychain
+11|1|keychain-access|sudo "-u" root security dump-keychain
+11|1|keychain-access|sudo \-E security dump-keychain
+11|1|keychain-access|env "X=1" security dump-keychain
+11|1|keychain-access|command '-p' security dump-keychain
+11|1|destructive|sudo '-E' rm -rf ~
+10|0|-|sudo '-E' ls
+10|0|-|sudo -E ls
+10|1|partial|sudo '--unknown' security dump-keychain
+10|1|partial|command '-v' security dump-keychain
