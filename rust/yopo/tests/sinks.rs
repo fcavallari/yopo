@@ -454,3 +454,57 @@ fn a_shell_around_the_pipe_does_not_hide_the_interpreter() {
     assert!(found.contains(&"download-run-unlisted"), "{report:?}");
     assert!(!found.contains(&"download-listed"), "{report:?}");
 }
+
+#[test]
+fn applescript_texts_are_read_beside_a_word_that_is_not_known() {
+    let dump = "'do shell script \"security dump-keychain\"'";
+    // Each static `-e` text is a line of the script, whatever else is written.
+    // The words that are not read keep coverage partial.
+    for sample in [
+        format!("osascript -e {dump} \"$x\""),
+        format!("osascript -e {dump} $x $y"),
+        format!("osascript \"$flags\" -e {dump}"),
+        format!("osascript -e \"$first\" -e {dump}"),
+        format!("osascript -e 'beep' \"$x\" -e {dump}"),
+        format!("osascript -e {dump} argument"),
+        format!("osascript -e {dump} one two"),
+        format!("osascript -s o -e {dump}"),
+        format!("osascript -so -i -e {dump}"),
+        format!("osascript -e {dump} -e"),
+    ] {
+        let report = check(&sample);
+        assert_eq!(report.code(), 11, "{sample}: {report:?}");
+        assert!(ids(&sample).contains(&"keychain-access"), "{sample}");
+        assert_eq!(report.coverage(), "Partial", "{sample}");
+    }
+    // With every word read, coverage is as it was.
+    for whole in [
+        format!("osascript -e {dump}"),
+        "osascript -e 'set cmd to \"security dump-keychain\"' -e 'do shell script cmd'".to_owned(),
+    ] {
+        let report = check(&whole);
+        assert_eq!(report.code(), 11, "{whole}");
+        assert_eq!(
+            report.coverage(),
+            "Complete within supported syntax",
+            "{whole}"
+        );
+    }
+    // Text that is not a line of an AppleScript: an argument of a script in a
+    // file, text after the options end, another language, or text attached to
+    // its option.
+    for sample in [
+        format!("osascript tool.scpt -e {dump}"),
+        format!("osascript -e 'beep' argument -e {dump}"),
+        format!("osascript -- -e {dump}"),
+        format!("osascript -l JavaScript -e {dump} \"$x\""),
+        "osascript -e'do shell script \"security dump-keychain\"' \"$x\"".to_owned(),
+        "osascript \"$x\"".to_owned(),
+        "osascript -e \"$x\"".to_owned(),
+    ] {
+        let report = check(&sample);
+        assert_eq!(report.code(), 10, "{sample}: {report:?}");
+        assert!(!ids(&sample).contains(&"keychain-access"), "{sample}");
+        assert_eq!(report.coverage(), "Partial", "{sample}");
+    }
+}

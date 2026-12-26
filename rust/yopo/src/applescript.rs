@@ -241,17 +241,49 @@ impl Scan {
             self.unread(line);
             return;
         }
-        if raw.is_empty() || !raw.len().is_multiple_of(2) {
-            self.report.partial(line);
-            return;
-        }
+        // The lines of the script: each static text that follows `-e`.
         let mut parts = Vec::new();
-        for pair in raw.as_chunks::<2>().0 {
-            let Some(text) = literal(pair[1]).filter(|_| pair[0] == "-e") else {
-                self.report.partial(line);
-                return;
+        // Whether every word is one of those, or the `-e` in front of it.
+        let mut whole = !raw.is_empty();
+        let mut at = 0;
+        while let Some(word) = raw.get(at) {
+            at += match literal(word) {
+                Some("-e") => {
+                    match raw.get(at + 1).and_then(|text| literal(text)) {
+                        Some(text) => parts.push(text),
+                        None => whole = false,
+                    }
+                    2
+                }
+                // Another language is not read here.
+                Some("-l") => {
+                    self.report.partial(line);
+                    return;
+                }
+                Some("-s") => {
+                    whole = false;
+                    2
+                }
+                // The options end, or a file or an argument is named: the
+                // words after it are handed to the script.
+                Some(other) if other == "--" || !other.starts_with('-') => {
+                    whole = false;
+                    break;
+                }
+                // Another option, or a word that exists only at run time,
+                // which can be an option or nothing at all. The texts after
+                // it are still read.
+                _ => {
+                    whole = false;
+                    1
+                }
             };
-            parts.push(text);
+        }
+        if !whole {
+            self.report.partial(line);
+        }
+        if parts.is_empty() {
+            return;
         }
         let source = parts.join("\n");
         if source.len() > self.remaining {

