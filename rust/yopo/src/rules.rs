@@ -276,6 +276,15 @@ pub(crate) fn takes_identity(name: &str, option: &str) -> bool {
     }
 }
 
+/// Whether `scp` and `rsync` read the operand as a place on another host: a
+/// colon stands before any slash, with a name in front of it, as in `host:`,
+/// `user@host:/tmp/` and `rsync://host/module/`.
+fn remote_place(operand: &str) -> bool {
+    operand
+        .split_once(':')
+        .is_some_and(|(host, _)| !host.is_empty() && !host.contains('/'))
+}
+
 /// A sort of sensitive file that a command's words name.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Named {
@@ -990,6 +999,55 @@ impl Scan {
             Upload::Data
         } else {
             Upload::Nothing
+        }
+    }
+
+    /// Report `scp` or `rsync` behind `xargs` that copies the files of a store
+    /// to another host: the placeholder stands for a file to copy, the last
+    /// operand is a place on another host, and the stage before names a
+    /// store, as in `find ~/.ssh -type f | xargs -I{} scp {} host:`. Without
+    /// a placeholder `xargs` appends the names after the place to copy to.
+    /// The operands are read as they are for a file that is written out: a
+    /// word that is no option and not the value of the option that names the
+    /// key or the remote shell.
+    pub(super) fn copies_named(
+        &mut self,
+        n: Node<'_>,
+        s: &str,
+        name: &str,
+        raw: &[&str],
+        line: usize,
+        feeds: &mut Feeds,
+    ) {
+        if !matches!(name, "scp" | "rsync") {
+            return;
+        }
+        let Some(stage) = unwrapped_stage(n, s).filter(|stage| stage.reads_pipe) else {
+            return;
+        };
+        let Some(placeholder) = &stage.placeholder else {
+            return;
+        };
+        let words: Vec<_> = raw.iter().map(|word| path_text(word)).collect();
+        let mut operands = (0..words.len())
+            .filter(|&at| {
+                !words[at].starts_with('-') && !(at > 0 && takes_identity(name, &words[at - 1]))
+            })
+            .map(|at| words[at].as_str());
+        let Some(destination) = operands.next_back() else {
+            return;
+        };
+        let stands = |file: &str| match placeholder.whole {
+            true => file == placeholder.text,
+            false => file.contains(&placeholder.text),
+        };
+        if !remote_place(destination) || !operands.any(|file| stands(file) && !remote_place(file)) {
+            return;
+        }
+        match feeds.names(n, s, self.deadline) {
+            Some(true) => self.upload_sensitive(line),
+            Some(false) => (),
+            None => self.report.partial(line),
         }
     }
 

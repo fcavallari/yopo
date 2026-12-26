@@ -2702,6 +2702,7 @@ impl Scan {
                 run: shell_run,
             });
         }
+        self.copies_named(n, s, name, &raw, line, &mut layer.feeds);
         match name {
             "curl" | "wget" | "git" if name != "git" || has("clone") => {
                 layer.download = true;
