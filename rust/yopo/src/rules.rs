@@ -565,14 +565,58 @@ fn store_folder(path: &str) -> bool {
     })
 }
 
+/// Whether a file name alone, as `find` is given it to look for, is that of a
+/// credential, browser or wallet file wherever the file lies: `id_rsa`,
+/// `.netrc`, `wallet.dat`. A `*` at either end stands for the rest of such a
+/// name. A private key of `ssh` is known by the kind of key in its name, so
+/// `id_card.png` is none, and the configuration of `kubectl` is not among
+/// them: many files are called `config`. With `fold` the case of the letters
+/// is not asked, as for `-iname`.
+fn store_name(name: &str, fold: bool) -> bool {
+    let name = name.trim_matches('*');
+    // No file name holds a slash, and a name that is expanded is not known.
+    if name.contains(['/', '$', '`']) {
+        return false;
+    }
+    let named = |name: &str| {
+        let key = name == "id_"
+            || ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "id_xmss"]
+                .iter()
+                .any(|key| name.starts_with(key));
+        (key && !name.ends_with(".pub"))
+            || ["/", "/.aws/", "/.gnupg/", "/.config/gcloud/", "/Keychains/"]
+                .iter()
+                .any(|folder| store_file(&format!("{folder}{name}")))
+    };
+    named(name)
+        || (fold
+            && (named(&name.to_lowercase())
+                || ["Login Data", "Cookies", "Cookies.binarycookies"]
+                    .iter()
+                    .any(|file| file.eq_ignore_ascii_case(name))))
+}
+
 /// Whether a word of a command names a store: a credential, browser or wallet
 /// file, or a folder that holds credentials or wallets. What the command
 /// prints is then taken as the names of such files, as for `find ~/.ssh -type
-/// f`, `ls ~/.ssh/id_rsa` and `echo ~/.ssh/id_rsa`.
-fn names_store(words: &[Node<'_>], s: &str) -> bool {
+/// f`, `ls ~/.ssh/id_rsa` and `echo ~/.ssh/id_rsa`. So is what `find` prints
+/// when it looks for a store by the name of its file, as in `find ~ -name
+/// id_rsa`, unless `!` or `-not` in front of the test leaves those files out.
+fn names_store(name: &str, words: &[Node<'_>], s: &str) -> bool {
+    let mut before = String::new();
+    let mut test = String::new();
     words.iter().any(|word| {
         let path = path_text(&s[word.byte_range()]);
-        credential_file(&path) || browser_file(&path) || wallet_file(&path) || store_folder(&path)
+        let named = credential_file(&path)
+            || browser_file(&path)
+            || wallet_file(&path)
+            || store_folder(&path)
+            || (name == "find"
+                && matches!(test.as_str(), "-name" | "-iname")
+                && !matches!(before.as_str(), "!" | "-not")
+                && store_name(&path, test == "-iname"));
+        before = std::mem::replace(&mut test, path);
+        named
     })
 }
 
@@ -719,7 +763,7 @@ impl Feeds {
                     None => names,
                 };
                 names = command.is_some_and(|stage| {
-                    names_store(&stage.words, s) || (carried && passes_lines(&stage))
+                    names_store(&stage.name, &stage.words, s) || (carried && passes_lines(&stage))
                 });
             }
             self.leaves.insert(pipeline.id(), names);
@@ -794,7 +838,7 @@ impl Feeds {
                 let mut names = false;
                 if let Some((before, Some(stage))) = previous {
                     if !reads || passes {
-                        names = carried || names_store(&stage.words, s);
+                        names = carried || names_store(&stage.name, &stage.words, s);
                         // A redirect on the stage before wraps the stages
                         // that feed it.
                         if !names

