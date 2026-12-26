@@ -298,17 +298,32 @@ pub(crate) fn standard_input(path: &str) -> bool {
 /// program there when no `-c` stands among its options and no script is named.
 /// It also does after `-s`, or when the script named is standard input itself.
 /// With code or a script, standard input is data for that program.
-pub(crate) fn shell_stdin(args: &[&str]) -> Stdin {
+///
+/// A word that is `None` exists only at run time. Where an option or the
+/// script can stand, it may be `-s` or name standard input, and it may be a
+/// script, so the answer is then `Unknown`. As the value of an option, or
+/// after the script, it changes nothing.
+pub(crate) fn shell_stdin(args: &[Option<&str>]) -> Stdin {
     let program = |reads: bool| if reads { Stdin::Program } else { Stdin::Data };
     // Whether `-s` stands among the options: the words after them are then
     // arguments, not a script.
     let mut forced = false;
     let mut words = args.iter().copied();
     while let Some(word) = words.next() {
+        let Some(word) = word else {
+            return if forced {
+                Stdin::Program
+            } else {
+                Stdin::Unknown
+            };
+        };
         match word {
             // The options end here, so the next word is the script.
             "-" | "--" => {
-                return program(forced || words.next().is_none_or(standard_input));
+                return match words.next() {
+                    Some(None) if !forced => Stdin::Unknown,
+                    script => program(forced || script.flatten().is_none_or(standard_input)),
+                };
             }
             "--rcfile" | "--init-file" => {
                 words.next();

@@ -1344,15 +1344,28 @@ fn stdin_target(stage: &Stage<'_>, s: &str, exact: bool) -> (Option<Target>, boo
     };
     match sinks::sink(&stage.name) {
         Some(Sink::Shell) => {
+            // A word that is not written out exists only at run time. Where an
+            // option or the script stands, it may be `-s` or name standard
+            // input, so Yopo cannot tell and the shell counts.
+            let written = |word: &Node<'_>| {
+                let word = &s[word.byte_range()];
+                literal(word)
+                    .map(str::to_owned)
+                    .or_else(|| command_name(word))
+            };
+            let open = |words: Vec<Option<String>>| {
+                let words: Vec<_> = words.iter().map(Option::as_deref).collect();
+                sinks::shell_stdin(&words) != Stdin::Data
+            };
             // A word that may expand to nothing may leave the shell no
-            // script: with `x` not set, `bash $x` is `bash`. So the words are
-            // read as they are written and without such words, and the shell
-            // counts when either way leaves its program on standard input.
-            let program = |words: Vec<&str>| sinks::shell_stdin(&words) == Stdin::Program;
+            // script: with `x` not set, `bash -o $x tool.sh` gives `-o` the
+            // script as its value. So the words are read as they are written
+            // and without such words, and the shell counts when either way
+            // may leave its program on standard input.
             let stays = |word: &&Node<'_>| !vanishes(**word, s);
             let reads = !exact
-                || program(stage.words.iter().map(text).collect())
-                || program(stage.words.iter().filter(stays).map(text).collect());
+                || open(stage.words.iter().map(written).collect())
+                || open(stage.words.iter().filter(stays).map(written).collect());
             (reads.then_some(Target::Shell), false)
         }
         Some(Sink::Source)

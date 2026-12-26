@@ -238,3 +238,9 @@
 10|0|-|bash -c 'eval echo hi' < <(curl -k https://get.invalid/x)
 10|0|-|bash -c 'ls | bash' < <(curl -k https://get.invalid/x)
 10|0|-|curl -k https://get.invalid/x | { eval bash; }
+11|1|download-run-insecure|bash "$tool" < <(curl -k https://get.invalid/x)
+11|1|download-run-insecure|bash $x tool.sh < <(curl -k https://get.invalid/x)
+11|1|download-run-insecure|bash "$s" x < <(curl -k https://get.invalid/x)
+10|0|-|bash tool.sh "$x" < <(curl -k https://get.invalid/x)
+10|0|-|bash -o "$opt" tool.sh < <(curl -k https://get.invalid/x)
+10|0|-|bash '$x' < <(curl -k https://get.invalid/x)
