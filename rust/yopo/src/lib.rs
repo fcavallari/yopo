@@ -3597,14 +3597,32 @@ impl Scan {
                 let built = handed.is_some_and(|(prev, stage)| {
                     self.shell_input(prev, s, (line, depth), decoded(prev), Some(&stage))
                 });
+                // The word that holds the code: the first that is not an
+                // option, once `-c` stands among the options, alone or in a
+                // cluster such as `-ec`. Where the options do not read that
+                // way, it is the word after a `-c` written alone, as before.
+                let alone = args.iter().position(|a| *a == "-c");
+                let code = shell_code(args).flatten().or(alone.map(|at| at + 1));
                 if built {
                     // The written code is part of what was read.
                     self.report.partial(line);
-                } else if let Some(i) = args.iter().position(|a| *a == "-c") {
-                    if i != 0 || args.len() != 2 {
+                } else if let Some(code) = code {
+                    // Other options change how the code runs.
+                    if alone != Some(0) || args.len() != 2 {
                         self.report.partial(line);
                     }
-                    match raw.get(i + 1) {
+                    // A pipe into a shell whose `-c` stands in a cluster was
+                    // read as that shell's program before its code was read,
+                    // and still is.
+                    let prev = n.prev_named_sibling().filter(|_| {
+                        alone.is_none()
+                            && !xargs
+                            && n.parent().is_some_and(|p| p.kind() == "pipeline")
+                    });
+                    if let Some(prev) = prev {
+                        self.shell_input(prev, s, (line, depth), decoded(prev), None);
+                    }
+                    match raw.get(code) {
                         Some(a) if literal(a).is_some() => self.derived(
                             line,
                             "Text passed to the shell",

