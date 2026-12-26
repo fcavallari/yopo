@@ -302,3 +302,8 @@
 10|0|-|cat <<EOF | grep x\nsecurity dump-keychain\nEOF
 10|1|pipe-shell|cat <<EOF | bash tool.sh\nsecurity dump-keychain\nEOF
 10|0|-|cat <<EOF 2>/dev/null | bash\nsecurity dump-keychain\nEOF
+11|2|keychain-access|echo start\nbash 2>/dev/null <<< 'security dump-keychain'
+10|0|-|bash tool.sh 2>/dev/null <<< 'security dump-keychain'
+10|0|-|bash 2>/dev/null 3<<< 'security dump-keychain'
+10|0|-|bash 2>/dev/null < 'security dump-keychain'
+10|1|partial|2>/dev/null <<EOF bash\nsecurity dump-keychain\nEOF

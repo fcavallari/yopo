@@ -1473,6 +1473,30 @@ fn here_document(n: Node<'_>, s: &str) -> Option<String> {
     }
     Some(text)
 }
+/// The word that holds the text of a here-string, where the grammar did not
+/// read `n` as one. After another redirect it reads the `<<` of `<<<` as an
+/// error and the rest as the file redirect `n`: `< 'text'`. The shell reads a
+/// here-string there as it does anywhere else. A number in front names the
+/// descriptor, and the text is given for standard input only. The grammar
+/// reads `3<<<` another way, and that is not taken for one either.
+fn misread_here_string<'t>(n: Node<'t>, s: &str) -> Option<Node<'t>> {
+    if n.kind() != "file_redirect" || n.child_by_field_name("descriptor").is_some() {
+        return None;
+    }
+    n.child(0).filter(|operator| operator.kind() == "<")?;
+    let error = n.prev_sibling().filter(|error| {
+        error.is_error() && error.end_byte() == n.start_byte() && &s[error.byte_range()] == "<<"
+    })?;
+    // The grammar hangs the `0` of `0<<<` on the redirect before.
+    let before = &s[..error.start_byte()];
+    let word = before.trim_end_matches(|c: char| c.is_ascii_digit());
+    let descriptor = &before[word.len()..];
+    let own = word.is_empty() || word.ends_with([' ', '\t']);
+    if own && !descriptor.is_empty() && descriptor != "0" {
+        return None;
+    }
+    n.child_by_field_name("destination")
+}
 /// The text that each here-string and each here-document sets as the standard
 /// input of the command `n`: `None` for text that exists only at run time.
 fn here_texts(n: Node<'_>, s: &str) -> Vec<Option<String>> {
@@ -1486,26 +1510,26 @@ fn here_texts(n: Node<'_>, s: &str) -> Vec<Option<String>> {
         };
         descriptor.is_none_or(|descriptor| &s[descriptor.byte_range()] == "0")
     };
-    let text = |redirect: Node<'_>| match redirect.kind() {
-        "herestring_redirect" => {
-            let word = &s[redirect.named_child(0)?.byte_range()];
-            literal(word)
-                .map(str::to_owned)
-                .or_else(|| command_name(word))
-        }
-        _ => here_document(redirect, s),
+    let written = |word: Node<'_>| {
+        let word = &s[word.byte_range()];
+        literal(word)
+            .map(str::to_owned)
+            .or_else(|| command_name(word))
     };
-    let here =
-        |redirect: &Node<'_>| matches!(redirect.kind(), "herestring_redirect" | "heredoc_redirect");
+    // The text of the redirect, when it is a here-string or a here-document
+    // on standard input.
+    let text = |redirect: Node<'_>| match redirect.kind() {
+        "herestring_redirect" if standard_input(&redirect) => {
+            Some(redirect.named_child(0).and_then(written))
+        }
+        "heredoc_redirect" if standard_input(&redirect) => Some(here_document(redirect, s)),
+        _ => misread_here_string(redirect, s).map(written),
+    };
     // The grammar reads a here-string as a part of the command.
     let mut cursor = n.walk();
-    let mut found: Vec<_> = n
-        .children(&mut cursor)
-        .filter(|part| here(part) && standard_input(part))
-        .map(text)
-        .collect();
-    // A here-document, and a here-string before another redirect, hang on a
-    // statement around the command.
+    let mut found: Vec<_> = n.children(&mut cursor).filter_map(text).collect();
+    // A here-document, and a here-string before or after another redirect,
+    // hang on a statement around the command.
     let mut stage = n;
     while let Some(parent) = stage.parent() {
         match parent.kind() {
@@ -1513,10 +1537,10 @@ fn here_texts(n: Node<'_>, s: &str) -> Vec<Option<String>> {
                 let mut cursor = parent.walk();
                 found.extend(
                     parent
-                        .children_by_field_name("redirect", &mut cursor)
-                        .filter(|redirect| here(redirect) && standard_input(redirect))
+                        .children(&mut cursor)
+                        .filter(|redirect| redirect.kind().ends_with("_redirect"))
                         .filter(|redirect| owner(*redirect).is_some_and(|c| c.id() == n.id()))
-                        .map(text),
+                        .filter_map(text),
                 );
             }
             "pipeline" | "negated_command" => (),
