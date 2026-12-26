@@ -1563,6 +1563,9 @@ fn here_texts(n: Node<'_>, s: &str) -> Vec<Option<String>> {
                 );
             }
             "pipeline" | "negated_command" => (),
+            // The grammar hangs a redirect that follows `a && b` on the two
+            // together, and the shell gives it to `b`.
+            "list" if stage.next_named_sibling().is_none() => (),
             _ => break,
         }
         stage = parent;

@@ -3968,6 +3968,85 @@ fn the_shells_own_prefixes_are_read_through() {
 }
 
 #[test]
+fn a_here_document_after_a_list_is_read_for_its_last_command() {
+    let has = |report: &yopo_rs::Report, id: &str| report.findings.iter().any(|f| f.id == id);
+    // The grammar hangs a here-document that follows `a && b` on the two
+    // together. A shell gives it to `b` alone.
+    for sample in [
+        "cd /tmp && bash <<'EOF'\nsecurity dump-keychain\nEOF",
+        "true && sudo bash <<'EOF'\nsecurity dump-keychain\nEOF",
+        "true || bash <<EOF\nsecurity dump-keychain\nEOF",
+        "cd /tmp && true && bash <<'EOF'\nsecurity dump-keychain\nEOF",
+        "cd /tmp && bash <<'EOF' && echo done\nsecurity dump-keychain\nEOF",
+        "true && { bash; } <<'EOF'\nsecurity dump-keychain\nEOF",
+        "true && source /dev/stdin <<'EOF'\nsecurity dump-keychain\nEOF",
+        "cd /tmp && python3 <<'EOF'\nimport os\nos.system(\"security dump-keychain\")\nEOF",
+        "cd /tmp && osascript <<'EOF'\ndo shell script \"security dump-keychain\"\nEOF",
+        // As it reads with no list in front: fixture rows cover that.
+        "true; bash <<'EOF'\nsecurity dump-keychain\nEOF",
+    ] {
+        let report = check(sample);
+        assert_eq!(report.code(), 11, "{sample}: {report:?}");
+        assert!(has(&report, "keychain-access"), "{sample}");
+    }
+    for sample in [
+        // The here-document belongs to the last command, which runs nothing.
+        "bash && true <<'EOF'\nsecurity dump-keychain\nEOF",
+        "bash && cat <<'EOF'\nsecurity dump-keychain\nEOF",
+        "cd /tmp && cat > notes.txt <<'EOF'\nsecurity dump-keychain\nEOF",
+        // The shell has its program already, so the text is data.
+        "cd /tmp && bash tool.sh <<'EOF'\nsecurity dump-keychain\nEOF",
+        "cd /tmp && bash -c 'wc -l' <<'EOF'\nsecurity dump-keychain\nEOF",
+        // On another descriptor.
+        "cd /tmp && bash 3<<'EOF'\nsecurity dump-keychain\nEOF",
+    ] {
+        let report = check(sample);
+        assert_eq!(report.code(), 10, "{sample}: {report:?}");
+        assert!(!has(&report, "keychain-access"), "{sample}");
+    }
+    // A harmless body reads as it does with no list in front.
+    for (listed, plain) in [
+        (
+            "cd /tmp && sudo bash <<'EOF'\nbrew update\nbrew upgrade\nEOF",
+            "sudo bash <<'EOF'\nbrew update\nbrew upgrade\nEOF",
+        ),
+        (
+            "cd /tmp && bash <<EOF\necho installing\nmkdir -p ~/bin\nEOF",
+            "bash <<EOF\necho installing\nmkdir -p ~/bin\nEOF",
+        ),
+    ] {
+        let (listed, plain) = (check(listed), check(plain));
+        assert_eq!(listed.code(), plain.code(), "{listed:?}");
+        assert_eq!(listed.risk(), plain.risk(), "{listed:?}");
+    }
+}
+
+#[test]
+fn many_shells_in_a_list_before_a_here_document_are_read_quickly() {
+    // Every shell of a list asks whether the here-document is its own. A list
+    // nests once for each command, and a node more than 96 deep is not read.
+    let nested = format!(
+        "{}bash <<'EOF'\nsecurity dump-keychain\nEOF\n",
+        "bash && ".repeat(60)
+    );
+    // Long lists are slow to read with no here-document too, so few are given.
+    for input in [
+        nested.repeat(5),
+        "cd /tmp && bash <<'EOF'\nsecurity dump-keychain\nEOF\n".repeat(3_000),
+    ] {
+        let started = std::time::Instant::now();
+        let report = check(&input);
+        let elapsed = started.elapsed();
+        eprintln!("{} bytes of shells in lists, {elapsed:?}", input.len());
+        assert_eq!(report.code(), 11, "{report:?}");
+        assert!(
+            elapsed < std::time::Duration::from_millis(1500),
+            "shells in lists took {elapsed:?}"
+        );
+    }
+}
+
+#[test]
 fn wrapper_options_preserve_keychain_detection() {
     for input in [
         "sudo --preserve-env=LANG security dump-keychain",

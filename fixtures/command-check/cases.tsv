@@ -330,3 +330,7 @@
 10|1|dynamic-shell|source tool.sh <<< 'security dump-keychain'
 10|1|dynamic-shell|source /dev/stdin 3<<< 'security dump-keychain'
 10|1|dynamic-shell|eval "$(cat)" <<< 'security dump-keychain'
+11|1|keychain-access|cd /tmp && bash <<'EOF'\nsecurity dump-keychain\nEOF
+11|1|keychain-access|true && sudo bash <<'EOF'\nsecurity dump-keychain\nEOF
+10|0|-|bash && true <<'EOF'\nsecurity dump-keychain\nEOF
+10|0|-|cd /tmp && bash tool.sh <<'EOF'\nsecurity dump-keychain\nEOF
