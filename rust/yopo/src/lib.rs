@@ -500,6 +500,11 @@ const LINE_REPAIRS: usize = 4;
 /// here-documents start, when it takes more than `LINE_REPAIRS` passes: a
 /// short text gets more passes than a long one.
 const REPAIR_BUDGET: usize = LIMIT;
+/// How much of the two seconds of a scan is left when the lines where
+/// here-documents start are no longer repaired. A repair can take more time
+/// than the text did as written, and many layers can each need one. What is
+/// left is for reading the rest of the text, as the grammar reads it.
+const REPAIR_RESERVE: Duration = Duration::from_secs(1);
 
 /// Whether the space between two parts of a statement holds a line break that
 /// no backslash escapes.
@@ -574,7 +579,8 @@ fn first_line_end(text: &str, deadline: Instant) -> Option<usize> {
         if part.start_position().row > row {
             break;
         }
-        (end, row) = (parsed.place(part.end_byte()), part.end_position().row);
+        end = parsed.span(part.start_byte(), part.end_byte()).1;
+        row = part.end_position().row;
     }
     Some(end)
 }
@@ -834,20 +840,41 @@ impl HereRepairs {
 /// Whether `tail`, which runs from a `;` or a `&` to the end of a line, can be
 /// taken out of the line and read as a line of its own. It cannot where it
 /// closes or opens what other lines hold: a group, a substitution, a string,
-/// a compound command or another here-document.
+/// a compound command or another here-document. A word such as `done` counts
+/// where a command starts, and a bracket where the line does not close it.
 fn separable(tail: &str) -> bool {
     let rest = &tail[1..];
+    // Whether each `open` has its `close` after it.
+    let balanced = |open: char, close: char| {
+        let mut depth = 0usize;
+        for c in rest.chars() {
+            if c == open {
+                depth += 1;
+            } else if c == close {
+                match depth.checked_sub(1) {
+                    Some(less) => depth = less,
+                    None => return false,
+                }
+            }
+        }
+        depth == 0
+    };
     !rest.starts_with([';', '&', '|', '>'])
         && !rest.ends_with('\\')
-        && !rest.contains(['(', ')', '{', '}', '`'])
+        && balanced('(', ')')
+        && balanced('{', '}')
         && !["<<", ";;", ";&"].iter().any(|pair| rest.contains(pair))
-        && rest.matches('\'').count().is_multiple_of(2)
-        && rest.matches('"').count().is_multiple_of(2)
-        && !rest
-            .split(|c: char| c.is_ascii_whitespace() || c == ';' || c == '&' || c == '|')
-            .any(|word| {
-                matches!(
-                    word,
+        && ['\'', '"', '`']
+            .iter()
+            .all(|&quote| rest.matches(quote).count().is_multiple_of(2))
+        && !rest.split([';', '&', '|', '(', '{']).any(|command| {
+            let word = command
+                .trim_start()
+                .split(|c: char| c.is_ascii_whitespace() || "<>)}".contains(c))
+                .next();
+            matches!(
+                word,
+                Some(
                     "if" | "then"
                         | "else"
                         | "elif"
@@ -861,10 +888,9 @@ fn separable(tail: &str) -> bool {
                         | "case"
                         | "esac"
                         | "function"
-                        | "[["
-                        | "]]"
                 )
-            })
+            )
+        })
 }
 
 /// Whether the redirect `n` sets or closes an input: `<`, `<&` or `<&-`.
@@ -1063,12 +1089,21 @@ fn shown_repairs(
                         let mut operator = None;
                         loop {
                             let inner = stage.node();
-                            if inner.start_byte() < body
-                                && error_operator(inner, s)
-                                && matches!(text(inner), ";" | "&")
-                            {
-                                operator = Some(inner.start_byte());
-                                break;
+                            // The error is the `;` or holds it, with a word
+                            // on either side: `bash;` or `; !`.
+                            if inner.start_byte() < body && inner.is_error() {
+                                let mut tokens = inner.walk();
+                                operator = inner
+                                    .children(&mut tokens)
+                                    .find(|token| matches!(token.kind(), ";" | "&"))
+                                    .map(|token| token.start_byte())
+                                    .or_else(|| {
+                                        matches!(text(inner), ";" | "&")
+                                            .then_some(inner.start_byte())
+                                    });
+                                if operator.is_some() {
+                                    break;
+                                }
                             }
                             if inner.has_error() && stage.goto_first_child() {
                                 continue;
@@ -1197,16 +1232,136 @@ struct Parsed {
     /// How long the text as given is. The parsed text can end in a line
     /// break that it lacks.
     len: usize,
-    /// What follows a `;` or a `&` after a pipe on the line where a
-    /// here-document starts, with its place in the text as given, in order.
-    /// It is the next command. The tree holds spaces in its place.
-    apart: Vec<(usize, String)>,
+    /// What follows a `;` or a `&` on the line where a here-document starts,
+    /// in order: where it starts and ends in the text as given, and the
+    /// words. It is the next command. The tree holds spaces in its place.
+    apart: Vec<(usize, usize, String)>,
+    /// The stretches of a line that changed places with each other, in the
+    /// order they did: `.0..(.1)` now stands after `.1..(.2)`, and `.3` is
+    /// where the blanks start that end the second stretch. The places are
+    /// those of the text when it was changed, which is as long as the text
+    /// as given.
+    swaps: Vec<(usize, usize, usize, usize)>,
+    /// Whether `swaps` is in the order of the text and no two of them hold
+    /// the same place, so that those of a stretch are found without going
+    /// through them all.
+    sorted: bool,
 }
 
 impl Parsed {
-    /// A place in the parsed text, as a place in the text as given.
+    /// A place in the parsed text, as a place in the text it was respelled
+    /// from, which is as long as the text as given. Where no stretch
+    /// changed places that is the place in the text as given.
     fn place(&self, at: usize) -> usize {
         (at - self.inserted.partition_point(|&before| before < at)).min(self.len)
+    }
+
+    /// The place in the text as given of the character at `at`, a place
+    /// that `place` gives.
+    fn given(&self, at: usize) -> usize {
+        self.swaps
+            .iter()
+            .rev()
+            .fold(at, |at, &(from, middle, to, _)| {
+                if at < from || at >= to {
+                    at
+                } else if at < from + (to - middle) {
+                    at + (middle - from)
+                } else {
+                    at - (to - middle)
+                }
+            })
+    }
+
+    /// The stretch `start..end` of the parsed text, as a stretch of the text
+    /// as given: the shortest one that holds each character of it. Where
+    /// two parts of a line changed places and the stretch holds some of
+    /// both, that is more than the stretch.
+    fn span(&self, start: usize, end: usize) -> (usize, usize) {
+        let (start, end) = (self.place(start), self.place(end));
+        if self.swaps.is_empty() {
+            return (start, end);
+        }
+        if start >= end {
+            let at = self.given(start);
+            return (at, at);
+        }
+        // Where the parts of `a..b` stood in the text as given, when the
+        // one swap changed places: before the stretch, in the part that now
+        // stands first, in the other part, and after the stretch.
+        let stood = |&(from, middle, to, _): &(usize, usize, usize, usize), a: usize, b: usize| {
+            let cut = from + (to - middle);
+            [
+                (a, b.min(from)),
+                (a.max(from) + (middle - from), b.min(cut) + (middle - from)),
+                (
+                    (a.max(cut) + middle).saturating_sub(to),
+                    (b.min(to) + middle).saturating_sub(to),
+                ),
+                (a.max(to), b),
+            ]
+            .into_iter()
+            .zip([
+                a < from,
+                a.max(from) < b.min(cut),
+                a.max(cut) < b.min(to),
+                b > to,
+            ])
+            .filter_map(|(part, holds)| holds.then_some(part))
+        };
+        let (mut low, mut high) = (start, end);
+        // The swap that the end of the stretch is in, if it is in one.
+        let last;
+        if self.sorted {
+            // No two swaps hold the same place, so one that the stretch
+            // holds whole leaves its ends where they are. Only the swap that
+            // holds its start and the one that holds its end move them.
+            let first = self
+                .swaps
+                .get(self.swaps.partition_point(|swap| swap.2 <= start))
+                .filter(|swap| swap.0 <= start);
+            last = self
+                .swaps
+                .get(self.swaps.partition_point(|swap| swap.2 < end))
+                .filter(|swap| swap.0 < end);
+            if let Some(swap) = first {
+                let parts = stood(swap, start, end.min(swap.2));
+                low = parts.map(|part| part.0).min().unwrap_or(start);
+            }
+            if let Some(swap) = last {
+                let parts = stood(swap, start.max(swap.0), end);
+                high = parts.map(|part| part.1).max().unwrap_or(end);
+            }
+        } else {
+            // Swaps of one line, undone in turn.
+            let mut parts = vec![(start, end)];
+            for swap in self.swaps.iter().rev() {
+                parts = parts
+                    .into_iter()
+                    .flat_map(|(a, b)| stood(swap, a, b))
+                    .collect();
+            }
+            low = parts.iter().map(|part| part.0).min().unwrap_or(start);
+            high = parts.iter().map(|part| part.1).max().unwrap_or(end);
+            last = self
+                .swaps
+                .iter()
+                .find(|swap| swap.3 < high && high <= swap.2);
+        }
+        // The blanks that end the second stretch stood inside the stretch
+        // in the parsed text, and stand at its end in the text as given.
+        let ended = last.or_else(|| {
+            let at = self.swaps.partition_point(|swap| swap.2 < high);
+            self.swaps.get(at).filter(|_| self.sorted)
+        });
+        if let Some(swap) = ended
+            && swap.3 < high
+            && high <= swap.2
+            && swap.3 > low
+        {
+            high = swap.3;
+        }
+        (low, high)
     }
 }
 
@@ -1217,8 +1372,9 @@ fn parse(s: &str, deadline: Instant) -> Option<Parsed> {
     parser
         .set_language(&tree_sitter_bash::LANGUAGE.into())
         .ok()?;
-    let mut tree_of = |text: &str| {
-        let mut expired = |_: &tree_sitter::ParseState| Instant::now() > deadline;
+    // The tree of `text`, or `None` when it is not parsed by `until`.
+    let mut tree_until = |text: &str, until: Instant| {
+        let mut expired = |_: &tree_sitter::ParseState| Instant::now() > until;
         parser.parse_with_options(
             &mut |i, _| &text.as_bytes()[i..],
             None,
@@ -1226,12 +1382,14 @@ fn parse(s: &str, deadline: Instant) -> Option<Parsed> {
         )
     };
     let mut parsed = Parsed {
-        tree: tree_of(s)?,
+        tree: tree_until(s, deadline)?,
         text: None,
         inserted: Vec::new(),
         joined: None,
         len: s.len(),
         apart: Vec::new(),
+        swaps: Vec::new(),
+        sorted: false,
     };
     // A here-document with no closing line runs to the end of the text. The
     // grammar reads its body when the text ends in a line break. Without
@@ -1242,7 +1400,7 @@ fn parse(s: &str, deadline: Instant) -> Option<Parsed> {
     let mut respelled = None::<String>;
     if !s.ends_with('\n') && s.contains("<<") && parsed.tree.root_node().has_error() {
         let text = format!("{s}\n");
-        let tree = tree_of(&text)?;
+        let tree = tree_until(&text, deadline)?;
         if open_here_document(tree.root_node()) {
             parsed.tree = tree;
             parsed.text = Some(text.clone());
@@ -1264,27 +1422,46 @@ fn parse(s: &str, deadline: Instant) -> Option<Parsed> {
         // the rest of it for one. So a pass repairs that many of the lines
         // that only the tree shows, and a text with more of them takes more
         // passes: `LINE_REPAIRS` of them, and more while they have parsed
-        // less than `REPAIR_BUDGET` bytes.
+        // less than `REPAIR_BUDGET` bytes. They end when `REPAIR_RESERVE` of
+        // the scan's time is left, and a pass that is not parsed by then
+        // changes nothing.
+        let until = deadline.checked_sub(REPAIR_RESERVE);
         let (mut passes, mut budget) = (0, REPAIR_BUDGET);
-        while (passes < LINE_REPAIRS || budget > 0) && Instant::now() <= deadline {
+        while let Some(until) = until
+            && (passes < LINE_REPAIRS || budget > 0)
+            && Instant::now() <= until
+        {
             let base = respelled.as_deref().unwrap_or(s);
             let text = parsed.text.as_deref().unwrap_or(base);
             passes += 1;
             budget = budget.saturating_sub(text.len().max(1));
-            let found = here_repairs(parsed.tree.root_node(), text, deadline);
+            let found = here_repairs(parsed.tree.root_node(), text, until);
             if found.is_empty() {
                 break;
             }
+            // What this pass adds, which is kept when its text is parsed:
+            // the spaces with those of the passes before, the lines to read
+            // apart and the stretches that changed places.
+            let mut placed = spaces.clone();
+            let (mut apart, mut swaps) = (Vec::new(), Vec::new());
             let mut bytes = base.as_bytes().to_vec();
-            // The line after the `;` or the `&` at `from`, which is one byte.
-            let line_after = |from: usize, to: usize| {
-                let line = base.get(from + 1..to).map(str::trim);
-                line.filter(|line| !line.is_empty())
-                    .map(|line| (from, line.to_owned()))
+            // The words after the `;` or the `&` at `from`, which is one
+            // byte, with their places in the text as given.
+            let line_after = |parsed: &Parsed, from: usize, to: usize| {
+                let rest = base.get(from + 1..to)?;
+                let line = rest.trim();
+                let start = from + 1 + (rest.len() - rest.trim_start().len());
+                (!line.is_empty()).then(|| {
+                    (
+                        parsed.given(start),
+                        parsed.given(start + line.len() - 1) + 1,
+                        line.to_owned(),
+                    )
+                })
             };
             for tail in &found.tails {
                 let (from, to) = (parsed.place(tail.start), parsed.place(tail.end));
-                parsed.apart.extend(line_after(from, to));
+                apart.extend(line_after(&parsed, from, to));
                 bytes[from..to].fill(b' ');
             }
             // Those that only the text shows: where the delimiter is, and
@@ -1300,45 +1477,84 @@ fn parse(s: &str, deadline: Instant) -> Option<Parsed> {
             for blank in &found.blanks {
                 bytes[parsed.place(blank.start)..parsed.place(blank.end)].fill(b' ');
             }
-            spaces.extend(found.spaces.iter().map(|&at| parsed.place(at)));
-            for &(from, middle, to) in &found.swaps {
-                let (from, middle, to) =
-                    (parsed.place(from), parsed.place(middle), parsed.place(to));
-                bytes[from..to].rotate_left(middle - from);
-                // A space stays behind the character that it follows.
-                for space in &mut spaces {
-                    if *space > from && *space <= to {
-                        *space = if *space <= middle {
-                            *space + (to - middle)
-                        } else {
-                            *space - (middle - from)
-                        };
-                    }
+            placed.extend(found.spaces.iter().map(|&at| parsed.place(at)));
+            placed.sort_unstable();
+            // The spaces that the swaps add, in the order of the text.
+            let mut added = Vec::<usize>::new();
+            let mut moves: Vec<_> = found
+                .swaps
+                .iter()
+                .map(|&(from, middle, to)| {
+                    (parsed.place(from), parsed.place(middle), parsed.place(to))
+                })
+                .collect();
+            moves.sort_unstable();
+            for (from, middle, to) in moves {
+                // Only on one line, so that no line starts in another place.
+                if bytes[from..to].contains(&b'\n') {
+                    continue;
                 }
+                // Where the blanks in front of the pipe start. They change
+                // places with the redirect, and then stand between it and
+                // the `<<`.
+                let mut blank = to;
+                while blank > middle + 1
+                    && matches!(bytes[blank - 1], b' ' | b'\t')
+                    && bytes[blank - 2] != b'\\'
+                {
+                    blank -= 1;
+                }
+                swaps.push((from, middle, to, blank));
+                bytes[from..to].rotate_left(middle - from);
+                // A space stays behind the character that it follows. Those
+                // of the stretch are found in the two lists, which are in
+                // the order of the text.
+                let moved = |space: &mut usize| {
+                    *space = if *space <= middle {
+                        *space + (to - middle)
+                    } else {
+                        *space - (middle - from)
+                    };
+                };
+                let first = placed.partition_point(|&space| space <= from);
+                let last = placed.partition_point(|&space| space <= to);
+                placed[first..last].iter_mut().for_each(moved);
+                placed[first..last].sort_unstable();
+                added
+                    .iter_mut()
+                    .rev()
+                    .take_while(|space| **space > from)
+                    .filter(|space| **space <= to)
+                    .for_each(moved);
                 // The redirect now ends where the `<<` starts. A number at
                 // its end would name the descriptor of the here-document,
                 // as in `2>&1<<EOF`.
                 let start = from + (to - middle);
                 if start > from && !bytes[start - 1].is_ascii_whitespace() {
-                    spaces.push(start);
+                    added.push(start);
                 }
             }
-            spaces.sort_unstable();
-            spaces.dedup();
+            placed.extend(added);
+            placed.sort_unstable();
+            placed.dedup();
             let guessed: Vec<_> = found.guessed.iter().map(|&at| parsed.place(at)).collect();
             let unsure: Vec<_> = found.unsure.iter().map(|&at| parsed.place(at)).collect();
-            let mut next = String::from_utf8(bytes).ok()?;
-            let (mut text, mut inserted) = with_added(&next, &spaces, &[]);
-            parsed.tree = tree_of(&text)?;
+            let Ok(mut next) = String::from_utf8(bytes) else {
+                break;
+            };
+            let (mut text, mut inserted) = with_added(&next, &placed, &[]);
+            let Some(mut tree) = tree_until(&text, until) else {
+                break;
+            };
             // What was told from the text alone is a repair only where the
             // grammar now reads shell syntax. A `0` is put back in a string,
             // a comment, the body of a here-document and arithmetic, a
             // space is taken out of the first three, and a tail is put back
             // where the grammar reads no here-document in front of it.
-            let root = parsed.tree.root_node();
+            let root = tree.root_node();
             let mut undone = false;
             for at in guessed {
-                let now = at + spaces.partition_point(|&space| space <= at);
+                let now = at + placed.partition_point(|&space| space <= at);
                 let reads = root
                     .descendant_for_byte_range(now + 1, now + 3)
                     .is_some_and(|n| {
@@ -1351,12 +1567,12 @@ fn parse(s: &str, deadline: Instant) -> Option<Parsed> {
                 }
             }
             for (word, from, to) in tentative {
-                let now = word + spaces.partition_point(|&space| space <= word);
+                let now = word + placed.partition_point(|&space| space <= word);
                 let reads = root
                     .descendant_for_byte_range(now, now + 1)
                     .is_some_and(|n| n.kind() == "heredoc_start" && n.start_byte() == now);
                 if reads {
-                    parsed.apart.extend(line_after(from, to));
+                    apart.extend(line_after(&parsed, from, to));
                 } else {
                     next.replace_range(from..to, &base[from..to]);
                     undone = true;
@@ -1365,24 +1581,43 @@ fn parse(s: &str, deadline: Instant) -> Option<Parsed> {
             let mut dropped = Vec::new();
             for at in unsure {
                 // The character in front of the space, in the parsed text.
-                let now = at + spaces.partition_point(|&space| space < at);
+                let now = at + placed.partition_point(|&space| space < at);
                 if now > 0 && in_quoted_text(root, now - 1) {
                     dropped.push(at);
                 }
             }
             if !dropped.is_empty() {
-                spaces.retain(|space| dropped.binary_search(space).is_err());
+                placed.retain(|space| dropped.binary_search(space).is_err());
                 undone = true;
             }
             if undone {
-                (text, inserted) = with_added(&next, &spaces, &[]);
-                parsed.tree = tree_of(&text)?;
+                (text, inserted) = with_added(&next, &placed, &[]);
+                tree = match tree_until(&text, until) {
+                    Some(tree) => tree,
+                    None => break,
+                };
             }
+            // A pass that undid all it tried would find the same again.
+            let changed = next != base || placed != spaces || !apart.is_empty();
+            parsed.tree = tree;
             parsed.inserted = inserted;
             parsed.text = Some(text);
+            parsed.apart.extend(apart);
+            parsed.swaps.extend(swaps);
+            spaces = placed;
             respelled = Some(next);
+            if !changed {
+                break;
+            }
         }
         parsed.apart.sort_unstable();
+        // Swaps on different lines hold no place in common, and the order in
+        // which they are undone makes no difference.
+        let mut swaps = parsed.swaps.clone();
+        swaps.sort_unstable();
+        if swaps.windows(2).all(|pair| pair[0].2 <= pair[1].0) {
+            (parsed.swaps, parsed.sorted) = (swaps, true);
+        }
     }
     let s = respelled.as_deref().unwrap_or(s);
     if !s.contains('\n') {
@@ -1412,7 +1647,7 @@ fn parse(s: &str, deadline: Instant) -> Option<Parsed> {
         }
         let (repaired, inserted) = with_added(s, &spaces, &breaks);
         parsed.inserted = inserted;
-        parsed.tree = tree_of(&repaired)?;
+        parsed.tree = tree_until(&repaired, deadline)?;
         parsed.text = Some(repaired);
     }
     Some(parsed)
@@ -4384,7 +4619,7 @@ impl Scan {
             self.report.evidence.position.row = n.start_position().row + 1;
             if depth == 0 {
                 self.report.evidence.position.span =
-                    Some((parsed.place(n.start_byte()), parsed.place(n.end_byte())));
+                    Some(parsed.span(n.start_byte(), n.end_byte()));
             }
             let at = origin.unwrap_or(n.start_position().row + 1);
             if Instant::now() > self.deadline {
@@ -4407,7 +4642,7 @@ impl Scan {
                         && let Some(last) = hung.last()
                     {
                         self.report.evidence.position.span =
-                            Some((parsed.place(n.start_byte()), parsed.place(last.end_byte())));
+                            Some(parsed.span(n.start_byte(), last.end_byte()));
                     }
                     self.command(n, &hung, s, at, depth, &mut layer);
                 }
@@ -4495,10 +4730,12 @@ impl Scan {
     ) {
         // The row of `counted`, a place in `given`.
         let (mut row, mut counted) = (1, 0);
-        for (place, line) in &parsed.apart {
-            let place = (*place).min(given.len());
-            row += given[counted..place].matches('\n').count();
-            counted = place;
+        for (start, end, line) in &parsed.apart {
+            let (start, end) = ((*start).min(given.len()), (*end).min(given.len()));
+            row += given
+                .get(counted..start)
+                .map_or(0, |before| before.matches('\n').count());
+            counted = start;
             let at = origin.unwrap_or(row);
             if Instant::now() > self.deadline {
                 self.unread(at);
@@ -4506,8 +4743,7 @@ impl Scan {
             }
             self.report.evidence.position.row = row;
             if depth == 0 {
-                let end = (place + 1 + line.len()).min(given.len());
-                self.report.evidence.position.span = Some((place, end));
+                self.report.evidence.position.span = Some((start, end.max(start)));
             }
             self.line_apart(
                 at,

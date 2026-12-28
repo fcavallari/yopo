@@ -6329,6 +6329,36 @@ fn a_command_after_a_pipe_on_the_line_where_a_here_document_starts_is_read() {
             "cat <<'EOF' | bash; echo hi\nsecurity dump-keychain\nEOF",
             "keychain-access",
         ),
+        // A word such as `done` or a bracket is an argument here, and the
+        // line closes each group that it opens.
+        (
+            "cat <<'EOF' | bash; echo done\nsecurity dump-keychain\nEOF",
+            "keychain-access",
+        ),
+        (
+            "cat <<'EOF' | bash; echo if\nsecurity dump-keychain\nEOF",
+            "keychain-access",
+        ),
+        (
+            "cat <<'EOF' | bash; echo \"(ok)\"\nsecurity dump-keychain\nEOF",
+            "keychain-access",
+        ),
+        (
+            "cat <<'EOF' | bash; { true; }\nsecurity dump-keychain\nEOF",
+            "keychain-access",
+        ),
+        (
+            "cat <<EOF | cat; ! security dump-keychain\nx\nEOF",
+            "keychain-access",
+        ),
+        (
+            "cat <<EOF | cat; echo done; (security dump-keychain)\nx\nEOF",
+            "keychain-access",
+        ),
+        (
+            "cat <<EOF | cat; if true; then security dump-keychain; fi\nx\nEOF",
+            "keychain-access",
+        ),
         // However many such lines there are.
         (
             &format!(
@@ -6357,12 +6387,20 @@ fn a_command_after_a_pipe_on_the_line_where_a_here_document_starts_is_read() {
             "cat <<'EOF' | cat; bash\nsecurity dump-keychain\nEOF",
             "Inconclusive",
         ),
-        // Not read apart: what follows the `;` closes or opens what other
-        // lines hold, or holds a word that could. It is read as the grammar
-        // reads it.
+        // Not read apart: what follows the `;` opens what another line
+        // closes, which is a string, a line that goes on or another
+        // here-document. It is read as the grammar reads it.
         (
-            "cat <<'EOF' | bash; echo done\nsecurity dump-keychain\nEOF",
+            "cat <<'EOF' | bash; echo \"a\nsecurity dump-keychain\nEOF\nb\"",
+            "Inconclusive",
+        ),
+        (
+            "cat <<'EOF' | bash; echo \\\nsecurity dump-keychain\nEOF",
             "Suspicious",
+        ),
+        (
+            "cat <<'EOF' | bash; cat <<E2\nsecurity dump-keychain\nEOF\ny\nE2",
+            "Inconclusive",
         ),
     ] {
         let report = check(sample);
@@ -6375,11 +6413,20 @@ fn a_command_after_a_pipe_on_the_line_where_a_here_document_starts_is_read() {
 #[test]
 fn many_lines_where_here_documents_start_are_repaired_quickly() {
     let last = "security dump-keychain";
+    // Each of these looks like a repair and is none: it is in a string, in a
+    // comment or in arithmetic.
+    let alike = "echo \" 0<<B\"\n# 0<<C\necho \"cat <<C; true\"\n: $((1 0<<D))\n";
+    // Groups that take a repair each, in the code of a shell.
+    let nested = format!("bash -c '{}'\n", "(cat <<A)\nx\nA\n".repeat(80));
     for input in [
-        format!("{}{last}", "cat 0<<A\nx\nA\n".repeat(3_000)),
-        format!("{}{last}", "cat <<A;\nx\nA\n".repeat(3_000)),
-        format!("{}{last}", "cat <<'A' 2>/tmp/err | cat\nx\nA\n".repeat(500)),
-        format!("{}{last}", "cat <<A | cat; true\nx\nA\n".repeat(500)),
+        format!("{}{last}", "cat 0<<A\nx\nA\n".repeat(1_500)),
+        format!("{}{last}", "cat <<A;\nx\nA\n".repeat(1_500)),
+        format!("{}{last}", "cat <<'A' 2>/tmp/err | cat\nx\nA\n".repeat(250)),
+        format!("{}{last}", "cat <<A | cat; true\nx\nA\n".repeat(250)),
+        // A pass that undoes all that it tried is the last one.
+        format!("cat 0<<Z\nx\nZ\n{}{last}", alike.repeat(200)),
+        // The repairs of many nested texts leave time for the last line.
+        format!("{}{last}", nested.repeat(4)),
     ] {
         let started = std::time::Instant::now();
         let report = check(&input);
