@@ -375,6 +375,64 @@ fn upload_option(word: String) -> String {
     }
 }
 
+/// Whether `curl` or `wget` sends the word `at` of `words` to the server as
+/// it is written: the address, or the value of an option that sets a header,
+/// the user agent, the referer, the credentials or a cookie. A word that
+/// follows any other option that may take a value counts only where it is
+/// written with a scheme.
+fn sent_word(name: &str, words: &[&str], at: usize) -> bool {
+    let sends: &[&str] = if name == "curl" {
+        &[
+            "-H",
+            "--header",
+            "--proxy-header",
+            "-A",
+            "--user-agent",
+            "-e",
+            "--referer",
+            "-u",
+            "--user",
+            "--oauth2-bearer",
+            "-b",
+            "--cookie",
+        ]
+    } else {
+        &[
+            "--header",
+            "-U",
+            "--user-agent",
+            "--referer",
+            "--user",
+            "--password",
+            "--http-user",
+            "--http-password",
+        ]
+    };
+    let word = words[at];
+    if word.starts_with('-') {
+        // The value is attached to its option.
+        return sends.iter().any(|option| {
+            word.strip_prefix(option).is_some_and(|value| {
+                if option.starts_with("--") {
+                    value.starts_with('=')
+                } else {
+                    !value.is_empty()
+                }
+            })
+        });
+    }
+    let Some(before) = at.checked_sub(1).map(|before| words[before]) else {
+        return true;
+    };
+    if !before.starts_with('-') || sends.contains(&before) || word.contains("://") {
+        return true;
+    }
+    // After a cluster of `curl` options that take no value.
+    name == "curl"
+        && !before.starts_with("--")
+        && before[1..].chars().all(|c| CURL_FLAGS.contains(c))
+}
+
 fn is_form(option: &str) -> bool {
     option.starts_with("-F") || option.starts_with("--form")
 }
@@ -1452,6 +1510,29 @@ impl Scan {
                 }
                 values.push((option, value, attached.is_empty()));
                 open = (attached.is_empty() && at + 1 == options.len()).then_some(option);
+            }
+        }
+        // What a command substitution prints into the address, a header, the
+        // user agent, the credentials or a cookie is sent as well, with or
+        // without an upload option.
+        if !sensitive
+            && matches!(name, "curl" | "wget")
+            && let Some(nodes) = nodes
+        {
+            for (at, node) in nodes.iter().enumerate() {
+                if node.kind() == "process_substitution"
+                    || !(raw[at].contains("$(") || raw[at].contains('`'))
+                    || !sent_word(name, &words, at)
+                {
+                    continue;
+                }
+                let mut printed = Vec::new();
+                if printed_substitutions(*node, s, &mut printed)
+                    || any_prints_store(printed, s, self.deadline)
+                {
+                    sensitive = true;
+                    break;
+                }
             }
         }
         if stdin && !sensitive {
