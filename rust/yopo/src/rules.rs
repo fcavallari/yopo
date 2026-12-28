@@ -1316,12 +1316,13 @@ impl Scan {
                 || here_text_holds_store(n, s, self.deadline);
             // The file can be one that a loop or `xargs` names, as below for
             // the file that an upload option names.
+            let private = || files.iter().filter(|file| !file.ends_with(".pub"));
             sensitive = sensitive
                 || self
                     .handed_names
                     .as_ref()
-                    .is_some_and(|named| files.iter().any(|file| file.contains(named.as_str())));
-            for variable in files.iter().flat_map(|file| variables(file)) {
+                    .is_some_and(|named| private().any(|file| file.contains(named.as_str())));
+            for variable in private().flat_map(|file| variables(file)) {
                 if sensitive {
                     break;
                 }
@@ -1384,10 +1385,13 @@ impl Scan {
         // loop hands on in its variable, as in `for f in ~/.ssh/id_*; do curl
         // -T "$f" …; done`, or that `xargs` puts into the code of a shell.
         if uploads && !sensitive {
+            // A path that ends in `.pub` is that of a public key, whatever
+            // the name in front of it is.
             let files = || {
                 values
                     .iter()
                     .filter_map(|(option, value, _)| named_file(option, value))
+                    .filter(|path| !path.ends_with(".pub"))
             };
             sensitive = self
                 .handed_names
