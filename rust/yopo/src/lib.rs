@@ -407,6 +407,9 @@ struct FindRun {
     line: usize,
     position: report::Position,
     depth: usize,
+    /// The `{}` that stands for the name of a file of a store, where the
+    /// `find` names one.
+    names: Option<String>,
 }
 
 #[derive(Default)]
@@ -5547,6 +5550,8 @@ impl Scan {
         self.command_rules(name, args, line);
         if name == "find" {
             let position = self.report.evidence.position;
+            // In a store, `{}` stands for the name of one of its files.
+            let names = rules::find_names_store(n, s).then(|| "{}".to_owned());
             self.runs.extend(
                 exec_runs(&raw, |word| word)
                     .into_iter()
@@ -5555,6 +5560,7 @@ impl Scan {
                         line,
                         position,
                         depth,
+                        names: names.clone(),
                     }),
             );
         }
@@ -6447,7 +6453,9 @@ impl Scan {
     fn runs_of_find(&mut self) {
         while let Some(run) = self.runs.pop_front() {
             let position = std::mem::replace(&mut self.report.evidence.position, run.position);
+            let outer = std::mem::replace(&mut self.handed_names, run.names);
             self.unobserved(run.line, "Command run by find", &run.code, run.depth);
+            self.handed_names = outer;
             self.report.evidence.position = position;
         }
     }

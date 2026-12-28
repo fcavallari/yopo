@@ -591,6 +591,29 @@ fn command_reads_store(command: Node<'_>, stage: &Stage<'_>, s: &str) -> bool {
     if reads_store(&stage.name, &stage.words, s) {
         return true;
     }
+    // A `find` in a store that runs a command which prints each file it is
+    // given, as in `find ~/.ssh -type f -exec cat {} +`.
+    if stage.name == "find" && !stage.reads_pipe && names_store("find", &stage.words, s) {
+        let text = |word: &Node<'_>| path_text(&s[word.byte_range()]);
+        return super::exec_runs(&stage.words, |word| &s[word.byte_range()])
+            .into_iter()
+            .any(|run| {
+                run.first().is_some_and(|first| {
+                    matches!(
+                        text(first).as_str(),
+                        "cat"
+                            | "head"
+                            | "tail"
+                            | "base64"
+                            | "xxd"
+                            | "gzip"
+                            | "bzip2"
+                            | "xz"
+                            | "zstd"
+                    )
+                }) && run.iter().any(|word| text(word) == "{}")
+            });
+    }
     if !relays(stage) {
         return false;
     }
@@ -1446,6 +1469,14 @@ impl Feeds {
             self.named.insert(id);
         }
     }
+}
+
+/// Whether the words of the `find` command `n` name a store, so that the `{}`
+/// of a command that it runs stands for the name of a file of one. Which
+/// files the `find` selects is not asked.
+pub(super) fn find_names_store(n: Node<'_>, s: &str) -> bool {
+    unwrapped_stage(n, s)
+        .is_some_and(|stage| stage.name == "find" && names_store("find", &stage.words, s))
 }
 
 impl Scan {
