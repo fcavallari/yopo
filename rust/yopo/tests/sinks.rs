@@ -381,6 +381,10 @@ fn a_redirect_of_errors_or_input_does_not_hide_the_next_stage() {
             "</dev/null",
             "0</dev/null",
             "2>/dev/null </dev/null",
+            // Another descriptor leaves standard output where it goes too.
+            "3>/tmp/a",
+            "3>&1",
+            "10>/tmp/a",
         ] {
             for sink in ["sh", "sudo bash", "python3"] {
                 let input = format!("{producer} {redirect} | {sink}");
@@ -410,8 +414,9 @@ fn a_redirect_that_touches_the_output_leaves_the_next_stage_unlinked() {
         "1>&2",
         "&>/dev/null",
         "&>>/tmp/a",
-        "3>/tmp/a",
         "2>&1 >/dev/null",
+        "3>&1 >/dev/null",
+        "3>&1 1>&2",
         ">&-",
     ] {
         for sink in ["sh", "python3"] {

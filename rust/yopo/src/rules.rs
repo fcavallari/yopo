@@ -429,9 +429,10 @@ pub(crate) enum Upload {
     Sensitive,
 }
 
-/// Whether `n` is a redirected statement whose redirects touch only standard
-/// input or standard error, so what the statement prints still goes to the next
-/// stage. False when the deadline passes; the walk of the layer records that.
+/// Whether `n` is a redirected statement whose redirects leave standard output
+/// where it goes: they set an input, or a descriptor other than 1. What the
+/// statement prints then still goes to the next stage. False when the deadline
+/// passes; the walk of the layer records that.
 pub(crate) fn keeps_output(n: Node<'_>, s: &str, deadline: Instant) -> bool {
     let mut cursor = n.walk();
     n.kind() == "redirected_statement"
@@ -448,7 +449,9 @@ fn leaves_output(n: Node<'_>, s: &str) -> bool {
         .child_by_field_name("descriptor")
         .map(|descriptor| &s[descriptor.byte_range()]);
     match (n.kind(), descriptor) {
-        ("file_redirect", Some(descriptor)) => matches!(descriptor, "0" | "2"),
+        // `3>&1` gives descriptor 3 a copy of standard output, and standard
+        // output stays where it was.
+        ("file_redirect", Some(descriptor)) => descriptor != "1",
         // Without a number, `<` means standard input. The other operators
         // mean standard output.
         ("file_redirect", None) => s[n.byte_range()].starts_with('<'),

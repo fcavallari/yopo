@@ -496,6 +496,10 @@ fn children(n: Node<'_>) -> impl Iterator<Item = Node<'_>> {
 /// grammar joined two lines. One pass finds every such place in the tree it is
 /// given, so a later pass is needed only when that changes how the rest reads.
 const LINE_REPAIRS: usize = 4;
+/// How many bytes one layer parses again, in all, to repair the lines where
+/// here-documents start, when it takes more than `LINE_REPAIRS` passes: a
+/// short text gets more passes than a long one.
+const REPAIR_BUDGET: usize = LIMIT;
 
 /// Whether the space between two parts of a statement holds a line break that
 /// no backslash escapes.
@@ -693,48 +697,402 @@ fn zero_descriptors(root: Node<'_>, s: &str) -> Vec<usize> {
         .collect()
 }
 
-/// Where `2>&1` or `2>/dev/null` stands between the start of a here-document
-/// and a `|`, as in `cat <<EOF 2>/dev/null | bash`. The grammar reads a pipe
-/// after the start of a here-document, and not one that follows a redirect
-/// there: it gives an error for the `|` and takes the next stage for more
-/// targets of the redirect. Such a redirect sends standard error away and
-/// names no file that is written, so the pipeline reads the same with spaces
-/// in its place. `None` when the deadline passes.
-fn hidden_pipes(root: Node<'_>, s: &str, deadline: Instant) -> Option<Vec<std::ops::Range<usize>>> {
-    let text = |n: Node<'_>| &s[n.byte_range()];
+/// Where a `0` stands in front of the `<<` of a here-document, told from the
+/// text alone: after a blank, an operator or the start of the text, and in
+/// front of a delimiter that is no number, which leaves out `0<<3` in
+/// arithmetic and the here-string `0<<<`. The text may be a string, a
+/// comment or the body of a here-document, so each is checked against the
+/// tree once the text is parsed without it.
+fn zero_candidates(s: &str) -> Vec<usize> {
+    let bytes = s.as_bytes();
+    s.match_indices("0<<")
+        .map(|(at, _)| at)
+        .filter(|&at| {
+            let mut word = at + 3;
+            if bytes.get(word) == Some(&b'-') {
+                word += 1;
+            }
+            (at == 0 || b" \t\n;|&(){}<>`".contains(&bytes[at - 1]))
+                && bytes
+                    .get(word)
+                    .is_some_and(|b| b.is_ascii_alphabetic() || b"_'\"\\".contains(b))
+        })
+        .collect()
+}
+
+/// The start of a here-document that an operator follows on its line, told
+/// from the text alone.
+struct HereStart {
+    /// Where the delimiter starts.
+    word: usize,
+    /// Where the operator stands.
+    operator: usize,
+    /// Whether the operator follows a delimiter that is not quoted with no
+    /// space between, as in `cat <<EOF;` and `$(cat <<EOF)`. The shell ends
+    /// the delimiter at the operator. The grammar takes the operator, and
+    /// every character up to the next blank, for a part of the delimiter,
+    /// and so finds no closing line.
+    glued: bool,
+}
+
+/// Each `HereStart` of `s`: a delimiter with one of `;&|<>)` right after it,
+/// or with a `;` or a `&` after it on the line. The text may be a string, a
+/// comment or the body of a here-document, so each is checked against the
+/// tree.
+fn here_starts(s: &str) -> Vec<HereStart> {
+    let bytes = s.as_bytes();
     let mut found = Vec::new();
+    for (at, _) in s.match_indices("<<") {
+        // `<<<` starts a here-string.
+        if (at > 0 && bytes[at - 1] == b'<') || bytes.get(at + 2) == Some(&b'<') {
+            continue;
+        }
+        let mut word = at + 2;
+        if bytes.get(word) == Some(&b'-') {
+            word += 1;
+        }
+        while matches!(bytes.get(word), Some(b' ' | b'\t')) {
+            word += 1;
+        }
+        let (end, quoted) = match bytes.get(word) {
+            Some(&quote @ (b'\'' | b'"')) => {
+                let close = bytes[word + 1..]
+                    .iter()
+                    .position(|&b| b == quote || b == b'\n')
+                    .map(|close| word + 1 + close);
+                match close {
+                    Some(close) if bytes[close] == quote => (close + 1, true),
+                    _ => continue,
+                }
+            }
+            _ => {
+                let mut end = word;
+                while let Some(b) = bytes.get(end) {
+                    if b.is_ascii_whitespace() || b"'\"\\$`;&|<>()".contains(b) {
+                        break;
+                    }
+                    end += 1;
+                }
+                (end, false)
+            }
+        };
+        if end == word {
+            continue;
+        }
+        let mut operator = end;
+        while matches!(bytes.get(operator), Some(b' ' | b'\t')) {
+            operator += 1;
+        }
+        let glued = operator == end && !quoted;
+        let follows: &[u8] = if glued { b";&|<>)" } else { b";&" };
+        if bytes.get(operator).is_some_and(|b| follows.contains(b)) {
+            found.push(HereStart {
+                word,
+                operator,
+                glued,
+            });
+        }
+    }
+    found
+}
+
+/// What the grammar does not read on the line where a here-document starts,
+/// as places in the text that was parsed, and how the text is respelled so
+/// that the grammar reads what the shell does.
+#[derive(Default)]
+struct HereRepairs {
+    /// Text that reads the same with spaces in its place.
+    blanks: Vec<std::ops::Range<usize>>,
+    /// The zeros among `blanks` that only the text shows: `zero_candidates`.
+    guessed: Vec<usize>,
+    /// Two neighbouring stretches that read the same the other way round:
+    /// `.0..(.1)` and `.1..(.2)`.
+    swaps: Vec<(usize, usize, usize)>,
+    /// Where a space is missing: after the delimiter of a `HereStart` that
+    /// is `glued`.
+    spaces: Vec<usize>,
+    /// Those of `spaces` that only the text shows.
+    unsure: Vec<usize>,
+    /// From a `;` or a `&` to the end of the line. It is the next command,
+    /// and it is read as a line of its own.
+    tails: Vec<std::ops::Range<usize>>,
+    /// More such tails, which only the text shows, each with the place of
+    /// the delimiter in front of it.
+    tentative: Vec<(usize, std::ops::Range<usize>)>,
+}
+
+impl HereRepairs {
+    fn is_empty(&self) -> bool {
+        self.blanks.is_empty()
+            && self.swaps.is_empty()
+            && self.spaces.is_empty()
+            && self.tails.is_empty()
+            && self.tentative.is_empty()
+    }
+}
+
+/// Whether `tail`, which runs from a `;` or a `&` to the end of a line, can be
+/// taken out of the line and read as a line of its own. It cannot where it
+/// closes or opens what other lines hold: a group, a substitution, a string,
+/// a compound command or another here-document.
+fn separable(tail: &str) -> bool {
+    let rest = &tail[1..];
+    !rest.starts_with([';', '&', '|', '>'])
+        && !rest.ends_with('\\')
+        && !rest.contains(['(', ')', '{', '}', '`'])
+        && !["<<", ";;", ";&"].iter().any(|pair| rest.contains(pair))
+        && rest.matches('\'').count().is_multiple_of(2)
+        && rest.matches('"').count().is_multiple_of(2)
+        && !rest
+            .split(|c: char| c.is_ascii_whitespace() || c == ';' || c == '&' || c == '|')
+            .any(|word| {
+                matches!(
+                    word,
+                    "if" | "then"
+                        | "else"
+                        | "elif"
+                        | "fi"
+                        | "for"
+                        | "while"
+                        | "until"
+                        | "select"
+                        | "do"
+                        | "done"
+                        | "case"
+                        | "esac"
+                        | "function"
+                        | "[["
+                        | "]]"
+                )
+            })
+}
+
+/// Whether the redirect `n` sets or closes an input: `<`, `<&` or `<&-`.
+fn input_redirect(n: Node<'_>) -> bool {
+    let mut cursor = n.walk();
+    n.children(&mut cursor)
+        .any(|part| matches!(part.kind(), "<" | "<&" | "<&-"))
+}
+
+/// The `HereRepairs` of the tree `root` of the text `s`.
+///
+/// A `0` in front of `<<` and an operator right after the delimiter make the
+/// grammar find no closing line, so it takes the rest of the text for the
+/// body. It does the same after some seventy errors in one text, and it
+/// gives an error for each `;` after the start of a here-document. The first
+/// here-document that the tree shows as read in that way hides every one
+/// after it, and those are then told from the text alone, so that one pass
+/// finds them all however many there are.
+///
+/// A redirect between the start of a here-document and a `|`, as in
+/// `cat <<EOF 2>err.txt | bash`: the grammar reads a pipe after the start of
+/// a here-document, and not one that follows a redirect there. It gives an
+/// error for the `|` and takes the next stage for more targets of the
+/// redirect. `2>&1` and `2>/dev/null` name no file that is written, so the
+/// pipeline reads the same with spaces in their place. Any other redirect
+/// that sets no input reads the same in front of the `<<`, where the grammar
+/// reads it, and so it changes places with the start of the here-document.
+///
+/// A `;` or a `&` after a pipe on that line, as in
+/// `cat <<EOF | tee log.txt; true`: the grammar gives an error for it and
+/// takes the words after it for words of the last stage.
+///
+/// Past the deadline what the tree holds is left out, and the walk of the
+/// layer records partial coverage.
+fn here_repairs(root: Node<'_>, s: &str, deadline: Instant) -> HereRepairs {
+    let mut found = HereRepairs::default();
+    let zeros = zero_descriptors(root, s);
+    found.blanks.extend(zeros.iter().map(|&at| at..at + 1));
+    let swallowed = if root.has_error() {
+        shown_repairs(root, s, deadline, &mut found)
+    } else {
+        None
+    };
+    // The tree of a text that ends in a here-document with no closing line
+    // holds no error, so the text is searched whether or not it holds one.
+    let starts = here_starts(s);
+    // A delimiter that the grammar read together with the operator after it.
+    let shown = |start: &HereStart| {
+        start.glued
+            && root
+                .descendant_for_byte_range(start.word, start.word + 1)
+                .is_some_and(|n| {
+                    n.kind() == "heredoc_start"
+                        && n.start_byte() == start.word
+                        && n.end_byte() > start.operator
+                })
+    };
+    // Where the first here-document starts that hides the ones after it.
+    let Some(first) = zeros
+        .first()
+        .copied()
+        .into_iter()
+        .chain(swallowed)
+        .chain(
+            starts
+                .iter()
+                .find(|&start| shown(start))
+                .map(|start| start.word),
+        )
+        .min()
+    else {
+        return found;
+    };
+    for at in zero_candidates(s) {
+        if at > first && zeros.binary_search(&at).is_err() {
+            found.blanks.push(at..at + 1);
+            found.guessed.push(at);
+        }
+    }
+    let bytes = s.as_bytes();
+    for start in starts.iter().filter(|start| start.word >= first) {
+        let line = s[start.operator..]
+            .find('\n')
+            .map_or(s.len(), |end| start.operator + end);
+        if matches!(bytes[start.operator], b';' | b'&') && separable(&s[start.operator..line]) {
+            found.tentative.push((start.word, start.operator..line));
+        } else if start.glued {
+            found.spaces.push(start.operator);
+            if !shown(start) {
+                found.unsure.push(start.operator);
+            }
+        }
+    }
+    found
+}
+
+/// The repairs that the tree `root` of `s` shows, added to `found`, and where
+/// the first here-document starts that the grammar gave as an error with the
+/// rest of the text for its body. Past the deadline what the tree holds is
+/// left out.
+fn shown_repairs(
+    root: Node<'_>,
+    s: &str,
+    deadline: Instant,
+    found: &mut HereRepairs,
+) -> Option<usize> {
+    let text = |n: Node<'_>| &s[n.byte_range()];
+    let mut swallowed = None;
     let mut cursor = root.walk();
     loop {
         if Instant::now() > deadline {
-            return None;
+            return swallowed;
         }
         let n = cursor.node();
+        if n.is_error() && swallowed.is_none() {
+            let mut parts = n.walk();
+            let starts = n
+                .child(0)
+                .is_some_and(|first| matches!(first.kind(), "<<" | "<<-"));
+            if starts
+                && n.children(&mut parts)
+                    .any(|part| part.kind() == "heredoc_body")
+            {
+                swallowed = Some(n.start_byte());
+            }
+        }
         if n.kind() == "heredoc_redirect" {
             let mut parts = n.walk();
-            for redirect in n.children(&mut parts) {
-                if redirect.kind() != "file_redirect" {
-                    continue;
-                }
-                let mut inner = redirect.walk();
-                let Some(pipe) = redirect
-                    .children(&mut inner)
-                    .find(|p| p.is_error() && matches!(text(*p), "|" | "|&"))
-                else {
-                    continue;
-                };
-                let descriptor = redirect.child_by_field_name("descriptor").map(text);
-                let target = redirect.child_by_field_name("destination").map(text);
-                let to = redirect
-                    .children(&mut inner)
-                    .find(|p| !p.is_named() && !p.is_error())
-                    .map(text);
-                if descriptor == Some("2")
-                    && matches!(
-                        (to, target),
-                        (Some(">&"), Some("1")) | (Some(">" | ">>"), Some("/dev/null"))
-                    )
-                {
-                    found.push(redirect.start_byte()..pipe.start_byte());
+            let body = n
+                .children(&mut parts)
+                .find(|part| part.kind() == "heredoc_body")
+                .map_or(s.len(), |body| body.start_byte());
+            // From the `;` or the `&` at `operator` to the end of the line.
+            let tail = |operator: usize| {
+                let line = s[..body].trim_end_matches('\n').len().max(operator);
+                separable(&s[operator..line]).then_some(operator..line)
+            };
+            // The first redirect after the start, and whether one so far
+            // sets an input.
+            let (mut first, mut input) = (None, false);
+            for part in n.children(&mut parts) {
+                match part.kind() {
+                    "heredoc_body" => break,
+                    "file_redirect" => {
+                        let redirect = part;
+                        first.get_or_insert(redirect.start_byte());
+                        input |= input_redirect(redirect);
+                        let mut inner = redirect.walk();
+                        // With no space in front of it, the operator is a
+                        // part of the target: `2>err.txt|bash`.
+                        let Some(pipe) = redirect.children(&mut inner).find_map(|part| {
+                            if error_operator(part, s) {
+                                return Some(part);
+                            }
+                            let mut joined = part.walk();
+                            (part.kind() == "concatenation")
+                                .then(|| {
+                                    part.children(&mut joined)
+                                        .find(|inner| error_operator(*inner, s))
+                                })
+                                .flatten()
+                        }) else {
+                            continue;
+                        };
+                        if matches!(text(pipe), ";" | "&") {
+                            found.tails.extend(tail(pipe.start_byte()));
+                            break;
+                        }
+                        let descriptor = redirect.child_by_field_name("descriptor").map(text);
+                        let target = redirect.child_by_field_name("destination").map(|target| {
+                            let end = target.end_byte().min(pipe.start_byte());
+                            s.get(target.start_byte()..end).unwrap_or_default()
+                        });
+                        let to = redirect
+                            .children(&mut inner)
+                            .find(|p| !p.is_named() && !p.is_error())
+                            .map(text);
+                        if descriptor == Some("2")
+                            && matches!(
+                                (to, target),
+                                (Some(">&"), Some("1")) | (Some(">" | ">>"), Some("/dev/null"))
+                            )
+                        {
+                            found.blanks.push(redirect.start_byte()..pipe.start_byte());
+                        } else if let Some(first) = first
+                            && !input
+                        {
+                            found.swaps.push((n.start_byte(), first, pipe.start_byte()));
+                        }
+                        break;
+                    }
+                    // The pipe that the grammar reads there, with the stages
+                    // after it.
+                    "pipeline" if part.has_error() => {
+                        let mut stage = part.walk();
+                        let mut operator = None;
+                        loop {
+                            let inner = stage.node();
+                            if inner.start_byte() < body
+                                && error_operator(inner, s)
+                                && matches!(text(inner), ";" | "&")
+                            {
+                                operator = Some(inner.start_byte());
+                                break;
+                            }
+                            if inner.has_error() && stage.goto_first_child() {
+                                continue;
+                            }
+                            let mut more = true;
+                            while !stage.goto_next_sibling() {
+                                if !stage.goto_parent() || stage.node() == part {
+                                    more = false;
+                                    break;
+                                }
+                            }
+                            if !more {
+                                break;
+                            }
+                        }
+                        found.tails.extend(operator.and_then(tail));
+                    }
+                    _ if error_operator(part, s) => {
+                        if matches!(text(part), ";" | "&") {
+                            found.tails.extend(tail(part.start_byte()));
+                        }
+                        break;
+                    }
+                    _ => (),
                 }
             }
         }
@@ -744,10 +1102,68 @@ fn hidden_pipes(root: Node<'_>, s: &str, deadline: Instant) -> Option<Vec<std::o
         }
         while !cursor.goto_next_sibling() {
             if !cursor.goto_parent() {
-                return Some(found);
+                return swallowed;
             }
         }
     }
+}
+
+/// Whether the character at `at` is in a string, a comment or the body of a
+/// here-document of the tree `root`, where the text is not shell syntax.
+fn in_quoted_text(root: Node<'_>, at: usize) -> bool {
+    let mut cursor = root.walk();
+    loop {
+        let n = cursor.node();
+        if n.start_byte() > at {
+            return false;
+        }
+        if matches!(
+            n.kind(),
+            "string"
+                | "raw_string"
+                | "ansi_c_string"
+                | "translated_string"
+                | "comment"
+                | "heredoc_body"
+        ) {
+            return true;
+        }
+        if cursor.goto_first_child_for_byte(at).is_none() {
+            return false;
+        }
+    }
+}
+
+/// `s` with a space put in at each place of `spaces` and a `;` at each place
+/// of `breaks`, both in order, and where each added character is in the
+/// result, in order.
+fn with_added(s: &str, spaces: &[usize], breaks: &[usize]) -> (String, Vec<usize>) {
+    let mut text = String::with_capacity(s.len() + spaces.len() + breaks.len());
+    let mut added = Vec::with_capacity(spaces.len() + breaks.len());
+    let (mut space, mut brk, mut from) = (0, 0, 0);
+    loop {
+        let (at, c) = match (spaces.get(space), breaks.get(brk)) {
+            (Some(&at), Some(&other)) if at <= other => {
+                space += 1;
+                (at, ' ')
+            }
+            (_, Some(&at)) => {
+                brk += 1;
+                (at, ';')
+            }
+            (Some(&at), None) => {
+                space += 1;
+                (at, ' ')
+            }
+            (None, None) => break,
+        };
+        text.push_str(&s[from..at]);
+        added.push(text.len());
+        text.push(c);
+        from = at;
+    }
+    text.push_str(&s[from..]);
+    (text, added)
 }
 
 /// Whether the last here-document in the tree has no closing line, so that
@@ -774,13 +1190,17 @@ struct Parsed {
     tree: tree_sitter::Tree,
     /// The text the tree was parsed from, when it is not the text as given.
     text: Option<String>,
-    /// Where each added `;` is in `text`, in order.
+    /// Where each added `;` or space is in `text`, in order.
     inserted: Vec<usize>,
     /// The first line that the grammar joined to the next, counted from one.
     joined: Option<usize>,
     /// How long the text as given is. The parsed text can end in a line
     /// break that it lacks.
     len: usize,
+    /// What follows a `;` or a `&` after a pipe on the line where a
+    /// here-document starts, with its place in the text as given, in order.
+    /// It is the next command. The tree holds spaces in its place.
+    apart: Vec<(usize, String)>,
 }
 
 impl Parsed {
@@ -811,6 +1231,7 @@ fn parse(s: &str, deadline: Instant) -> Option<Parsed> {
         inserted: Vec::new(),
         joined: None,
         len: s.len(),
+        apart: Vec::new(),
     };
     // A here-document with no closing line runs to the end of the text. The
     // grammar reads its body when the text ends in a line break. Without
@@ -829,41 +1250,139 @@ fn parse(s: &str, deadline: Instant) -> Option<Parsed> {
         }
     }
     let s = respelled.as_deref().unwrap_or(s);
-    // The same text with spaces in place of what the grammar does not read
-    // on the line where a here-document starts: a `0` in front of the `<<`,
-    // and a redirect of standard error in front of a `|`. It is as long as
-    // the text was, so every place in it is the same place there. A
-    // here-document that the grammar misread hides the ones after it, so a
-    // later pass finds those. What the last pass leaves is read as the
+    // The same text, respelled where the grammar does not read the line
+    // where a here-document starts: see `here_repairs`. `respelled` is as
+    // long as the text was, so every place in it is the same place there,
+    // and `spaces` holds the places in it where the parsed text has a space
+    // more. A repair can show what the grammar did not read before, so a
+    // later pass finds that. What the last pass leaves is read as the
     // grammar reads it.
     let mut respelled = None::<String>;
-    if s.contains("<<") && (s.contains("0<<") || s.contains("2>")) {
-        for _ in 0..LINE_REPAIRS {
-            let text = respelled.as_deref().unwrap_or(s);
-            let root = parsed.tree.root_node();
-            let mut blanks: Vec<_> = zero_descriptors(root, text)
-                .into_iter()
-                .map(|at| at..at + 1)
-                .collect();
-            if root.has_error() && text.contains("2>") {
-                // Past the deadline, the walk of the layer records partial
-                // coverage.
-                blanks.extend(hidden_pipes(root, text, deadline).unwrap_or_default());
-            }
-            if blanks.is_empty() {
+    let mut spaces = Vec::<usize>::new();
+    if s.contains("<<") {
+        // The grammar gives up on a text after some seventy errors, and takes
+        // the rest of it for one. So a pass repairs that many of the lines
+        // that only the tree shows, and a text with more of them takes more
+        // passes: `LINE_REPAIRS` of them, and more while they have parsed
+        // less than `REPAIR_BUDGET` bytes.
+        let (mut passes, mut budget) = (0, REPAIR_BUDGET);
+        while (passes < LINE_REPAIRS || budget > 0) && Instant::now() <= deadline {
+            let base = respelled.as_deref().unwrap_or(s);
+            let text = parsed.text.as_deref().unwrap_or(base);
+            passes += 1;
+            budget = budget.saturating_sub(text.len().max(1));
+            let found = here_repairs(parsed.tree.root_node(), text, deadline);
+            if found.is_empty() {
                 break;
             }
-            let mut bytes = text.as_bytes().to_vec();
-            for blank in blanks {
-                bytes[blank].fill(b' ');
+            let mut bytes = base.as_bytes().to_vec();
+            // The line after the `;` or the `&` at `from`, which is one byte.
+            let line_after = |from: usize, to: usize| {
+                let line = base.get(from + 1..to).map(str::trim);
+                line.filter(|line| !line.is_empty())
+                    .map(|line| (from, line.to_owned()))
+            };
+            for tail in &found.tails {
+                let (from, to) = (parsed.place(tail.start), parsed.place(tail.end));
+                parsed.apart.extend(line_after(from, to));
+                bytes[from..to].fill(b' ');
             }
-            let text = String::from_utf8(bytes).ok()?;
+            // Those that only the text shows: where the delimiter is, and
+            // the tail.
+            let mut tentative = Vec::new();
+            for (word, tail) in &found.tentative {
+                let (from, to) = (parsed.place(tail.start), parsed.place(tail.end));
+                if bytes[from] != b' ' {
+                    bytes[from..to].fill(b' ');
+                    tentative.push((parsed.place(*word), from, to));
+                }
+            }
+            for blank in &found.blanks {
+                bytes[parsed.place(blank.start)..parsed.place(blank.end)].fill(b' ');
+            }
+            spaces.extend(found.spaces.iter().map(|&at| parsed.place(at)));
+            for &(from, middle, to) in &found.swaps {
+                let (from, middle, to) =
+                    (parsed.place(from), parsed.place(middle), parsed.place(to));
+                bytes[from..to].rotate_left(middle - from);
+                // A space stays behind the character that it follows.
+                for space in &mut spaces {
+                    if *space > from && *space <= to {
+                        *space = if *space <= middle {
+                            *space + (to - middle)
+                        } else {
+                            *space - (middle - from)
+                        };
+                    }
+                }
+                // The redirect now ends where the `<<` starts. A number at
+                // its end would name the descriptor of the here-document,
+                // as in `2>&1<<EOF`.
+                let start = from + (to - middle);
+                if start > from && !bytes[start - 1].is_ascii_whitespace() {
+                    spaces.push(start);
+                }
+            }
+            spaces.sort_unstable();
+            spaces.dedup();
+            let guessed: Vec<_> = found.guessed.iter().map(|&at| parsed.place(at)).collect();
+            let unsure: Vec<_> = found.unsure.iter().map(|&at| parsed.place(at)).collect();
+            let mut next = String::from_utf8(bytes).ok()?;
+            let (mut text, mut inserted) = with_added(&next, &spaces, &[]);
             parsed.tree = tree_of(&text)?;
-            respelled = Some(text);
+            // What was told from the text alone is a repair only where the
+            // grammar now reads shell syntax. A `0` is put back in a string,
+            // a comment, the body of a here-document and arithmetic, a
+            // space is taken out of the first three, and a tail is put back
+            // where the grammar reads no here-document in front of it.
+            let root = parsed.tree.root_node();
+            let mut undone = false;
+            for at in guessed {
+                let now = at + spaces.partition_point(|&space| space <= at);
+                let reads = root
+                    .descendant_for_byte_range(now + 1, now + 3)
+                    .is_some_and(|n| {
+                        matches!(n.kind(), "<<" | "<<-")
+                            && n.parent().is_none_or(|p| p.kind() != "binary_expression")
+                    });
+                if !reads {
+                    next.replace_range(at..at + 1, "0");
+                    undone = true;
+                }
+            }
+            for (word, from, to) in tentative {
+                let now = word + spaces.partition_point(|&space| space <= word);
+                let reads = root
+                    .descendant_for_byte_range(now, now + 1)
+                    .is_some_and(|n| n.kind() == "heredoc_start" && n.start_byte() == now);
+                if reads {
+                    parsed.apart.extend(line_after(from, to));
+                } else {
+                    next.replace_range(from..to, &base[from..to]);
+                    undone = true;
+                }
+            }
+            let mut dropped = Vec::new();
+            for at in unsure {
+                // The character in front of the space, in the parsed text.
+                let now = at + spaces.partition_point(|&space| space < at);
+                if now > 0 && in_quoted_text(root, now - 1) {
+                    dropped.push(at);
+                }
+            }
+            if !dropped.is_empty() {
+                spaces.retain(|space| dropped.binary_search(space).is_err());
+                undone = true;
+            }
+            if undone {
+                (text, inserted) = with_added(&next, &spaces, &[]);
+                parsed.tree = tree_of(&text)?;
+            }
+            parsed.inserted = inserted;
+            parsed.text = Some(text);
+            respelled = Some(next);
         }
-        if respelled.is_some() {
-            parsed.text.clone_from(&respelled);
-        }
+        parsed.apart.sort_unstable();
     }
     let s = respelled.as_deref().unwrap_or(s);
     if !s.contains('\n') {
@@ -891,16 +1410,8 @@ fn parse(s: &str, deadline: Instant) -> Option<Parsed> {
         if pass == LINE_REPAIRS || breaks.len() == known {
             break;
         }
-        let mut repaired = String::with_capacity(s.len() + breaks.len());
-        parsed.inserted.clear();
-        let mut from = 0;
-        for &at in &breaks {
-            repaired.push_str(&s[from..at]);
-            parsed.inserted.push(repaired.len());
-            repaired.push(';');
-            from = at;
-        }
-        repaired.push_str(&s[from..]);
+        let (repaired, inserted) = with_added(s, &spaces, &breaks);
+        parsed.inserted = inserted;
         parsed.tree = tree_of(&repaired)?;
         parsed.text = Some(repaired);
     }
@@ -3968,6 +4479,42 @@ impl Scan {
         }
         if s.contains(ESCAPED_RETURN) {
             self.lines_after_escaped_returns(&parsed, given, depth, origin);
+        }
+        self.commands_after_piped_starts(&parsed, given, depth, origin);
+    }
+
+    /// Read what follows a `;` or a `&` after a pipe on the line where a
+    /// here-document starts as a line of its own: `Parsed::apart`. The shell
+    /// reads it as the next command.
+    fn commands_after_piped_starts(
+        &mut self,
+        parsed: &Parsed,
+        given: &str,
+        depth: usize,
+        origin: Option<usize>,
+    ) {
+        // The row of `counted`, a place in `given`.
+        let (mut row, mut counted) = (1, 0);
+        for (place, line) in &parsed.apart {
+            let place = (*place).min(given.len());
+            row += given[counted..place].matches('\n').count();
+            counted = place;
+            let at = origin.unwrap_or(row);
+            if Instant::now() > self.deadline {
+                self.unread(at);
+                return;
+            }
+            self.report.evidence.position.row = row;
+            if depth == 0 {
+                let end = (place + 1 + line.len()).min(given.len());
+                self.report.evidence.position.span = Some((place, end));
+            }
+            self.line_apart(
+                at,
+                "Command after the start of a here-document",
+                line,
+                depth,
+            );
         }
     }
 
