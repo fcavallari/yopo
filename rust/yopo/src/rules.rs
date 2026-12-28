@@ -1112,9 +1112,20 @@ fn substitutes(code: &str) -> bool {
     code.contains('`') || ["$(", "<(", ">("].iter().any(|mark| code.contains(mark))
 }
 
+/// Whether the text holds an expansion that changes the value of what it
+/// names, as `${f%.pub}` does, and so can turn one name into another.
+fn rewrites(code: &str) -> bool {
+    code.match_indices("${").any(|(at, mark)| {
+        let rest = &code[at + mark.len()..];
+        rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .is_none_or(|end| !rest[end..].starts_with('}'))
+    })
+}
+
 /// Whether the code of a shell is one command and nothing else, with or
-/// without redirects: no other command there can send more, or change what a
-/// name stands for.
+/// without redirects, and reads no parameter: no other command there can send
+/// more, and no other word of this one can take the name from where `xargs`
+/// put it and change it.
 pub(crate) fn is_one_command(root: Node<'_>, code: &str) -> bool {
     let only = root
         .named_child(0)
@@ -1123,7 +1134,9 @@ pub(crate) fn is_one_command(root: Node<'_>, code: &str) -> bool {
         "redirected_statement" => only.child_by_field_name("body"),
         _ => Some(only),
     });
-    command.is_some_and(|command| command.kind() == "command") && !substitutes(code)
+    command.is_some_and(|command| command.kind() == "command")
+        && !code.contains('$')
+        && !substitutes(code)
 }
 
 /// Whether the path is the variable `name` and nothing else, as `$f` and
@@ -1478,11 +1491,13 @@ impl Feeds {
             names
         };
         // A substitution in the body can send more than the upload that the
-        // variable stands in.
+        // variable stands in, and an expansion can change the name it holds.
+        let runs_more = |body: Node<'_>| {
+            let body = &s[body.byte_range()];
+            substitutes(body) || rewrites(body)
+        };
         let names = match looped.child_by_field_name("body") {
-            Some(body) if names == Names::Public && substitutes(&s[body.byte_range()]) => {
-                Names::Keys
-            }
+            Some(body) if names == Names::Public && runs_more(body) => Names::Keys,
             _ => names,
         };
         self.loops.insert(looped.id(), names);
