@@ -469,6 +469,11 @@ fn leaves_output(n: Node<'_>, s: &str) -> bool {
 /// The command that a pipeline stage runs: the one whose output goes to the
 /// next stage.
 fn stage_command<'t>(stage: Node<'t>, s: &str) -> Option<Stage<'t>> {
+    stage_node(stage).and_then(|command| unwrapped_stage(command, s))
+}
+
+/// The command that the pipeline stage `stage` runs, if it is one.
+fn stage_node(stage: Node<'_>) -> Option<Node<'_>> {
     let mut command = stage;
     // A redirect wraps the command it belongs to. In `a | b 2>/dev/null | c`
     // the grammar wraps it around `a | b`, and `b` is the stage before `c`.
@@ -479,9 +484,64 @@ fn stage_command<'t>(stage: Node<'t>, s: &str) -> Option<Stage<'t>> {
             command = last_stage(command)?;
         }
     }
-    Some(command)
-        .filter(|p| p.kind() == "command")
-        .and_then(|command| unwrapped_stage(command, s))
+    Some(command).filter(|p| p.kind() == "command")
+}
+
+/// Whether a stage prints what it reads, as it is or in another form: it
+/// passes it on, puts it in order, takes a part of it, encodes it or
+/// compresses it. What a store holds is then still what leaves it, as in `cat
+/// ~/.ssh/id_rsa | base64 | curl -d @- …`. Which options it is given is not
+/// asked, nor whether it reads a file of its own in place of the pipe.
+fn relays(stage: &Stage<'_>) -> bool {
+    !stage.reads_pipe
+        && matches!(
+            stage.name.as_str(),
+            "cat"
+                | "tee"
+                | "sort"
+                | "uniq"
+                | "head"
+                | "tail"
+                | "tac"
+                | "rev"
+                | "tr"
+                | "grep"
+                | "egrep"
+                | "fgrep"
+                | "base64"
+                | "base32"
+                | "xxd"
+                | "od"
+                | "hexdump"
+                | "openssl"
+                | "uuencode"
+                | "gzip"
+                | "bzip2"
+                | "xz"
+                | "zstd"
+                | "lz4"
+                | "compress"
+        )
+}
+
+/// Whether the command `command`, which `stage` describes, reads a store: as
+/// `reads_store` says, or as a command that prints what it reads and is given
+/// a file of a store, among its words (`base64 ~/.ssh/id_rsa`) or as its
+/// standard input (`cat < ~/.ssh/id_rsa`). `tee` writes the files it names,
+/// and the words of `tr` are no files.
+fn command_reads_store(command: Node<'_>, stage: &Stage<'_>, s: &str) -> bool {
+    if reads_store(&stage.name, &stage.words, s) {
+        return true;
+    }
+    if !relays(stage) {
+        return false;
+    }
+    let store = |word: &Node<'_>| {
+        let path = path_text(&s[word.byte_range()]);
+        path.starts_with(['/', '~', '.', '$']) && store_file(&path)
+    };
+    (!matches!(stage.name.as_str(), "tee" | "tr") && stage.words.iter().any(store))
+        || super::input_files(command, s).iter().any(store)
 }
 
 /// The statements of the command substitutions among the parts of `word`,
@@ -550,7 +610,7 @@ fn any_prints_store(mut nodes: Vec<Node<'_>>, s: &str, deadline: Instant) -> boo
                 let Some(stage) = unwrapped_stage(n, s) else {
                     continue;
                 };
-                if reads_store(&stage.name, &stage.words, s) {
+                if command_reads_store(n, &stage, s) {
                     return true;
                 }
                 if matches!(stage.name.as_str(), "echo" | "printf") {
@@ -578,8 +638,19 @@ fn any_prints_store(mut nodes: Vec<Node<'_>>, s: &str, deadline: Instant) -> boo
                 }
             }
             "command_substitution" | "process_substitution" => (),
-            // The last stage prints what the pipeline prints.
-            "pipeline" => nodes.extend(last_stage(n)),
+            // The last stage prints what the pipeline prints, and so does
+            // the stage before one that prints what it reads.
+            "pipeline" => {
+                let stages: Vec<_> = super::children(n)
+                    .filter(|stage| stage.kind() != "comment")
+                    .collect();
+                for stage in stages.into_iter().rev() {
+                    nodes.push(stage);
+                    if !stage_command(stage, s).is_some_and(|stage| relays(&stage)) {
+                        break;
+                    }
+                }
+            }
             // Around a command, a group, or a pipeline, whose last stage it
             // then belongs to. Which stream the redirect names is not asked.
             "redirected_statement" => nodes.extend(n.child_by_field_name("body")),
@@ -785,12 +856,42 @@ fn names_store(name: &str, words: &[Node<'_>], s: &str) -> bool {
 /// `xargs` it takes them as arguments and prints what the files hold. Which
 /// options it is given is not asked, nor whether it reads a file of its own
 /// in place of the pipe.
-fn passes_lines(stage: &Stage<'_>) -> bool {
-    !stage.reads_pipe
-        && matches!(
-            stage.name.as_str(),
-            "sort" | "uniq" | "grep" | "egrep" | "fgrep" | "head" | "tail" | "tee"
-        )
+///
+/// `awk` and `tr` can change a name, so they count only where their words
+/// leave each line as it is: `awk '{print}'` or `awk '{print $0}'`, and `tr`
+/// that turns line breaks into the separator of `xargs -0`.
+fn passes_lines(stage: &Stage<'_>, s: &str) -> bool {
+    if stage.reads_pipe {
+        return false;
+    }
+    let words = || {
+        stage
+            .words
+            .iter()
+            .map(|word| &s[word.byte_range()])
+            .map(|word| literal(word).unwrap_or(word))
+    };
+    match stage.name.as_str() {
+        "sort" | "uniq" | "grep" | "egrep" | "fgrep" | "head" | "tail" | "tee" | "cat" | "tac"
+        | "shuf" => true,
+        "awk" => words().eq(["{print}"]) || words().eq(["{print $0}"]),
+        "tr" => words().eq(["\\n", "\\0"]),
+        _ => false,
+    }
+}
+
+/// The `while` loop that is all that the group `group` holds, in braces or
+/// in parentheses, with or without a redirect around the loop.
+fn only_loop(group: Node<'_>) -> Option<Node<'_>> {
+    if !matches!(group.kind(), "compound_statement" | "subshell") || group.named_child_count() != 1
+    {
+        return None;
+    }
+    let mut inner = group.named_child(0)?;
+    if inner.kind() == "redirected_statement" {
+        inner = inner.child_by_field_name("body")?;
+    }
+    (inner.kind() == "while_statement").then_some(inner)
 }
 
 /// Whether a command reads a credential, browser or wallet store, or the
@@ -1048,7 +1149,18 @@ impl Feeds {
                     }
                 }
             }
-            self.names(looped, s, deadline)? || self.print_names(printed, s, deadline)?
+            // The names that are piped into a group reach the loop that is
+            // all the group holds.
+            let group = around
+                .unwrap_or(looped)
+                .parent()
+                .filter(|group| only_loop(*group).is_some_and(|only| only.id() == looped.id()));
+            self.names(looped, s, deadline)?
+                || match group {
+                    Some(group) => self.names(group, s, deadline)?,
+                    None => false,
+                }
+                || self.print_names(printed, s, deadline)?
         };
         self.loops.insert(looped.id(), names);
         Some(names)
@@ -1134,7 +1246,8 @@ impl Feeds {
                     None => names,
                 };
                 names = command.is_some_and(|stage| {
-                    names_store(&stage.name, &stage.words, s) || (carried && passes_lines(&stage))
+                    names_store(&stage.name, &stage.words, s)
+                        || (carried && passes_lines(&stage, s))
                 });
             }
             self.leaves.insert(pipeline.id(), names);
@@ -1165,6 +1278,9 @@ impl Feeds {
             // it is fed. Asked only where the stage before only passes lines
             // on, so that every other pipeline costs what it did.
             let mut carried = false;
+            // Whether the stage before is fed what a store holds and prints
+            // what it is fed.
+            let mut relayed = false;
             for child in pipeline.named_children(&mut cursor) {
                 if Instant::now() > deadline {
                     return None;
@@ -1181,19 +1297,23 @@ impl Feeds {
                 let sends = command
                     .as_ref()
                     .is_some_and(|stage| matches!(stage.name.as_str(), "curl" | "wget"));
+                let mut fed = false;
                 if let Some((before, stage)) = &previous {
-                    let prints = match stage {
-                        // What `echo` and `printf` print can come from a
-                        // substitution among their words.
-                        Some(stage) => {
-                            reads_store(&stage.name, &stage.words, s)
-                                || (sends
+                    let prints = relayed
+                        || match stage {
+                            // What `echo` and `printf` print can come from a
+                            // substitution among their words.
+                            Some(stage) => {
+                                stage_node(*before).map_or_else(
+                                    || reads_store(&stage.name, &stage.words, s),
+                                    |command| command_reads_store(command, stage, s),
+                                ) || (sends
                                     && matches!(stage.name.as_str(), "echo" | "printf")
                                     && prints_store(*before, s, deadline))
-                        }
-                        // A group, an `if`, a loop or a `case`.
-                        None => sends && prints_store(*before, s, deadline),
-                    };
+                            }
+                            // A group, an `if`, a loop or a `case`.
+                            None => sends && prints_store(*before, s, deadline),
+                        };
                     if prints {
                         let stages = if reads {
                             &mut self.fed
@@ -1202,12 +1322,15 @@ impl Feeds {
                         };
                         stages.insert(child.id());
                     }
+                    fed = prints && reads;
                 }
+                relayed = fed && command.as_ref().is_some_and(relays);
                 // A stage that only passes lines on hands the names it is fed
                 // to the stage after it.
-                let passes = command.as_ref().is_some_and(passes_lines);
-                // A loop can read the names that it is fed, one by one.
-                let loops = child.kind() == "while_statement";
+                let passes = command.as_ref().is_some_and(|stage| passes_lines(stage, s));
+                // A loop can read the names that it is fed, one by one, and so
+                // can a loop that is all that a group holds.
+                let loops = child.kind() == "while_statement" || only_loop(child).is_some();
                 let mut names = false;
                 if let Some((before, Some(stage))) = previous {
                     if !reads || passes || loops {
@@ -1215,7 +1338,7 @@ impl Feeds {
                         // A redirect on the stage before wraps the stages
                         // that feed it.
                         if !names
-                            && passes_lines(&stage)
+                            && passes_lines(&stage, s)
                             && let Some(inner) = wrapped_pipeline(before)
                         {
                             names = self.names_leave(inner, s, deadline)?;
