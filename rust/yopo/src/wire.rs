@@ -84,6 +84,7 @@ const LAYERS: &[&str] = &[
     "Shell text in inline code",
     "Line after an escaped line ending",
     "Command after the start of a here-document",
+    "Command run by find",
 ];
 const INDICATORS: &[&str] = &["Host", "URL", "Possible SHA-256", "Path"];
 const HEADINGS: &[&str] = &[

@@ -18,7 +18,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use explain::{command_name, normalized_name};
 use rules::{Named, Upload};
 use sinks::{Lang, Sink, Stdin, Target};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 const FINDING_LIMIT: usize = 64;
@@ -317,6 +317,7 @@ pub(crate) fn analyze_local(input: &str, input_kind: Input) -> Report {
         shadowed: false,
         own_shell: true,
         unread: false,
+        runs: VecDeque::new(),
     };
     scan.report.evidence.position.row = 1;
     if matches!(input_kind, Input::AppleScript) {
@@ -324,6 +325,7 @@ pub(crate) fn analyze_local(input: &str, input_kind: Input) -> Report {
     } else {
         scan.layer(input, 0, None);
     }
+    scan.runs_of_find();
     scan.report
         .findings
         .sort_by_key(|f| std::cmp::Reverse((f.level, f.id != "partial")));
@@ -353,6 +355,18 @@ struct Scan {
     /// depth, a limit or the deadline, or not parsed. Text that was read and is
     /// unclear does not set this.
     unread: bool,
+    /// The commands that `find` runs, to read once the text around them is
+    /// read. They then take no layer, size or time from it.
+    runs: VecDeque<FindRun>,
+}
+
+/// A command that `find` runs, as a line of shell code, with the line, the
+/// position and the depth of the `find`.
+struct FindRun {
+    code: String,
+    line: usize,
+    position: report::Position,
+    depth: usize,
 }
 
 #[derive(Default)]
@@ -800,7 +814,13 @@ fn literal(s: &str) -> Option<&str> {
     (!value.contains(['$', '\\', '\u{60}', '"', '\'', '*', '?', '[', '{', '}'])).then_some(value)
 }
 fn shell(name: &str) -> bool {
-    matches!(name, "sh" | "bash" | "zsh" | "dash" | "ksh")
+    matches!(name, "sh" | "bash" | "zsh" | "dash" | "ksh") || other_grammar(name)
+}
+/// Shells whose grammar is not the one that Yopo reads. They are linked as
+/// the others are, and their text is read as shell text, but what is read of
+/// it is a part: a word may mean something else to them.
+fn other_grammar(name: &str) -> bool {
+    matches!(name, "csh" | "tcsh" | "fish")
 }
 /// Commands that run the command named after them.
 fn wrapper(name: &str) -> bool {
@@ -868,38 +888,7 @@ fn wrapper_setting(wrapper: &str, word: &str) -> usize {
             _ => 0,
         };
     }
-    // Short options that take a value, and the long forms that take one as a
-    // separate word. Short options can be bundled (`-Eu root`); a value can
-    // also be attached (`-uroot`), which is then a single word.
-    let (short, long): (&str, &[&str]) = match wrapper {
-        "sudo" => (
-            "ughpCDRTUrt",
-            &[
-                "--user",
-                "--group",
-                "--host",
-                "--prompt",
-                "--close-from",
-                "--chdir",
-                "--chroot",
-                "--command-timeout",
-                "--other-user",
-                "--role",
-                "--type",
-            ],
-        ),
-        "env" => ("uCP", &["--unset", "--chdir"]),
-        "exec" => ("a", &[]),
-        "timeout" => ("ks", &["--kill-after", "--signal"]),
-        "time" => ("o", &[]),
-        "nice" => ("n", &[]),
-        "caffeinate" => ("tw", &[]),
-        "xargs" => ("EIJLnPRSs", &[]),
-        "stdbuf" => ("eio", &["--error", "--input", "--output"]),
-        "script" => ("tT", &[]),
-        "doas" => ("aCu", &[]),
-        _ => ("", &[]),
-    };
+    let (short, long) = valued_options(wrapper);
     let valued = match word.strip_prefix('-') {
         Some(_) if word.starts_with("--") => long.contains(&word),
         Some(cluster) => {
@@ -1005,6 +994,187 @@ fn here_operator<'t>(n: Node<'t>, s: &str) -> Option<Node<'t>> {
     }
     None
 }
+/// The short options of a wrapper that take a value, and the long forms that
+/// take one as a separate word. Short options can be bundled (`-Eu root`); a
+/// value can also be attached (`-uroot`), which is then a single word.
+fn valued_options(wrapper: &str) -> (&'static str, &'static [&'static str]) {
+    match wrapper {
+        "sudo" => (
+            "ughpCDRTUrt",
+            &[
+                "--user",
+                "--group",
+                "--host",
+                "--prompt",
+                "--close-from",
+                "--chdir",
+                "--chroot",
+                "--command-timeout",
+                "--other-user",
+                "--role",
+                "--type",
+            ],
+        ),
+        "env" => ("uCP", &["--unset", "--chdir"]),
+        "exec" => ("a", &[]),
+        "timeout" => ("ks", &["--kill-after", "--signal"]),
+        "time" => ("o", &[]),
+        "nice" => ("n", &[]),
+        "caffeinate" => ("tw", &[]),
+        "xargs" => ("EIJLnPRSs", &[]),
+        "stdbuf" => ("eio", &["--error", "--input", "--output"]),
+        "script" => ("tT", &[]),
+        "doas" => ("aCu", &[]),
+        _ => ("", &[]),
+    }
+}
+/// Whether `word` is an option that makes a wrapper start a shell where no
+/// command is written after it: `-s` or `-i` of `sudo`, alone or in a cluster
+/// such as `-Es`, their long forms, and `-s` of `doas`. That shell reads its
+/// program from standard input.
+fn starts_shell(wrapper: &str, word: &str) -> bool {
+    let letters = match wrapper {
+        "sudo" if matches!(word, "--shell" | "--login") => return true,
+        "sudo" => "si",
+        "doas" => "s",
+        _ => return false,
+    };
+    let (valued, _) = valued_options(wrapper);
+    // The letters after one that takes a value are that value.
+    !word.starts_with("--")
+        && word.strip_prefix('-').is_some_and(|cluster| {
+            cluster
+                .chars()
+                .take_while(|c| !valued.contains(*c))
+                .any(|c| letters.contains(c))
+        })
+}
+/// The words that `env` makes of the string of `-S`, where `word` is that
+/// option as it is written: alone or last in a cluster, with the string as
+/// the `next` word, or with the string attached, as in `-S'ls -l'`. `env`
+/// reads those words as its own: options, assignments, then the command.
+/// Each is returned as it is written in the string, with its quotes, so it
+/// reads as a word of the shell does. The second value says that the string
+/// was the next word.
+///
+/// The string is followed only where it is plain or in one pair of quotes and
+/// holds nothing that `env` or the shell replaces: no backslash, `$`,
+/// backquote, `#` or line break. `None` is the answer otherwise, and where
+/// `word` is not that option.
+fn split_string<'a>(word: &'a str, next: Option<&'a str>) -> Option<(Vec<&'a str>, bool)> {
+    // The option with nothing attached, also in quotes.
+    let alone = |option: &str| {
+        option == "--split-string"
+            || option
+                .strip_prefix('-')
+                .and_then(|cluster| cluster.strip_suffix('S'))
+                .is_some_and(|before| before.chars().all(|c| "i0v".contains(c)))
+    };
+    let (string, separate) = if alone(&folded(word)) {
+        (next?, true)
+    } else if let Some(attached) = word.strip_prefix("--split-string=") {
+        (attached, false)
+    } else {
+        let cluster = word.strip_prefix('-')?;
+        let (before, attached) = cluster.split_once('S')?;
+        if !before.chars().all(|c| "i0v".contains(c)) {
+            return None;
+        }
+        (attached, false)
+    };
+    // What the shell hands to `env`: the text between one pair of quotes, or
+    // a plain word.
+    let inner = |quote: char| {
+        string
+            .strip_prefix(quote)
+            .and_then(|rest| rest.strip_suffix(quote))
+            .filter(|inner| !inner.contains(quote))
+    };
+    let content = inner('\'')
+        .or_else(|| inner('"'))
+        .or_else(|| literal(string).filter(|plain| *plain == string))?;
+    if content.contains(['\\', '$', '\u{60}', '#', '\n', '\r']) {
+        return None;
+    }
+    let mut pieces = Vec::new();
+    let (mut start, mut quote) = (None, None);
+    for (at, c) in content.char_indices() {
+        match quote {
+            Some(open) if c == open => quote = None,
+            Some(_) => (),
+            None if matches!(c, ' ' | '\t') => {
+                if let Some(from) = start.take() {
+                    pieces.push(&content[from..at]);
+                }
+            }
+            None => {
+                start.get_or_insert(at);
+                if matches!(c, '\'' | '"') {
+                    quote = Some(c);
+                }
+            }
+        }
+    }
+    // A quote that is left open is an error to `env`.
+    if quote.is_some() {
+        return None;
+    }
+    if let Some(from) = start {
+        pieces.push(&content[from..]);
+    }
+    Some((pieces, separate))
+}
+/// The command that `env` runs for the string of `-S`, as a line of shell
+/// code: `env`, the words it makes of the string, and `after`, the words
+/// written after the string. A character that the shell would read in its own
+/// way is put in quotes, because `env` hands it on as it stands.
+fn split_line(pieces: &[&str], after: impl Iterator<Item = String>) -> Option<String> {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_-./=:,@%+".contains(c);
+    let mut line = "env".to_owned();
+    for piece in pieces {
+        line.push(' ');
+        if !piece.contains(['\'', '"']) {
+            let quote = if piece.chars().all(plain) { "" } else { "'" };
+            line.extend([quote, piece, quote]);
+            continue;
+        }
+        let mut quote = None;
+        for c in piece.chars() {
+            match quote {
+                Some(open) if c == open => quote = None,
+                Some(_) => (),
+                None if matches!(c, '\'' | '"') => quote = Some(c),
+                None if plain(c) => (),
+                None => return None,
+            }
+        }
+        line.push_str(piece);
+    }
+    for word in after {
+        line.push(' ');
+        line.push_str(&word);
+    }
+    Some(line)
+}
+/// Whether `word` is an option that makes `script` play a recorded session
+/// back: `-p`, or `-T`, which implies it. It then starts no shell.
+fn plays_back(wrapper: &str, word: &str) -> bool {
+    wrapper == "script"
+        && !word.starts_with("--")
+        && word.strip_prefix('-').is_some_and(|cluster| {
+            // The letters after `-t` are its value.
+            cluster
+                .chars()
+                .take_while(|c| *c != 't')
+                .any(|c| matches!(c, 'p' | 'T'))
+        })
+}
+/// Whether `word` is the descriptor of the redirect that follows it, which
+/// the grammar reads as a word: the `0` of `0<`. It is not a word of the
+/// command.
+fn descriptor(word: &Node<'_>, s: &str) -> bool {
+    word.kind() == "number" && s[word.end_byte()..].starts_with(['<', '>'])
+}
 /// The words that the grammar hangs on the redirect `n` and that the shell
 /// hands to the command: `dump-keychain` in `security 2>/dev/null dump-keychain`.
 /// A redirect has one target, which is not among them. Nor are the words
@@ -1034,9 +1204,7 @@ fn hung<'t>(n: Node<'t>, s: &str) -> Vec<Node<'t>> {
                 .collect();
             // The grammar reads the descriptor number of the redirect that
             // follows as a word here: the `0` in `>& /dev/tcp/… 0>&1`.
-            if words.last().is_some_and(|word| {
-                word.kind() == "number" && s[word.end_byte()..].starts_with(['<', '>'])
-            }) {
+            if words.last().is_some_and(|word| descriptor(word, s)) {
                 words.pop();
             }
             words
@@ -1495,10 +1663,11 @@ fn runs_parameter(code: &str, filled: &dyn Fn(&str) -> bool, deadline: Instant) 
 /// interpreter.
 fn runs_word(n: Node<'_>, s: &str, holds: &dyn Fn(&Node<'_>) -> bool) -> bool {
     let mut cursor = n.walk();
+    let arguments = n.children_by_field_name("argument", &mut cursor);
     let words: Vec<_> = n
         .child_by_field_name("name")
         .into_iter()
-        .chain(n.children_by_field_name("argument", &mut cursor))
+        .chain(arguments.filter(|word| !descriptor(word, s)))
         .chain(hung_words(n, s))
         .collect();
     let mut at = 0;
@@ -2405,7 +2574,8 @@ fn command_target(
         Behind::Command(stage) => fed_target(&stage, s, true, deadline, copies)
             .0
             .or_else(|| coded_target(&stage, s, deadline, depth)),
-        Behind::Input => Some(Target::Shell),
+        Behind::Input | Behind::Shell(_) => Some(Target::Shell),
+        Behind::Line(line) => read_target(&line, deadline, depth, None),
         Behind::Streams => None,
     }
 }
@@ -2633,7 +2803,7 @@ fn coded_command(
         return Some(Target::Shell);
     }
     let base = basename(&name);
-    if !wrapper(base) && sinks::sink(base).is_none() && !matches!(base, "trap" | "find") {
+    if !wrapper(base) && sinks::sink(base).is_none() && !matches!(base, "trap" | "find" | "su") {
         return None;
     }
     if let Some(found) = command_target(command, s, deadline, depth, copies) {
@@ -2662,12 +2832,27 @@ fn coded_command(
     }
     // The commands that `find` runs read its input.
     if stage.name == "find" {
-        return exec_runs(&stage.words, s).into_iter().find_map(|run| {
-            let run = run_stage(run, s)?;
-            fed_target(&run, s, true, deadline, copies)
-                .0
-                .or_else(|| coded_target(&run, s, deadline, depth))
-        });
+        // One that starts with a wrapper, or with `su`, is read as a line of
+        // code, which finds the shell that `sudo -s` or `env -S` starts.
+        let line = |run: &[Node<'_>]| {
+            let words: Vec<_> = run.iter().map(|word| &s[word.byte_range()]).collect();
+            let first = normalized_name(words.first()?)?;
+            if depth >= 3 || !wrapper(&first) && first != "su" {
+                return None;
+            }
+            read_target(&words.join(" "), deadline, depth, Some(functions))
+        };
+        return exec_runs(&stage.words, |word| &s[word.byte_range()])
+            .into_iter()
+            .find_map(|run| {
+                run_stage(run, s)
+                    .and_then(|run| {
+                        fed_target(&run, s, true, deadline, copies)
+                            .0
+                            .or_else(|| coded_target(&run, s, deadline, depth))
+                    })
+                    .or_else(|| line(run))
+            });
     }
     match sinks::sink(&stage.name)? {
         Sink::Eval => {
@@ -2711,8 +2896,9 @@ fn coded_command(
 /// The commands that `find` runs, among its `words`: for each `-exec`,
 /// `-execdir`, `-ok` or `-okdir`, the words up to the `;` or the `+` that
 /// closes it, or to the end where none does. `{}` stands for a file's name.
-pub(crate) fn exec_runs<'a, 't>(words: &'a [Node<'t>], s: &str) -> Vec<&'a [Node<'t>]> {
-    let text = |word: &Node<'_>| command_name(&s[word.byte_range()]);
+/// `written` gives a word as it is written.
+fn exec_runs<W>(words: &[W], written: impl Fn(&W) -> &str) -> Vec<&[W]> {
+    let text = |word: &W| command_name(written(word));
     let mut runs = Vec::new();
     let mut at = 0;
     while at < words.len() {
@@ -2722,7 +2908,7 @@ pub(crate) fn exec_runs<'a, 't>(words: &'a [Node<'t>], s: &str) -> Vec<&'a [Node
         if !opens {
             continue;
         }
-        let closes = |word: &Node<'_>| text(word).is_some_and(|word| word == ";" || word == "+");
+        let closes = |word: &W| text(word).is_some_and(|word| word == ";" || word == "+");
         let end = words[at..]
             .iter()
             .position(closes)
@@ -3172,7 +3358,7 @@ fn unwrapped_stage<'t>(command: Node<'t>, source: &str) -> Option<Stage<'t>> {
 fn staged<'t>(command: Node<'t>, source: &str, any_shell: bool) -> Option<Stage<'t>> {
     match behind_wrappers(command, source, any_shell)? {
         Behind::Command(stage) => Some(stage),
-        Behind::Input | Behind::Streams => None,
+        Behind::Input | Behind::Shell(_) | Behind::Line(_) | Behind::Streams => None,
     }
 }
 /// How a shell takes what the stage before it prints.
@@ -3194,6 +3380,14 @@ enum Behind<'t> {
     /// appends is the command, or its placeholder stands where the command's
     /// name does, as in `xargs -I{} {}`.
     Input,
+    /// No command is written, and the command that is named here starts a
+    /// shell, which reads its program from standard input: `sudo -s`, `sudo
+    /// -i`, `doas -s`, `script` with at most a file, and `su` with at most a
+    /// login.
+    Shell(String),
+    /// The command is in the string of `env -S`. This is the line of shell
+    /// code that does what `env` does with it.
+    Line(String),
     /// No command is written: `exec` stands alone, or behind `builtin`,
     /// `command` or one of zsh's prefixes, and its redirects set the streams
     /// of the commands that follow.
@@ -3202,14 +3396,9 @@ enum Behind<'t> {
 /// As `staged`, and also says when `xargs` runs what it reads as the command.
 fn behind_wrappers<'t>(command: Node<'t>, source: &str, any_shell: bool) -> Option<Behind<'t>> {
     let mut cursor = command.walk();
-    // The grammar reads the `0` of `0<` as an argument. It is the descriptor
-    // of the redirect that follows, not a word of the command.
-    let descriptor = |word: &Node<'_>| {
-        word.kind() == "number" && source[word.end_byte()..].starts_with(['<', '>'])
-    };
     let arguments = command.children_by_field_name("argument", &mut cursor);
     let words: Vec<_> = std::iter::once(command.child_by_field_name("name")?)
-        .chain(arguments.filter(|word| !descriptor(word)))
+        .chain(arguments.filter(|word| !descriptor(word, source)))
         .chain(hung_words(command, source))
         .collect();
     let name = |word: &Node| normalized_name(&source[word.byte_range()]);
@@ -3232,8 +3421,23 @@ fn behind_wrappers<'t>(command: Node<'t>, source: &str, any_shell: bool) -> Opti
             runs: None,
         }
     };
+    // Whether the words after the `su` that is the word `at` are its own
+    // options and at most a login. It then starts the login's shell with no
+    // command. The words after a login go to that shell, and are not read.
+    let logs_in = |at: usize| {
+        let mut login = false;
+        words[at + 1..].iter().all(|word| {
+            match folded(&source[word.byte_range()]).strip_prefix('-') {
+                Some(cluster) => !login && cluster.chars().all(|c| "flm".contains(c)),
+                None => !std::mem::replace(&mut login, true),
+            }
+        })
+    };
     let mut current = name(&words[0])?;
     if !wrapper(&current) {
+        if current == "su" && logs_in(0) {
+            return Some(Behind::Shell(current));
+        }
         return Some(Behind::Command(stage(current, 0)));
     }
     // An option may take a value (`sudo -u root sh`), so which word the wrapper
@@ -3272,6 +3476,9 @@ fn behind_wrappers<'t>(command: Node<'t>, source: &str, any_shell: bool) -> Opti
     let mut placeholder: Option<Placeholder> = None;
     let mut null = false;
     let mut runs = None;
+    // Whether an option of the wrapper starts a shell where no command
+    // follows, and whether one makes `script` play a session back.
+    let (mut starts, mut plays) = (false, false);
     // The words the wrapper takes before the command it runs.
     let mut operands = wrapper_operands(&current);
     let mut at = 1;
@@ -3280,11 +3487,26 @@ fn behind_wrappers<'t>(command: Node<'t>, source: &str, any_shell: bool) -> Opti
         let text = text.as_ref();
         let skipped = wrapper_setting(&current, text);
         if skipped == usize::MAX {
+            // The string of `env -S` holds the command. Where a shell is named
+            // after the option as a word of its own, the line is left to the
+            // looser reading, which takes that shell as the command.
+            let next = words.get(at + 1).map(|next| &source[next.byte_range()]);
+            if current == "env"
+                && !reads_pipe
+                && shell_after(at - 1).is_none()
+                && let Some((pieces, separate)) = split_string(&source[word.byte_range()], next)
+            {
+                let after = words[at + 1 + usize::from(separate)..].iter();
+                let after = after.map(|word| source[word.byte_range()].to_owned());
+                return split_line(&pieces, after).map(Behind::Line);
+            }
             // An option that Yopo does not know. Written last, it leaves what
             // `xargs` appends as the command, or as its value and the command.
             let appended = reads_pipe && current != "xargs" && placeholder.is_none();
             return (appended && at + 1 == words.len()).then_some(Behind::Input);
         }
+        starts |= starts_shell(&current, text);
+        plays |= plays_back(&current, text);
         if current == "xargs" && skipped > 0 {
             let next = words
                 .get(at + 1)
@@ -3310,6 +3532,9 @@ fn behind_wrappers<'t>(command: Node<'t>, source: &str, any_shell: bool) -> Opti
             }
             current = name(word)?;
             if !wrapper(&current) {
+                if current == "su" && !reads_pipe && logs_in(at) {
+                    return Some(Behind::Shell(current));
+                }
                 return Some(Behind::Command(Stage {
                     reads_pipe,
                     placeholder,
@@ -3323,6 +3548,7 @@ fn behind_wrappers<'t>(command: Node<'t>, source: &str, any_shell: bool) -> Opti
             }
             reads_pipe |= current == "xargs";
             operands = wrapper_operands(&current);
+            (starts, plays) = (false, false);
             if loose(&current)
                 && let Some(at) = shell_after(at)
             {
@@ -3341,6 +3567,16 @@ fn behind_wrappers<'t>(command: Node<'t>, source: &str, any_shell: bool) -> Opti
     // nothing, and alone it runs its own `echo`.
     if reads_pipe && current != "xargs" && placeholder.is_none() {
         return Some(Behind::Input);
+    }
+    // The words end at a wrapper that starts a shell with no command. Behind
+    // `xargs`, that shell is given no input to read.
+    let shell = match current.as_str() {
+        "sudo" | "doas" => starts,
+        "script" => !plays,
+        _ => false,
+    };
+    if shell && !reads_pipe {
+        return Some(Behind::Shell(current));
     }
     // `exec` alone, or behind words that leave it the shell's own: `builtin
     // exec` and `command exec` set the shell's streams as `exec` does.
@@ -3686,8 +3922,10 @@ impl Scan {
             shadowed: self.shadowed,
             own_shell: self.own_shell,
             unread: false,
+            runs: VecDeque::new(),
         };
         apart.layer(line, depth + 1, Some(at));
+        apart.runs_of_find();
         if apart.report.findings.iter().all(|f| f.id == "partial") {
             if apart.unread {
                 self.unread(at);
@@ -3739,9 +3977,14 @@ impl Scan {
             return;
         };
         let mut cursor = n.walk();
-        let mut words = std::iter::once(text(cmd))
-            .chain(n.children_by_field_name("argument", &mut cursor).map(text))
-            .chain(hung.iter().map(|word| text(*word)));
+        // The descriptor of a redirect is left out, as the sinks leave it out.
+        let arguments = n
+            .children_by_field_name("argument", &mut cursor)
+            .filter(|word| !descriptor(word, s));
+        let mut words: VecDeque<_> = std::iter::once(text(cmd))
+            .chain(arguments.map(text))
+            .chain(hung.iter().map(|word| text(*word)))
+            .collect();
         let mut resolved = String::new();
         let mut elevated = false;
         let mut nohup = false;
@@ -3752,11 +3995,47 @@ impl Scan {
         let mut xargs = false;
         // Words the wrapper takes before its command, such as a duration.
         let mut operands = 0;
-        for word in words.by_ref() {
+        // How many strings of `env -S` were split.
+        let mut splits = 0;
+        while let Some(word) = words.pop_front() {
             if std::mem::take(&mut value) {
                 continue;
             }
-            let setting = wrapper_setting(basename(&resolved), word);
+            // The wrapper that this word stands behind, if any.
+            let front = basename(&resolved);
+            // `env -S` splits its string into words and reads them as its
+            // own, so they take the place of the option and the string. One
+            // string can hold another. A few are followed, so that a long word
+            // is not split again for each of its letters.
+            if front == "env"
+                && splits < 4
+                && let Some((pieces, separate)) = split_string(word, words.front().copied())
+            {
+                splits += 1;
+                self.report.partial(line);
+                if separate {
+                    words.pop_front();
+                }
+                for piece in pieces.into_iter().rev() {
+                    words.push_front(piece);
+                }
+                continue;
+            }
+            // Behind a wrapper, an option or an assignment keeps its meaning
+            // in quotes or behind a backslash, as in `sudo '-E' rm`. The first
+            // word is a command's name and is read as it is written.
+            let written = if front.is_empty() {
+                std::borrow::Cow::Borrowed(word)
+            } else {
+                folded(word)
+            };
+            // `command -v` says what a name stands for and runs nothing, so
+            // the words after it are names, not a command to read.
+            if only_describes(front, &written) {
+                self.report.partial(line);
+                return;
+            }
+            let setting = wrapper_setting(front, &written);
             if setting > 0 {
                 // A setting can change what the command does.
                 self.report.partial(line);
@@ -3801,7 +4080,7 @@ impl Scan {
             operands = wrapper_operands(name);
         }
         let name = basename(&resolved);
-        let raw: Vec<_> = words.collect();
+        let raw = Vec::from(words);
         let args: Vec<_> = raw.iter().map(|a| literal(a).unwrap_or(a)).collect();
         let args = args.as_slice();
         // The node of each word in `raw`.
@@ -3827,6 +4106,19 @@ impl Scan {
         }
         self.report.evidence.indicators(name, args, line);
         self.command_rules(name, args, line);
+        if name == "find" {
+            let position = self.report.evidence.position;
+            self.runs.extend(
+                exec_runs(&raw, |word| word)
+                    .into_iter()
+                    .map(|words| FindRun {
+                        code: words.join(" "),
+                        line,
+                        position,
+                        depth,
+                    }),
+            );
+        }
         if nohup && backgrounded(n) {
             self.background(line);
         }
@@ -3880,6 +4172,12 @@ impl Scan {
             }
             // What this command prints is run as a command.
             Some(Behind::Input) => destination = Some(("xargs".to_owned(), Target::Shell)),
+            // The shell that the next stage starts runs it as its program.
+            Some(Behind::Shell(name)) => destination = Some((name, Target::Shell)),
+            Some(Behind::Line(line)) => {
+                destination = read_target(&line, self.deadline, 0, None)
+                    .map(|target| ("env".to_owned(), target));
+            }
             Some(Behind::Streams) | None => (),
         }
         // A group, an `if`, a loop or a `case` hands what is piped to it to
@@ -4271,7 +4569,25 @@ impl Scan {
                     self.report.partial(line);
                 }
             }
+            // A shell that is started with no command reads its program from
+            // standard input, as a shell that is named with no script does.
+            // Which shell it is, and what it reads first, is not known.
+            "sudo" | "doas" | "su" | "script"
+                if matches!(behind_wrappers(n, s, false), Some(Behind::Shell(_))) =>
+            {
+                if let Some(prev) = stage_before(n, s, self.deadline) {
+                    let decoded = layer.decoded_stage == Some(prev.id());
+                    self.shell_input(prev, s, (line, depth), decoded, Reader::Program);
+                }
+                self.set_input(n, s, (line, depth), layer.decoded_stage);
+                self.report.partial(line);
+            }
             v if shell(v) => {
+                // The text of `csh`, `tcsh` or `fish` is read with a grammar
+                // that is not theirs.
+                if other_grammar(v) {
+                    self.report.partial(line);
+                }
                 let decoded = |stage: Node<'_>| layer.decoded_stage == Some(stage.id());
                 // Behind `xargs`, the stage before can print what the shell
                 // takes as its code.
@@ -4285,14 +4601,30 @@ impl Scan {
                 let built = handed.is_some_and(|(prev, stage)| {
                     self.shell_input(prev, s, (line, depth), decoded(prev), Reader::Code(&stage))
                 });
+                // The word that holds the code: the first that is not an
+                // option, once `-c` stands among the options, alone or in a
+                // cluster such as `-ec`. Where the options do not read that
+                // way, it is the word after a `-c` written alone, as before.
+                let alone = args.iter().position(|a| *a == "-c");
+                let code = shell_code(args).flatten().or(alone.map(|at| at + 1));
                 if built {
                     // The written code is part of what was read.
                     self.report.partial(line);
-                } else if let Some(i) = args.iter().position(|a| *a == "-c") {
-                    if i != 0 || args.len() != 2 {
+                } else if let Some(code) = code {
+                    // Other options change how the code runs.
+                    if alone != Some(0) || args.len() != 2 {
                         self.report.partial(line);
                     }
-                    match raw.get(i + 1) {
+                    // A pipe into a shell whose `-c` stands in a cluster was
+                    // read as that shell's program before its code was read,
+                    // and still is.
+                    let piped = (alone.is_none() && !xargs)
+                        .then(|| stage_before(n, s, self.deadline))
+                        .flatten();
+                    if let Some(prev) = piped {
+                        self.shell_input(prev, s, (line, depth), decoded(prev), Reader::Shell(n));
+                    }
+                    match raw.get(code) {
                         Some(a) if literal(a).is_some() => self.derived(
                             line,
                             "Text passed to the shell",
@@ -4306,7 +4638,7 @@ impl Scan {
                         ) => {}
                         _ => {
                             // What `cat` prints into the word is the code.
-                            let code = printed(i + 1);
+                            let code = printed(code);
                             if let Some(code) = code.as_ref().and_then(Here::code) {
                                 self.derived(line, "Text passed to the shell", code, depth, true);
                             }
@@ -4314,11 +4646,13 @@ impl Scan {
                         }
                     }
                     // A shell that the code starts reads the input that is set
-                    // for this one, and what the stage before a pipe prints.
+                    // for this one, and what the stage before a pipe prints,
+                    // unless that was read above for a cluster of options.
                     if !xargs {
                         self.set_input(n, s, (line, depth), layer.decoded_stage);
                     }
                     if !xargs
+                        && piped.is_none()
                         && let Some(prev) = stage_before(n, s, self.deadline)
                         && command_target(n, s, self.deadline, 0, &[]) == Some(Target::Shell)
                     {
@@ -4620,6 +4954,17 @@ impl Scan {
         let seen = std::mem::take(&mut self.report.observations);
         self.nested(line, kind, text, depth);
         self.report.observations = seen;
+    }
+
+    /// Read the commands that `find` runs, which `command` has put aside. One
+    /// that itself runs a `find` adds to them. Its layers are nested deeper
+    /// each time, so this ends.
+    fn runs_of_find(&mut self) {
+        while let Some(run) = self.runs.pop_front() {
+            let position = std::mem::replace(&mut self.report.evidence.position, run.position);
+            self.unobserved(run.line, "Command run by find", &run.code, run.depth);
+            self.report.evidence.position = position;
+        }
     }
 
     /// Note shell text that Yopo cannot read.
