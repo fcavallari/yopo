@@ -5721,8 +5721,8 @@ impl Scan {
                     statement = parent;
                 }
                 let text = stage_text(statement, s, self.deadline, false, &mut self.before);
-                // A few texts are kept for each file, and no more text in
-                // all than Yopo reads as input.
+                // The last few texts are kept for each file, and no more
+                // text in all than Yopo reads as input.
                 const KEPT: usize = 4;
                 'files: for file in files {
                     for text in text.iter().flat_map(|text| &text.texts) {
@@ -5730,9 +5730,15 @@ impl Scan {
                         if saved.iter().any(|(kept, _)| kept == text) {
                             continue;
                         }
-                        if saved.len() >= KEPT || layer.saved_size + text.len() > LIMIT {
+                        if layer.saved_size + text.len() > LIMIT {
                             self.report.partial(line);
                             break 'files;
+                        }
+                        // The file holds what was written last, so the
+                        // oldest text gives way.
+                        if saved.len() >= KEPT {
+                            layer.saved_size -= saved.remove(0).0.len();
+                            self.report.partial(line);
                         }
                         layer.saved_size += text.len();
                         saved.push((text.clone(), Vec::new()));

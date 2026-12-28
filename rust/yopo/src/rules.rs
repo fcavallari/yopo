@@ -545,26 +545,80 @@ fn stage_node(stage: Node<'_>) -> Option<Node<'_>> {
     Some(command).filter(|p| p.kind() == "command")
 }
 
+/// Whether the options of `grep` ask for a count, as `getopt` reads them: a
+/// cluster ends at the first letter that takes a value, which is the rest of
+/// the word or the word after it. The options end at `--` or at the first
+/// word that is none, which is the pattern. A word that is quoted or holds
+/// something to expand is not read, and ends them too.
+fn grep_counts<'a>(mut words: impl Iterator<Item = &'a str>) -> bool {
+    while let Some(word) = words.next() {
+        if word == "--count" {
+            return true;
+        }
+        if let Some(long) = word.strip_prefix("--") {
+            if long.is_empty() || long.contains(['\'', '"', '$', '`', '\\']) {
+                return false;
+            }
+            // The value of a long option is the word after it where no `=`
+            // joins the two.
+            if matches!(
+                long,
+                "regexp"
+                    | "file"
+                    | "max-count"
+                    | "after-context"
+                    | "before-context"
+                    | "binary-files"
+                    | "devices"
+                    | "directories"
+                    | "exclude"
+                    | "exclude-dir"
+                    | "exclude-from"
+                    | "include"
+                    | "label"
+            ) {
+                words.next();
+            }
+            continue;
+        }
+        let Some(letters) = word.strip_prefix('-').filter(|letters| !letters.is_empty()) else {
+            return false;
+        };
+        for (at, letter) in letters.char_indices() {
+            match letter {
+                'c' => return true,
+                'e' | 'f' | 'm' | 'A' | 'B' | 'C' | 'd' | 'D' => {
+                    if at + 1 == letters.len() {
+                        words.next();
+                    }
+                    break;
+                }
+                _ if letter.is_ascii_alphanumeric() => (),
+                _ => return false,
+            }
+        }
+    }
+    false
+}
+
 /// Whether a stage prints what it reads, as it is or in another form: it
 /// passes it on, puts it in order, takes a part of it, encodes it or
 /// compresses it. What a store holds is then still what leaves it, as in `cat
 /// ~/.ssh/id_rsa | base64 | curl -d @- …`. Which options it is given is not
 /// asked, nor whether it reads a file of its own in place of the pipe, with
 /// two exceptions: `openssl` that makes a digest and `grep` that counts print
-/// something else.
+/// something else. The digest is the subcommand, which is the first word,
+/// and the count is an option that is written before the pattern.
 fn relays(stage: &Stage<'_>, s: &str) -> bool {
-    let has = |test: fn(&str) -> bool| stage.words.iter().any(|word| test(&s[word.byte_range()]));
+    let mut words = stage.words.iter().map(|word| &s[word.byte_range()]);
     let other = match stage.name.as_str() {
-        "openssl" => has(|word| {
+        "openssl" => words.next().is_some_and(|word| {
             matches!(
                 word,
                 "dgst" | "md5" | "sha1" | "sha224" | "sha256" | "sha384" | "sha512"
             )
         }),
-        "grep" | "egrep" | "fgrep" => has(|word| {
-            word == "--count"
-                || (word.starts_with('-') && !word.starts_with("--") && word.contains('c'))
-        }),
+        "grep" | "egrep" | "fgrep" => grep_counts(words),
         _ => false,
     };
     !stage.reads_pipe
@@ -738,6 +792,11 @@ fn any_prints_store(mut nodes: Vec<Node<'_>>, s: &str, deadline: Instant) -> boo
     // in no fixed order, and it reads each body once.
     let mut defined: HashMap<String, Node<'_>> = HashMap::new();
     let mut called: HashSet<String> = HashSet::new();
+    // How many stages that print what they read the walk has gone back
+    // through, and how many it goes back through at most: each one costs as
+    // much as it lies deep in groups.
+    const RELAYS: usize = 64;
+    let mut relayed = 0;
     while let Some(n) = nodes.pop() {
         if Instant::now() > deadline {
             return false;
@@ -783,9 +842,12 @@ fn any_prints_store(mut nodes: Vec<Node<'_>>, s: &str, deadline: Instant) -> boo
                     .collect();
                 for stage in stages.into_iter().rev() {
                     nodes.push(stage);
-                    if !stage_command(stage, s).is_some_and(|stage| relays(&stage, s)) {
+                    if relayed >= RELAYS
+                        || !stage_command(stage, s).is_some_and(|stage| relays(&stage, s))
+                    {
                         break;
                     }
+                    relayed += 1;
                 }
             }
             // Around a command, a group, or a pipeline, whose last stage it
@@ -848,17 +910,36 @@ fn value_holds_store(
 /// here-document sets its input. Whether a command before it has read that
 /// input is not asked.
 pub(super) fn takes_outer_input(n: Node<'_>, s: &str, deadline: Instant) -> bool {
-    let mut outer = n;
-    while let Some(parent) = outer
-        .parent()
-        .filter(|parent| parent.kind() == "redirected_statement")
+    if super::stage_before(n, s, deadline).is_some()
+        || s[n.byte_range()].contains("<<")
+        || !super::input_files(n, s).is_empty()
+        || !super::input_substitutions(n, s).is_empty()
     {
-        outer = parent;
+        return false;
     }
-    super::stage_before(n, s, deadline).is_none()
-        && !s[outer.byte_range()].contains("<<")
-        && super::input_files(n, s).is_empty()
-        && super::input_substitutions(n, s).is_empty()
+    // The same for each group, loop or branch around the command: a stage
+    // before it feeds what it holds, and so does a redirect after it. A
+    // command that lies deeper than this is not asked.
+    let mut node = n;
+    for _ in 0..32 {
+        let Some(parent) = node.parent() else {
+            return true;
+        };
+        match parent.kind() {
+            "pipeline" if node.prev_named_sibling().is_some() => return false,
+            "redirected_statement" => {
+                let set = parent
+                    .child_by_field_name("body")
+                    .is_some_and(|body| s[body.end_byte()..parent.end_byte()].contains('<'));
+                if set {
+                    return false;
+                }
+            }
+            _ => (),
+        }
+        node = parent;
+    }
+    false
 }
 
 /// Whether a file of a store is set as the standard input of the command `n`,

