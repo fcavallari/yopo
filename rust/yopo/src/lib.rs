@@ -428,6 +428,10 @@ struct Layer {
     uses: HashMap<usize, Uses>,
     /// The words that the grammar hung on each redirect, by the redirect.
     hung: HashMap<usize, HashSet<usize>>,
+    /// The texts that `cat` or `tee` writes into a file from text that is
+    /// written out, by the last part of the file's path: a command of the
+    /// same text that runs that file later runs them.
+    saved: HashMap<String, Vec<String>>,
 }
 
 /// What a command does with a substitution among its words. The words are given
@@ -5599,6 +5603,41 @@ impl Scan {
                     self.report.partial(line);
                 }
                 run_files.extend(text.texts);
+            }
+        }
+        // The text that an earlier `cat` or `tee` of this text wrote into the
+        // file that the command runs, as in `cat > /tmp/x.sh <<'EOF' && bash
+        // /tmp/x.sh`.
+        if !xargs && !layer.saved.is_empty() {
+            for word in nodes {
+                let saved = literal(&s[word.byte_range()])
+                    .map(basename)
+                    .and_then(|file| layer.saved.get(file))
+                    .cloned();
+                if let Some(texts) = saved
+                    && layer.uses(n, s, self.deadline).files.contains(&word.id())
+                {
+                    run_files.extend(texts);
+                }
+            }
+        }
+        if !xargs && matches!(basename(&resolved), "cat" | "tee") {
+            let files = saved_files(n, s);
+            if !files.is_empty() {
+                let mut statement = n;
+                while let Some(parent) = statement
+                    .parent()
+                    .filter(|parent| parent.kind() == "redirected_statement")
+                {
+                    statement = parent;
+                }
+                let text = stage_text(statement, s, self.deadline, false, &mut self.before);
+                if let Some(text) = text {
+                    for file in files {
+                        let saved = layer.saved.entry(file.to_owned()).or_default();
+                        saved.extend(text.texts.iter().cloned());
+                    }
+                }
             }
         }
         // How many of the arguments are written before any redirect. The words
