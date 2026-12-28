@@ -1625,12 +1625,123 @@ pub(crate) fn input_substitutions<'t>(n: Node<'t>, s: &str) -> Vec<Node<'t>> {
     }
     found
 }
-/// The body of the here-document `n` as the command reads it, where the text
-/// is written out: the delimiter is quoted, or the body holds nothing that the
-/// shell expands. `<<-` drops the tabs in front of each line. Under a
+/// The text of a here-string or a here-document, as the command that it is
+/// given to reads it.
+enum Here {
+    /// The text is written out: the command reads these characters.
+    Written(String),
+    /// The shell expands the text first. This is the text as it is written:
+    /// each variable stands where it is written, and each command
+    /// substitution holds `:` in place of its commands, which are read where
+    /// they are written. The command reads something else in those places.
+    Expanded(String),
+    /// The text exists only at run time.
+    Unknown,
+}
+
+impl Here {
+    /// The text to read as code, whether the shell expands it first or not.
+    fn code(&self) -> Option<&str> {
+        match self {
+            Here::Written(text) | Here::Expanded(text) => Some(text),
+            Here::Unknown => None,
+        }
+    }
+    /// The text, where the command reads exactly these characters.
+    fn exact(&self) -> Option<&str> {
+        match self {
+            Here::Written(text) => Some(text),
+            Here::Expanded(_) | Here::Unknown => None,
+        }
+    }
+}
+
+/// The text of `n` between `from` and `to` as it is written, for text that
+/// the shell expands before a command reads it: the body of a here-document
+/// under a delimiter that is not quoted, or what stands between double
+/// quotes. A command substitution keeps its place and its length and holds
+/// `:` for its commands. `None` when nothing but expansions is written, so
+/// that the text exists only at run time.
+fn expanded(n: Node<'_>, (from, to): (usize, usize), s: &str) -> Option<String> {
+    let mut text = s.as_bytes()[from..to].to_vec();
+    // Whether something is written outside the expansions.
+    let (mut written, mut last) = (false, from);
+    let mut cursor = n.walk();
+    for part in n.children(&mut cursor) {
+        let expansion = matches!(
+            part.kind(),
+            "simple_expansion" | "expansion" | "command_substitution" | "arithmetic_expansion"
+        );
+        if !expansion || part.start_byte() < last || part.end_byte() > to {
+            continue;
+        }
+        written |= !s[last..part.start_byte()].trim().is_empty();
+        last = part.end_byte();
+        // The outermost substitutions at this place, and inside an expansion
+        // such as `${x:-$(…)}`.
+        let mut inner = part.walk();
+        loop {
+            let node = inner.node();
+            if node.kind() == "command_substitution" {
+                let open = if s[node.byte_range()].starts_with('`') {
+                    1
+                } else {
+                    2
+                };
+                let commands = node.start_byte() + open..node.end_byte().saturating_sub(1);
+                for (i, at) in commands.enumerate() {
+                    let byte = &mut text[at - from];
+                    if *byte != b'\n' {
+                        *byte = if i == 0 { b':' } else { b' ' };
+                    }
+                }
+            } else if inner.goto_first_child() {
+                continue;
+            }
+            let mut up = true;
+            while up && inner.node().id() != part.id() {
+                if inner.goto_next_sibling() {
+                    up = false;
+                } else {
+                    inner.goto_parent();
+                }
+            }
+            if up {
+                break;
+            }
+        }
+    }
+    written |= !s[last..to].trim().is_empty();
+    String::from_utf8(text).ok().filter(|_| written)
+}
+
+/// `text` with the backslashes taken out that the shell takes out where it
+/// expands text: before a line break, which it drops too, before another
+/// backslash, and before each of `also`.
+fn unescaped(text: &str, also: &[char]) -> String {
+    let mut read = String::with_capacity(text.len());
+    let mut rest = text.chars().peekable();
+    while let Some(c) = rest.next() {
+        match (c, rest.peek()) {
+            ('\\', Some('\n')) => {
+                rest.next();
+            }
+            ('\\', Some(&next)) if next == '\\' || also.contains(&next) => {
+                rest.next();
+                read.push(next);
+            }
+            _ => read.push(c),
+        }
+    }
+    read
+}
+
+/// The body of the here-document `n` as the command reads it. It is written
+/// out where the delimiter is quoted, or where the body holds nothing that
+/// the shell expands. `<<-` drops the tabs in front of each line. Under a
 /// delimiter that is not quoted, a backslash joins its line to the next one
 /// and two backslashes stand for one.
-fn here_document(n: Node<'_>, s: &str) -> Option<String> {
+fn here_document(n: Node<'_>, s: &str) -> Here {
     let mut cursor = n.walk();
     let (mut tabs, mut start, mut body, mut end) = (false, None, None, None);
     for part in n.children(&mut cursor) {
@@ -1642,19 +1753,26 @@ fn here_document(n: Node<'_>, s: &str) -> Option<String> {
             _ => (),
         }
     }
+    let (Some(start), Some(body), Some(end)) = (start, body, end) else {
+        return Here::Unknown;
+    };
     // Without its closing line the body runs to the end of the text: a shell
     // that reads such text from a file warns and hands the body on. Where the
     // grammar gives no closing line and stops the body earlier, it did not
     // find where the body ends.
-    let (body, end) = (body?, end?);
     if end.byte_range().is_empty() && !s[body.end_byte()..].trim().is_empty() {
-        return None;
+        return Here::Unknown;
     }
-    let quoted = s[start?.byte_range()].contains(['\'', '"', '\\']);
-    let body = &s[body.byte_range()];
-    if !quoted && body.contains(['$', '`']) {
-        return None;
-    }
+    let quoted = s[start.byte_range()].contains(['\'', '"', '\\']);
+    let expands = !quoted && s[body.byte_range()].contains(['$', '`']);
+    let body = if expands {
+        match expanded(body, (body.start_byte(), body.end_byte()), s) {
+            Some(text) => text,
+            None => return Here::Unknown,
+        }
+    } else {
+        s[body.byte_range()].to_owned()
+    };
     let mut text = if tabs {
         let lines: Vec<_> = body
             .split('\n')
@@ -1662,26 +1780,15 @@ fn here_document(n: Node<'_>, s: &str) -> Option<String> {
             .collect();
         lines.join("\n")
     } else {
-        body.to_owned()
+        body
     };
-    if !quoted && text.contains('\\') {
-        let mut read = String::with_capacity(text.len());
-        let mut rest = text.chars().peekable();
-        while let Some(c) = rest.next() {
-            match (c, rest.peek()) {
-                ('\\', Some('\n')) => {
-                    rest.next();
-                }
-                ('\\', Some('\\')) => {
-                    rest.next();
-                    read.push('\\');
-                }
-                _ => read.push(c),
-            }
-        }
-        text = read;
+    if expands {
+        return Here::Expanded(unescaped(&text, &['$', '`']));
     }
-    Some(text)
+    if !quoted && text.contains('\\') {
+        text = unescaped(&text, &[]);
+    }
+    Here::Written(text)
 }
 /// The word that holds the text of a here-string, where the grammar did not
 /// read `n` as one. After another redirect it reads the `<<` of `<<<` as an
@@ -1709,8 +1816,8 @@ fn misread_here_string<'t>(n: Node<'t>, s: &str) -> Option<Node<'t>> {
 }
 /// The text that each here-string and each here-document sets as the standard
 /// input of `n`, a command or a statement that holds commands, such as a
-/// group: `None` for text that exists only at run time.
-fn here_texts(n: Node<'_>, s: &str) -> Vec<Option<String>> {
+/// group.
+fn here_texts(n: Node<'_>, s: &str) -> Vec<Here> {
     let standard_input = |redirect: &Node<'_>| {
         let descriptor = match redirect.child_by_field_name("descriptor") {
             Some(descriptor) => Some(descriptor),
@@ -1721,17 +1828,30 @@ fn here_texts(n: Node<'_>, s: &str) -> Vec<Option<String>> {
         };
         descriptor.is_none_or(|descriptor| &s[descriptor.byte_range()] == "0")
     };
+    // The text of a here-string. Between double quotes the shell expands it,
+    // and takes out the backslash before `$`, a backtick, `"` and another
+    // backslash.
     let written = |word: Node<'_>| {
-        let word = &s[word.byte_range()];
-        literal(word)
+        let text = &s[word.byte_range()];
+        if let Some(text) = literal(text)
             .map(str::to_owned)
-            .or_else(|| command_name(word))
+            .or_else(|| command_name(text))
+        {
+            return Here::Written(text);
+        }
+        let quotes = (word.start_byte() + 1, word.end_byte().saturating_sub(1));
+        Some(word)
+            .filter(|word| word.kind() == "string" && quotes.0 <= quotes.1)
+            .and_then(|word| expanded(word, quotes, s))
+            .map_or(Here::Unknown, |text| {
+                Here::Expanded(unescaped(&text, &['$', '`', '"']))
+            })
     };
     // The text of the redirect, when it is a here-string or a here-document
     // on standard input.
     let text = |redirect: Node<'_>| match redirect.kind() {
         "herestring_redirect" if standard_input(&redirect) => {
-            Some(redirect.named_child(0).and_then(written))
+            Some(redirect.named_child(0).map_or(Here::Unknown, written))
         }
         "heredoc_redirect" if standard_input(&redirect) => Some(here_document(redirect, s)),
         _ => misread_here_string(redirect, s).map(written),
@@ -3626,11 +3746,18 @@ impl Scan {
             && destination.as_ref().is_some_and(|(name, _)| shell(name));
         let (mut inner, mut ancestor) = (n, n.parent());
         let mut substitution = false;
+        // The here-document whose body holds this command in a substitution.
+        let mut here = None;
         while let Some(p) = ancestor {
             if p.kind() == "command_substitution" {
                 substitution = true;
             }
             if p.kind() == "command" {
+                break;
+            }
+            if p.kind() == "heredoc_redirect" && inner.kind() == "heredoc_body" {
+                here = Some(p).filter(|_| substitution);
+                ancestor = None;
                 break;
             }
             // A word hung on a redirect belongs to the command before it.
@@ -3640,10 +3767,27 @@ impl Scan {
             }
             (inner, ancestor) = (p, p.parent());
         }
-        let shell_sub = substitution
-            && ancestor
-                .and_then(|x| unwrapped(x, s))
-                .is_some_and(|(v, _)| shell(&v));
+        // What a substitution prints into the body of a here-document is a
+        // part of the text that a shell reads as its program there, as it is
+        // in a here-string: `bash <<EOF` with `$(curl …)` in its body.
+        let here_sub = here.is_some_and(|redirect| {
+            let standard_input = redirect
+                .child_by_field_name("descriptor")
+                .is_none_or(|descriptor| &s[descriptor.byte_range()] == "0");
+            let target = match self::redirected(redirect) {
+                Some(reader) if reader.kind() == "command" => {
+                    command_target(reader, s, self.deadline, 0, &[])
+                }
+                Some(reader) => reader_target(reader, s, self.deadline, &mut layer.fed),
+                None => None,
+            };
+            standard_input && target == Some(Target::Shell)
+        });
+        let shell_sub = here_sub
+            || substitution
+                && ancestor
+                    .and_then(|x| unwrapped(x, s))
+                    .is_some_and(|(v, _)| shell(&v));
         // The installer preview describes pipes and command substitutions into
         // shells only. Findings use `target`, which names the closest sink: the
         // pipe before the command around it.
@@ -3946,8 +4090,9 @@ impl Scan {
                     } else {
                         Vec::new()
                     };
-                    let text = texts.pop().filter(|_| texts.is_empty())??;
-                    Some(text.split_ascii_whitespace().collect::<String>())
+                    // Text that the shell expands first is not what is decoded.
+                    let text = texts.pop().filter(|_| texts.is_empty())?;
+                    Some(text.exact()?.split_ascii_whitespace().collect::<String>())
                 };
                 if let Some(inner) = encoded
                     .or_else(here)
@@ -4059,7 +4204,10 @@ impl Scan {
                 let texts = if reads { here_texts(n, s) } else { Vec::new() };
                 let mut written = !texts.is_empty();
                 for text in &texts {
-                    match text {
+                    // What the shell puts where an expansion stands exists
+                    // only at run time.
+                    written &= text.exact().is_some();
+                    match text.code() {
                         Some(text) if !text.trim().is_empty() => {
                             self.unobserved(line, "Text passed to the shell", text, depth);
                         }
@@ -4164,7 +4312,7 @@ impl Scan {
     fn read_input(
         &mut self,
         substitutions: &[Node<'_>],
-        texts: &[Option<String>],
+        texts: &[Here],
         s: &str,
         at: (usize, usize),
         decoded: Option<usize>,
@@ -4192,7 +4340,11 @@ impl Scan {
             }
         }
         for text in texts {
-            match text {
+            // What the shell puts where an expansion stands is not read.
+            if text.exact().is_none() {
+                self.report.partial(line);
+            }
+            match text.code() {
                 // The shell runs as its own process, as one given code does.
                 Some(text) if !text.trim().is_empty() => {
                     self.derived(line, "Text passed to the shell", text, depth, true);
@@ -4259,10 +4411,12 @@ impl Scan {
             {
                 let mut texts = here_texts(command, s);
                 let reads = |shell| command_target(shell, s, self.deadline, 0, &[]);
-                texts
-                    .pop()
-                    .filter(|_| texts.is_empty())
-                    .flatten()
+                let text = texts.pop().filter(|_| texts.is_empty());
+                // What the shell puts where an expansion stands is not read.
+                if text.as_ref().is_some_and(|text| text.exact().is_none()) {
+                    self.report.partial(line);
+                }
+                text.and_then(|text| text.code().map(str::to_owned))
                     .filter(|_| match reader {
                         Reader::Shell(shell) => reads(shell) == Some(Target::Shell),
                         Reader::Program | Reader::Code(_) => true,
@@ -4358,10 +4512,13 @@ impl Scan {
         if lang != Lang::Osascript || inline::javascript_words(args).is_some() {
             self.inline_code(line);
         }
-        if texts.iter().any(Option::is_none) {
+        if texts.iter().any(|text| text.exact().is_none()) {
             self.report.partial(line);
         }
-        texts.into_iter().flatten().collect()
+        texts
+            .iter()
+            .filter_map(|text| text.code().map(str::to_owned))
+            .collect()
     }
 
     /// Note an interpreter that reads its program from the previous pipeline stage.
