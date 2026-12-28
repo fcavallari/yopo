@@ -2,6 +2,7 @@
 
 use super::actions::upload_argument;
 use super::explain::command_name;
+use super::sinks::standard_input;
 use super::{
     Scan, Stage, input_files, input_substitutions, last_stage, literal, owner, unwrapped_stage,
 };
@@ -399,13 +400,26 @@ fn named_file<'a>(option: &str, value: &'a str) -> Option<&'a str> {
 }
 
 /// Whether the value of an upload option reads standard input in a way that
-/// `upload_argument` does not report.
+/// `upload_argument` does not report: the file that the option names is a path
+/// of standard input, is `-` in a form field or in a file option of `wget`, or
+/// is `.`, which `curl -T` reads as it reads `-`.
 fn reads_stdin(option: &str, value: &str) -> bool {
+    // `wget` sends the data of these as written, so an `@` there names no file.
+    if option.starts_with("--post-data") || option.starts_with("--body-data") {
+        return false;
+    }
+    let file = named_file(option, value);
+    if file.is_some_and(standard_input) {
+        return true;
+    }
     if option.starts_with("--data-urlencode") {
         return value.ends_with("@-");
     }
+    if option.starts_with("-T") || option.starts_with("--upload-file") {
+        return value == ".";
+    }
     (is_form(option) || option.starts_with("--post-file") || option.starts_with("--body-file"))
-        && named_file(option, value) == Some("-")
+        && file == Some("-")
 }
 
 /// What a `curl` or `wget` command sends.
