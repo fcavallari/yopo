@@ -1275,6 +1275,9 @@ pub(crate) struct Stage<'t> {
     placeholder: Option<Placeholder>,
     /// Whether `xargs` splits what it reads only at NUL bytes, as `-0` asks.
     null: bool,
+    /// How much of what it reads `xargs` hands to one run of the command,
+    /// when `-n` or `-L` says so. Without one, a single run takes all of it.
+    runs: Option<Run>,
     /// How many of `words` are written before any redirect. All of them when
     /// the name is itself written after one: the command then reads as it does
     /// written first.
@@ -1309,6 +1312,32 @@ fn xargs_placeholder(option: &str, next: Option<&str>) -> Option<Placeholder> {
         text,
         whole: letter == 'J',
     })
+}
+/// What `xargs` hands to one run of its command.
+#[derive(Clone, Copy)]
+enum Run {
+    /// This many of the words it reads, as `-n` asks.
+    Words(usize),
+    /// This many of the lines it reads, as `-L` asks.
+    Lines(usize),
+}
+/// What an option of `xargs` makes one run of the command take: `-n1`,
+/// `-n 1`, `-L1` or `-L 1`, alone or at the end of a cluster. `next` is the
+/// word after the option.
+fn xargs_run(option: &str, next: Option<&str>) -> Option<Run> {
+    let letters = option.strip_prefix('-').filter(|l| !l.starts_with('-'))?;
+    // The first letter that takes a value ends the cluster, as `getopt` reads it.
+    let (at, letter) = letters
+        .char_indices()
+        .find(|(_, c)| "EIJLnPRSs".contains(*c))?;
+    let attached = &letters[at + 1..];
+    let value = if attached.is_empty() { next? } else { attached };
+    let count = literal(value)?.parse().ok().filter(|count| *count > 0)?;
+    match letter {
+        'n' => Some(Run::Words(count)),
+        'L' => Some(Run::Lines(count)),
+        _ => None,
+    }
 }
 /// The text that `xargs` replaces with what it reads.
 struct Placeholder {
@@ -1586,8 +1615,60 @@ fn handed_code(stage: &Stage<'_>, s: &str, text: &str) -> Option<String> {
         }
         // What `xargs` hands on first: all of the text, or its first word.
         _ if stage.null => Some(text.to_owned()),
-        _ => Some(text.split_whitespace().next()?.to_owned()),
+        // The code of a run is the first word it takes, and the words after
+        // it are parameters. `-n` and `-L` start a run for every so many
+        // words or lines, so each run's first word is read, in order.
+        _ => {
+            let first: Vec<&str> = match stage.runs {
+                Some(Run::Words(count)) => text.split_whitespace().step_by(count).collect(),
+                Some(Run::Lines(count)) => lines()
+                    .step_by(count)
+                    .filter_map(|line| line.split_whitespace().next())
+                    .collect(),
+                None => text.split_whitespace().take(1).collect(),
+            };
+            (!first.is_empty()).then(|| first.join("\n"))
+        }
     }
+}
+/// The text of the word `word` where it is written out: what stands between
+/// its quotes, or what the shell makes of its quotes and backslashes.
+fn written_word(word: &str) -> Option<String> {
+    literal(word)
+        .map(str::to_owned)
+        .or_else(|| command_name(word))
+}
+/// The text that an `echo` of `words` prints, where every word is written
+/// out: the words with one blank between them, without the `-n`, `-e` and
+/// `-E` in front, which are options. A backslash stays as it is written,
+/// since the shell that runs the `echo` decides what it stands for.
+fn echoed(words: &[Node<'_>], s: &str) -> Option<String> {
+    let words = words
+        .iter()
+        .map(|word| written_word(&s[word.byte_range()]))
+        .collect::<Option<Vec<_>>>()?;
+    let options = words
+        .iter()
+        .take_while(|word| {
+            word.strip_prefix('-').is_some_and(|letters| {
+                !letters.is_empty() && letters.chars().all(|c| "neE".contains(c))
+            })
+        })
+        .count();
+    let text = words[options..].join(" ");
+    (!text.is_empty()).then_some(text)
+}
+/// The text that a `printf` of `words` prints, where it is given a format
+/// alone that is written out and holds no `%`: the format, with a line break
+/// for each `\n`. An option, an argument or another escape leaves it unread.
+fn formatted(words: &[Node<'_>], s: &str) -> Option<String> {
+    let [format] = words else { return None };
+    let format = written_word(&s[format.byte_range()])?;
+    if format.starts_with('-') || format.contains('%') {
+        return None;
+    }
+    let text = format.replace("\\n", "\n");
+    (!text.contains('\\') && !text.is_empty()).then_some(text)
 }
 /// The process substitutions that redirects set as the standard input of `n`:
 /// a command, or a statement that holds commands, such as a group.
@@ -2670,6 +2751,7 @@ fn run_stage<'t>(run: &[Node<'t>], s: &str) -> Option<Stage<'t>> {
         reads_pipe: false,
         placeholder: None,
         null: false,
+        runs: None,
     })
 }
 /// The process substitutions that the command `n`, or the statement around
@@ -3147,6 +3229,7 @@ fn behind_wrappers<'t>(command: Node<'t>, source: &str, any_shell: bool) -> Opti
             reads_pipe: false,
             placeholder: None,
             null: false,
+            runs: None,
         }
     };
     let mut current = name(&words[0])?;
@@ -3188,6 +3271,7 @@ fn behind_wrappers<'t>(command: Node<'t>, source: &str, any_shell: bool) -> Opti
     let mut reads_pipe = current == "xargs";
     let mut placeholder: Option<Placeholder> = None;
     let mut null = false;
+    let mut runs = None;
     // The words the wrapper takes before the command it runs.
     let mut operands = wrapper_operands(&current);
     let mut at = 1;
@@ -3207,6 +3291,8 @@ fn behind_wrappers<'t>(command: Node<'t>, source: &str, any_shell: bool) -> Opti
                 .map(|next| folded(&source[next.byte_range()]));
             placeholder = xargs_placeholder(text, next.as_deref()).or(placeholder);
             null |= xargs_flags(text).contains('0');
+            // The last of `-n` and `-L` is the one in force.
+            runs = xargs_run(text, next.as_deref()).or(runs);
         }
         if skipped == 0 && operands > 0 {
             operands -= 1;
@@ -3228,6 +3314,7 @@ fn behind_wrappers<'t>(command: Node<'t>, source: &str, any_shell: bool) -> Opti
                     reads_pipe,
                     placeholder,
                     null,
+                    runs,
                     ..stage(current, at)
                 }));
             }
@@ -3243,6 +3330,7 @@ fn behind_wrappers<'t>(command: Node<'t>, source: &str, any_shell: bool) -> Opti
                     reads_pipe,
                     placeholder,
                     null,
+                    runs,
                     ..stage(name(&words[at])?, at)
                 }));
             }
@@ -4488,9 +4576,11 @@ impl Scan {
             .and_then(|body| Some((body, unwrapped(body, s)?)))
             .unwrap_or((prev, (source, piped)));
         self.pipe_shell(line);
-        let word = |word: &Node<'_>| literal(&s[word.byte_range()]);
-        let printed = match piped.as_slice() {
-            [only] if source == "echo" => word(only).map(str::to_owned),
+        let printed = match source.as_str() {
+            // The words of an `echo` and the format of a `printf` that are
+            // written out are the text that is printed.
+            "echo" => echoed(&piped, s),
+            "printf" => formatted(&piped, s),
             // With no file to print, `cat` prints its standard input. A shell
             // that is given a script reads that as data, as it reads any
             // input that is set for it.
