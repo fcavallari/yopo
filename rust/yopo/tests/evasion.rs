@@ -4242,6 +4242,112 @@ fn words_after_the_delimiter_of_a_here_document_leave_the_body_read() {
 }
 
 #[test]
+fn text_that_cat_prints_into_a_substitution_is_read_as_code() {
+    let has = |report: &yopo_rs::Report, id: &str| report.findings.iter().any(|f| f.id == id);
+    // Before a pipe, `cat` hands its here-document to the shell.
+    for sample in [
+        "cat <<'EOF' | bash\nsecurity dump-keychain\nEOF",
+        "cat <<'EOF' | sudo bash\nsecurity dump-keychain\nEOF",
+    ] {
+        let report = check(sample);
+        assert_eq!(report.code(), 11, "{sample:?}: {report:?}");
+        assert!(has(&report, "keychain-access"), "{sample:?}");
+    }
+    // A substitution in double quotes that holds one `cat` with its
+    // here-document or here-string and no file is the text that `cat` prints:
+    // the code of a shell or of an interpreter, or a word of `eval`.
+    for sample in [
+        "bash -c \"$(cat <<'EOF'\nsecurity dump-keychain\nEOF\n)\"",
+        "sudo bash -c \"$(cat <<'EOF'\nsecurity dump-keychain\nEOF\n)\"",
+        "sh -c \"$(cat <<EOF\nsecurity dump-keychain\nEOF\n)\"",
+        "bash -c \"$(cat <<-'EOF'\n\tsecurity dump-keychain\n\tEOF\n)\"",
+        "bash -c \"$(cat - <<'EOF'\nsecurity dump-keychain\nEOF\n)\"",
+        "bash -c \"$(cat /dev/stdin <<'EOF'\nsecurity dump-keychain\nEOF\n)\"",
+        "bash -c \"$(cat <<< 'security dump-keychain')\"",
+        "bash -c \"$(cat <<'EOF'\necho start\nsecurity dump-keychain\nEOF\n)\" arg0",
+        "bash -c \"$(cat <<EOF\necho $HOME\nsecurity dump-keychain\nEOF\n)\"",
+        "eval \"$(cat <<'EOF'\nsecurity dump-keychain\nEOF\n)\"",
+        "eval \"$(cat <<EOF\nsecurity dump-keychain\nEOF\n)\"",
+        "eval \"$(cat <<< 'security dump-keychain')\"",
+        "eval \"$(cat <<EOF\necho $HOME\nsecurity dump-keychain\nEOF\n)\"",
+        "builtin eval \"$(cat <<'EOF'\nsecurity dump-keychain\nEOF\n)\"",
+        "python3 -c \"$(cat <<'EOF'\nimport os\nos.system(\"security dump-keychain\")\nEOF\n)\"",
+    ] {
+        let report = check(sample);
+        assert_eq!(report.code(), 11, "{sample:?}: {report:?}");
+        assert!(has(&report, "keychain-access"), "{sample:?}");
+        assert!(has(&report, "partial"), "{sample:?}");
+    }
+    for sample in [
+        // The text is no code: it is printed, or it names a script.
+        "echo \"$(cat <<'EOF'\nsecurity dump-keychain\nEOF\n)\"",
+        "bash \"$(cat <<'EOF'\nsecurity dump-keychain\nEOF\n)\"",
+        // What `cat` prints is not written out.
+        "bash -c \"$(cat notes.txt)\"",
+        "bash -c \"$(cat notes.txt <<'EOF'\nsecurity dump-keychain\nEOF\n)\"",
+        "bash -c \"$(cat -n <<'EOF'\nsecurity dump-keychain\nEOF\n)\"",
+        "eval \"$(cat notes.txt)\"",
+        // Not read: more than the one substitution in the word, more than
+        // the one command in it, another command than `cat`, and a
+        // substitution with no quotes around it, whose text the shell splits.
+        "bash -c \"$(cat <<'EOF'\nsecurity dump-keychain\nEOF\n) --now\"",
+        "bash -c \"$(cat <<'EOF' | tr a b\nsecurity dump-keychain\nEOF\n)\"",
+        "bash -c \"$(true; cat <<'EOF'\nsecurity dump-keychain\nEOF\n)\"",
+        "bash -c \"$(tee log.txt <<'EOF'\nsecurity dump-keychain\nEOF\n)\"",
+        "bash -c $(cat <<'EOF'\nsecurity dump-keychain\nEOF\n)",
+        "eval $(cat <<'EOF'\nsecurity dump-keychain\nEOF\n)",
+        // A harmless text.
+        "bash -c \"$(cat <<'EOF'\nls -la\nEOF\n)\"",
+        "eval \"$(cat <<'EOF'\nls -la\nEOF\n)\"",
+    ] {
+        let report = check(sample);
+        assert_eq!(report.code(), 10, "{sample:?}: {report:?}");
+        assert!(!has(&report, "keychain-access"), "{sample:?}");
+    }
+    // `eval` of text with an expansion keeps its note that some of the text
+    // exists only at run time.
+    let report = check("eval \"$(cat <<EOF\necho $HOME\nsecurity dump-keychain\nEOF\n)\"");
+    assert!(has(&report, "dynamic-shell"), "{report:?}");
+}
+
+#[test]
+fn many_substitutions_that_hold_cat_are_read_quickly() {
+    for (input, code) in [
+        (
+            "bash -c \"$(cat <<'EOF'\nsecurity dump-keychain\nEOF\n)\"\n".repeat(1_500),
+            11,
+        ),
+        (
+            "eval \"$(cat <<'EOF'\nsecurity dump-keychain\nEOF\n)\"\n".repeat(1_500),
+            11,
+        ),
+        (
+            format!(
+                "bash -c \"$(cat <<'EOF'\n{}security dump-keychain\nEOF\n)\"",
+                "echo hello\n".repeat(6_000)
+            ),
+            11,
+        ),
+        // A command with thousands of substitutions among its words is slow
+        // whatever they hold, so this one is short.
+        (format!("eval {}", "\"$(cat <<< 'ls')\" ".repeat(200)), 10),
+    ] {
+        let started = std::time::Instant::now();
+        let report = check(&input);
+        let elapsed = started.elapsed();
+        eprintln!(
+            "{} bytes of substitutions that hold cat, {elapsed:?}",
+            input.len()
+        );
+        assert_eq!(report.code(), code, "{} bytes", input.len());
+        assert!(
+            elapsed < std::time::Duration::from_millis(1500),
+            "substitutions that hold cat took {elapsed:?}"
+        );
+    }
+}
+
+#[test]
 fn a_here_text_that_is_expanded_is_read_as_it_is_written() {
     let has = |report: &yopo_rs::Report, id: &str| report.findings.iter().any(|f| f.id == id);
     // One expansion in the text does not hide the rest of it. The text is

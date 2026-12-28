@@ -1884,6 +1884,65 @@ fn here_texts(n: Node<'_>, s: &str) -> Vec<Here> {
     }
     found
 }
+/// The text that the command `n` prints, where it is a `cat` that is given
+/// one here-string or here-document and no file to print in its place: no
+/// file at all, or `-`, `/dev/stdin` or `/dev/fd/0`. With an option, or with
+/// another command in front that prints its input, the text is not followed.
+fn cat_text(n: Node<'_>, s: &str) -> Option<Here> {
+    let (name, files) = unwrapped(n, s)?;
+    let input = |file: &Node<'_>| {
+        literal(&s[file.byte_range()]).is_some_and(|f| f == "-" || sinks::standard_input(f))
+    };
+    if name != "cat" || !files.iter().all(input) {
+        return None;
+    }
+    let mut texts = here_texts(n, s);
+    texts.pop().filter(|_| texts.is_empty())
+}
+/// The text that the word `word` stands for, where it is one substitution in
+/// double quotes that holds one `cat` as `cat_text` reads it:
+/// `"$(cat <<'EOF' … EOF)"`. The shell takes the line breaks at its end out,
+/// which changes nothing for code. Without the quotes it splits the text
+/// into words, so that is not read, and neither is a word that holds more.
+fn printed_word(word: Node<'_>, s: &str) -> Option<Here> {
+    if word.kind() != "string" || word.named_child_count() != 1 {
+        return None;
+    }
+    let substitution = word.named_child(0).filter(|inner| {
+        inner.kind() == "command_substitution"
+            && inner.start_byte() == word.start_byte() + 1
+            && inner.end_byte() + 1 == word.end_byte()
+    })?;
+    if substitution.named_child_count() != 1 {
+        return None;
+    }
+    let statement = substitution.named_child(0)?;
+    let command = match statement.kind() {
+        "redirected_statement" => {
+            // The here-document alone: the grammar hangs a pipe or a list
+            // that follows its start on it, and another redirect can send
+            // what `cat` prints elsewhere.
+            let mut cursor = statement.walk();
+            let alone = statement
+                .children_by_field_name("redirect", &mut cursor)
+                .all(|redirect| {
+                    let mut parts = redirect.walk();
+                    redirect.kind() == "heredoc_redirect"
+                        && redirect.children(&mut parts).all(|part| {
+                            matches!(
+                                part.kind(),
+                                "<<" | "<<-" | "heredoc_start" | "heredoc_body" | "heredoc_end"
+                            )
+                        })
+                });
+            statement.child_by_field_name("body").filter(|_| alone)?
+        }
+        _ => statement,
+    };
+    (command.kind() == "command")
+        .then(|| cat_text(command, s))
+        .flatten()
+}
 /// The words that say where an interpreter's program comes from. `own` counts
 /// those written before any redirect. A word after a redirect can leave that
 /// open: an option that Yopo does not know, or a word that exists only at run
@@ -3657,6 +3716,16 @@ impl Scan {
         let raw: Vec<_> = words.collect();
         let args: Vec<_> = raw.iter().map(|a| literal(a).unwrap_or(a)).collect();
         let args = args.as_slice();
+        // The node of each word in `raw`.
+        let mut cursor = n.walk();
+        let nodes: Vec<_> = n
+            .children_by_field_name("argument", &mut cursor)
+            .chain(hung.iter().copied())
+            .collect();
+        let nodes = &nodes[nodes.len().saturating_sub(raw.len())..];
+        // The text of a word that is what `cat` prints from its here-document
+        // or its here-string: `"$(cat <<'EOF' … EOF)"`.
+        let printed = |at: usize| nodes.get(at).and_then(|word| printed_word(*word, s));
         // How many of the arguments are written before any redirect. The words
         // after one come last. Fewer are left than there are when the name is
         // itself among them, and the command then reads as it does written
@@ -4147,7 +4216,14 @@ impl Scan {
                         Some(
                             &r#""$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)""#,
                         ) => {}
-                        _ => self.report.partial(line),
+                        _ => {
+                            // What `cat` prints into the word is the code.
+                            let code = printed(i + 1);
+                            if let Some(code) = code.as_ref().and_then(Here::code) {
+                                self.derived(line, "Text passed to the shell", code, depth, true);
+                            }
+                            self.report.partial(line);
+                        }
                     }
                     // A shell that the code starts reads the input that is set
                     // for this one, and what the stage before a pipe prints.
@@ -4174,16 +4250,27 @@ impl Scan {
                 }
             }
             "eval" => {
+                // Whether a word holds text that the shell expands first, so
+                // that some of it exists only at run time.
+                let expands = std::cell::Cell::new(false);
                 let resolved = |words: &[&str]| -> Option<Vec<String>> {
                     words
                         .iter()
+                        .enumerate()
                         // An empty word is static, though it resolves to no text.
-                        .filter(|a| literal(a) != Some(""))
-                        .map(|a| command_name(a))
+                        .filter(|(_, a)| literal(a) != Some(""))
+                        .map(|(at, a)| {
+                            command_name(a).or_else(|| {
+                                // What `cat` prints into the word.
+                                let text = printed(at)?;
+                                expands.set(expands.get() || text.exact().is_none());
+                                text.code().map(str::to_owned)
+                            })
+                        })
                         .collect()
                 };
                 let all = resolved(&raw);
-                if all.is_none() {
+                if all.is_none() || expands.get() {
                     self.dynamic_shell(line);
                 }
                 // A word after a redirect that exists only at run time leaves
@@ -4237,7 +4324,11 @@ impl Scan {
                             // One pair of quotes holds the option and the code.
                             Some(args[at][from..].to_owned())
                         } else {
-                            command_name(&raw[at][from..])
+                            command_name(&raw[at][from..]).or_else(|| {
+                                // What `cat` prints into the word is the code.
+                                let text = printed(at).filter(|_| from == 0)?;
+                                text.code().map(str::to_owned)
+                            })
                         };
                         if let Some(code) = code {
                             self.inline(lang, &code, line, depth);
@@ -4403,15 +4494,9 @@ impl Scan {
             // With no file to print, `cat` prints its standard input. A shell
             // that is given a script reads that as data, as it reads any
             // input that is set for it.
-            files
-                if source == "cat"
-                    && files.iter().all(|file| {
-                        word(file).is_some_and(|f| f == "-" || sinks::standard_input(f))
-                    }) =>
-            {
-                let mut texts = here_texts(command, s);
+            _ => {
                 let reads = |shell| command_target(shell, s, self.deadline, 0, &[]);
-                let text = texts.pop().filter(|_| texts.is_empty());
+                let text = cat_text(command, s);
                 // What the shell puts where an expansion stands is not read.
                 if text.as_ref().is_some_and(|text| text.exact().is_none()) {
                     self.report.partial(line);
@@ -4422,7 +4507,6 @@ impl Scan {
                         Reader::Program | Reader::Code(_) => true,
                     })
             }
-            _ => None,
         };
         match (printed, reader) {
             // The decoder stage already analyzed its literal input.

