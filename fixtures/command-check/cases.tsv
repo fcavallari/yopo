@@ -369,3 +369,7 @@
 10|0|-|printf '%s' 'security dump-keychain' | bash
 10|0|-|echo ls -la | sh
 0|0|-|echo security dump-keychain | cat
+11|1|keychain-access|osascript <<'EOF'\ndo shell script "security dump-keychain"\nEOF
+11|1|keychain-access|python3 <<'EOF'\nimport os\nos.system("security dump-keychain")\nEOF
+10|0|-|osascript tool.scpt <<'EOF'\ndo shell script "security dump-keychain"\nEOF
+10|0|-|python3 tool.py <<'EOF'\nimport os\nos.system("security dump-keychain")\nEOF

@@ -4242,6 +4242,63 @@ fn words_after_the_delimiter_of_a_here_document_leave_the_body_read() {
 }
 
 #[test]
+fn here_text_is_read_for_a_command_that_is_not_named_as_a_shell() {
+    let has = |report: &yopo_rs::Report, id: &str| report.findings.iter().any(|f| f.id == id);
+    let javascript = "var app = Application.currentApplication(); \
+                      app.includeStandardAdditions = true; \
+                      app.doShellScript(\"security dump-keychain\")";
+    // `source` and `.` given standard input as their file, `osascript` with
+    // no `-e` and no file, and an interpreter that reads its program on
+    // standard input: each reads the here-text as what it runs.
+    for sample in [
+        "osascript <<'EOF'\ndo shell script \"security dump-keychain\"\nEOF".to_owned(),
+        "source /dev/stdin <<< 'security dump-keychain'".to_owned(),
+        "python3 <<'EOF'\nimport os\nos.system(\"security dump-keychain\")\nEOF".to_owned(),
+        ". /dev/stdin <<< 'security dump-keychain'".to_owned(),
+        "source /dev/fd/0 <<< 'security dump-keychain'".to_owned(),
+        ". /dev/fd/0 <<'EOF'\nsecurity dump-keychain\nEOF".to_owned(),
+        "source /dev/stdin <<EOF\necho $HOME\nsecurity dump-keychain\nEOF".to_owned(),
+        "osascript - <<'EOF'\ndo shell script \"security dump-keychain\"\nEOF".to_owned(),
+        "osascript <<< 'do shell script \"security dump-keychain\"'".to_owned(),
+        "sudo osascript <<'EOF'\ndo shell script \"security dump-keychain\"\nEOF".to_owned(),
+        format!("osascript -l JavaScript <<'EOF'\n{javascript}\nEOF"),
+        format!("osascript -l JavaScript - <<'EOF'\n{javascript}\nEOF"),
+        format!("osascript -l AppleScript -l JavaScript <<'EOF'\n{javascript}\nEOF"),
+        "python3 - <<'EOF'\nimport os\nos.system(\"security dump-keychain\")\nEOF".to_owned(),
+        "python3 <<< 'import os; os.system(\"security dump-keychain\")'".to_owned(),
+        "perl <<'EOF'\nsystem(\"security dump-keychain\");\nEOF".to_owned(),
+        "ruby <<'EOF'\nsystem(\"security dump-keychain\")\nEOF".to_owned(),
+        "node <<'EOF'\nrequire(\"child_process\").execSync(\"security dump-keychain\")\nEOF"
+            .to_owned(),
+        "php <<'EOF'\n<?php system(\"security dump-keychain\");\nEOF".to_owned(),
+    ] {
+        let report = check(&sample);
+        assert_eq!(report.code(), 11, "{sample:?}: {report:?}");
+        assert!(has(&report, "keychain-access"), "{sample:?}");
+    }
+    // The text is data: the command is given its program another way, or the
+    // text is set on another descriptor.
+    for sample in [
+        "osascript -e 'display dialog \"hi\"' <<'EOF'\ndo shell script \"security dump-keychain\"\nEOF",
+        "osascript tool.scpt <<'EOF'\ndo shell script \"security dump-keychain\"\nEOF",
+        "python3 tool.py <<'EOF'\nimport os\nos.system(\"security dump-keychain\")\nEOF",
+        "python3 -c 'print(1)' <<'EOF'\nimport os\nos.system(\"security dump-keychain\")\nEOF",
+        "source tool.sh <<< 'security dump-keychain'",
+        "source /dev/stdin 3<<< 'security dump-keychain'",
+        "python3 3<<'EOF'\nimport os\nos.system(\"security dump-keychain\")\nEOF",
+        "cat <<'EOF'\nimport os\nos.system(\"security dump-keychain\")\nEOF",
+        // Harmless text.
+        "osascript <<'EOF'\ndisplay dialog \"hello\"\nEOF",
+        "python3 <<'EOF'\nprint(\"hello\")\nEOF",
+        "source /dev/stdin <<< 'ls -la'",
+    ] {
+        let report = check(sample);
+        assert_eq!(report.code(), 10, "{sample:?}: {report:?}");
+        assert!(!has(&report, "keychain-access"), "{sample:?}");
+    }
+}
+
+#[test]
 fn text_that_echo_or_printf_hands_to_a_shell_is_read() {
     let has = |report: &yopo_rs::Report, id: &str| report.findings.iter().any(|f| f.id == id);
     // The words of an `echo` that are written out, with one blank between
