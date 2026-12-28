@@ -1112,13 +1112,27 @@ fn substitutes(code: &str) -> bool {
     code.contains('`') || ["$(", "<(", ">("].iter().any(|mark| code.contains(mark))
 }
 
-/// Whether the text holds an expansion that changes the value of what it
-/// names, as `${f%.pub}` does, and so can turn one name into another.
+/// Whether the text holds an expansion that can turn one name into another:
+/// `${…}` with more than a name in it, as `${f%.pub}`, or a name that `zsh`
+/// changes by what follows it, as `$f:r`, `$f[1,-5]` and `$f(:r)` do.
 fn rewrites(code: &str) -> bool {
-    code.match_indices("${").any(|(at, mark)| {
-        let rest = &code[at + mark.len()..];
-        rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .is_none_or(|end| !rest[end..].starts_with('}'))
+    code.match_indices('$').any(|(at, _)| {
+        let rest = &code[at + 1..];
+        let (rest, braced) = match rest.strip_prefix('{') {
+            Some(inside) => (inside, true),
+            None => (rest, false),
+        };
+        let mut after = rest.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
+        if braced {
+            match after.strip_prefix('}') {
+                Some(left) => after = left,
+                None => return true,
+            }
+        }
+        after.starts_with(['[', '('])
+            || after.strip_prefix(':').is_some_and(|modifier| {
+                modifier.starts_with(|c: char| c.is_ascii_alphabetic() || c == '&')
+            })
     })
 }
 
@@ -1153,11 +1167,12 @@ fn is_variable(path: &str, name: &str) -> bool {
 
 /// Whether the text changes what a selection is read from: it sets
 /// `GREP_OPTIONS`, which `grep` obeys, or `PATH` or `FPATH`, or a file that a
-/// shell reads as it starts or a function that it takes from its environment,
-/// or `IFS` to something, which splits what a substitution prints, or it
-/// writes into the tables of functions and aliases of `zsh`. Quotes and
-/// backslashes are taken out first. A name that is put together as the text
-/// runs is not seen.
+/// shell reads as it starts, a function that it takes from its environment or
+/// a command that it runs before a prompt, or `IFS` to something, which splits
+/// what a substitution prints, or it writes into the tables of functions and
+/// aliases of a shell. Quotes and backslashes are taken out first. A name that
+/// is put together as the text runs is not seen, and the list is one of the
+/// ways that are known: it cannot hold all of them.
 pub(crate) fn changes_selections(text: &str) -> bool {
     let plain: String = text
         .chars()
@@ -1175,6 +1190,9 @@ pub(crate) fn changes_selections(text: &str) -> bool {
         "BASH_ENV",
         "BASH_FUNC_",
         "ZDOTDIR",
+        "BASH_ALIASES",
+        "BASH_CMDS",
+        "PROMPT_COMMAND",
     ]
     .iter()
     .any(|mark| plain.contains(mark))
@@ -1982,16 +2000,19 @@ impl Scan {
             true => file == placeholder.text,
             false => file.contains(&placeholder.text),
         };
+        let sources: Vec<&str> = operands.filter(|file| !remote_place(file)).collect();
         // A `.pub` behind the placeholder names a public key, as for `curl`.
-        let mut sent = operands
-            .filter(|file| {
-                stands(file) && !remote_place(file) && stands_for_file(file, &placeholder.text)
-            })
-            .peekable();
-        if !remote_place(destination) || sent.peek().is_none() {
+        let sends_names = sources
+            .iter()
+            .any(|file| stands(file) && stands_for_file(file, &placeholder.text));
+        if !remote_place(destination) || !sends_names {
             return;
         }
-        let as_read = sent.all(|file| file == placeholder.text);
+        // A selection of public keys is all that is copied only where no other
+        // file of this computer is. A number is the value of an option.
+        let as_read = sources.iter().all(|file| {
+            *file == placeholder.text || file.bytes().all(|byte| byte.is_ascii_digit())
+        });
         match feeds.names(n, s, self.deadline) {
             Some(names) if self.sends_store(names, as_read, line) => self.upload_sensitive(line),
             Some(_) => (),
