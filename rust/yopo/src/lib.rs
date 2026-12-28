@@ -3913,7 +3913,7 @@ impl Scan {
                 break;
             }
             if p.kind() == "heredoc_redirect" && inner.kind() == "heredoc_body" {
-                here = Some(p).filter(|_| substitution);
+                here = substitution.then_some(p);
                 ancestor = None;
                 break;
             }
