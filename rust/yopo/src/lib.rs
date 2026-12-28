@@ -356,7 +356,7 @@ struct Scan {
     /// names they are handed are a selection of public keys. `None` once the
     /// text gives a command another meaning: no selection is read then, and
     /// the uploads on these lines are reported as those of a store.
-    public_keys: Option<Vec<usize>>,
+    public_keys: Option<Vec<(report::Position, usize)>>,
     /// Whether the layer being read is the text as given, or the code argument
     /// of a shell that runs as its own process. Text from any other origin,
     /// such as `eval`, can run inside a substitution that its tree lacks.

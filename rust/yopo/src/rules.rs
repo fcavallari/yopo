@@ -1942,14 +1942,15 @@ impl Scan {
 
     /// Whether the names that reach an upload are those of a store. A selection
     /// of public keys is none, where each name is sent as it is, with `whole`,
-    /// and the text gives no command another meaning. Its line is kept, for the
-    /// text may do so further on.
+    /// and the text gives no command another meaning. Where the upload stands
+    /// is kept, for the text may do so further on.
     fn sends_store(&mut self, names: Names, whole: bool, line: usize) -> bool {
         match (names, &mut self.public_keys) {
             (Names::Plain, _) => false,
-            (Names::Public, Some(lines)) if whole => {
-                if lines.last() != Some(&line) {
-                    lines.push(line);
+            (Names::Public, Some(sent)) if whole => {
+                let upload = (self.report.evidence.position, line);
+                if sent.last() != Some(&upload) {
+                    sent.push(upload);
                 }
                 false
             }
@@ -1960,8 +1961,18 @@ impl Scan {
     /// Read no selection of public keys from here on, and report the uploads
     /// that were read as ordinary ones because of one.
     pub(super) fn distrust_selections(&mut self) {
-        for line in self.public_keys.take().unwrap_or_default() {
+        for (position, line) in self.public_keys.take().unwrap_or_default() {
+            let here = std::mem::replace(&mut self.report.evidence.position, position);
+            // The report of the upload of a store takes the place of that of
+            // the ordinary upload.
+            let ordinary = self.report.findings.iter().position(|finding| {
+                finding.id == "upload" && finding.position == position && finding.line == line
+            });
+            if let Some(at) = ordinary {
+                self.report.findings.remove(at);
+            }
             self.upload_sensitive(line);
+            self.report.evidence.position = here;
         }
     }
 
