@@ -341,7 +341,7 @@ impl Scan {
         self.remaining -= source.len();
         let parent = self.report.evidence.position;
         let Some(layer) = self.report.preview(line, "Inline AppleScript", source) else {
-            self.unread(line);
+            self.unshown(line, |scan| scan.script(source, Some(line), depth + 1));
             return;
         };
         self.report.evidence.position.layer = layer;

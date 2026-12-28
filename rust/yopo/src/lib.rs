@@ -214,6 +214,32 @@ impl Report {
             "Some of the text is dynamic, invalid or unsupported.",
         );
     }
+    /// Move what was found after the first `findings` findings and the first
+    /// `indicators` indicators to the current position. It was found in a text
+    /// that has no layer of its own, so its rows are not rows of any text
+    /// that the report shows.
+    fn unshown(&mut self, findings: usize, indicators: usize) {
+        let position = self.evidence.position;
+        let mut at = findings.min(self.findings.len());
+        while at < self.findings.len() {
+            let (before, rest) = self.findings.split_at_mut(at);
+            let found = &mut rest[0];
+            found.position = position;
+            // The same finding at the same place is reported once.
+            if before.iter().any(|f| {
+                f.id == found.id
+                    && f.level >= found.level
+                    && (f.id == "partial" || (f.position == position && f.line == found.line))
+            }) {
+                self.findings.remove(at);
+            } else {
+                at += 1;
+            }
+        }
+        for indicator in self.evidence.indicators.iter_mut().skip(indicators) {
+            indicator.position = position;
+        }
+    }
 }
 
 pub fn check(input: &str) -> Report {
@@ -3774,10 +3800,28 @@ impl Scan {
             self.layer(text, depth + 1, Some(line));
             self.report.evidence.position = parent;
         } else {
-            // No layer is left for it.
-            self.unread(line);
+            self.unshown(line, |scan| scan.layer(text, depth + 1, Some(line)));
         }
         self.own_shell = outer;
+    }
+    /// Read a nested text at `line` that the report has no layer left to
+    /// show, and the report says so. The text is still read for what it does:
+    /// texts that find nothing must not use up the layers and hide a later one
+    /// that does. What `read` finds is reported at the place of the text.
+    fn unshown(&mut self, line: usize, read: impl FnOnce(&mut Self)) {
+        let parent = self.report.evidence.position;
+        self.unread(line);
+        let findings = self.report.findings.len();
+        let indicators = self.report.evidence.indicators.len();
+        let runs = self.runs.len();
+        read(self);
+        self.report.evidence.position = parent;
+        self.report.unshown(findings, indicators);
+        // A command that a `find` in this text runs is read later, and it is
+        // reported at the place of the text too.
+        for run in self.runs.iter_mut().skip(runs) {
+            run.position = parent;
+        }
     }
     fn layer(&mut self, s: &str, depth: usize, origin: Option<usize>) {
         let line = origin.unwrap_or(1);
