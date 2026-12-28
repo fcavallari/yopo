@@ -406,16 +406,32 @@ pub(crate) fn keeps_output(n: Node<'_>, s: &str, deadline: Instant) -> bool {
     let mut cursor = n.walk();
     n.kind() == "redirected_statement"
         && n.children_by_field_name("redirect", &mut cursor)
-            .all(|redirect| {
-                Instant::now() <= deadline
-                    && redirect.kind() == "file_redirect"
-                    && match redirect.child_by_field_name("descriptor") {
-                        Some(descriptor) => matches!(&s[descriptor.byte_range()], "0" | "2"),
-                        // Without a number, `<` means standard input. The other
-                        // operators mean standard output.
-                        None => s[redirect.byte_range()].starts_with('<'),
-                    }
-            })
+            .all(|redirect| Instant::now() <= deadline && leaves_output(redirect, s))
+}
+
+/// Whether the redirect `n` leaves standard output where it goes. A here-string
+/// and a here-document are read, so they do unless they name standard output.
+/// The grammar hangs a redirect that follows the start of a here-document on
+/// that here-document, and it counts too.
+fn leaves_output(n: Node<'_>, s: &str) -> bool {
+    let descriptor = n
+        .child_by_field_name("descriptor")
+        .map(|descriptor| &s[descriptor.byte_range()]);
+    match (n.kind(), descriptor) {
+        ("file_redirect", Some(descriptor)) => matches!(descriptor, "0" | "2"),
+        // Without a number, `<` means standard input. The other operators
+        // mean standard output.
+        ("file_redirect", None) => s[n.byte_range()].starts_with('<'),
+        ("herestring_redirect", descriptor) => descriptor != Some("1"),
+        ("heredoc_redirect", descriptor) => {
+            let mut cursor = n.walk();
+            descriptor != Some("1")
+                && n.children(&mut cursor)
+                    .filter(|part| part.kind().ends_with("_redirect"))
+                    .all(|part| leaves_output(part, s))
+        }
+        _ => false,
+    }
 }
 
 /// The command that a pipeline stage runs: the one whose output goes to the
@@ -586,10 +602,10 @@ impl Feeds {
         {
             stage = parent;
         }
-        let Some(pipeline) = stage.parent().filter(|p| p.kind() == "pipeline") else {
-            return Some(stage.id());
-        };
-        if self.read.insert(pipeline.id()) {
+        let pipeline = stage.parent().filter(|p| p.kind() == "pipeline");
+        if let Some(pipeline) = pipeline
+            && self.read.insert(pipeline.id())
+        {
             let mut cursor = pipeline.walk();
             let mut previous: Option<Stage<'_>> = None;
             for child in pipeline.named_children(&mut cursor) {
@@ -600,36 +616,57 @@ impl Feeds {
                     continue;
                 }
                 let command = stage_command(child, s);
-                // Behind `xargs`, a command takes the stage before as arguments.
-                let reads = !command.as_ref().is_some_and(|stage| stage.reads_pipe);
-                if let Some(Stage {
-                    name, words, own, ..
-                }) = previous
-                {
-                    if reads_store(&name, &words, s) {
-                        let stages = if reads {
-                            &mut self.fed
-                        } else {
-                            &mut self.handed
-                        };
-                        stages.insert(child.id());
-                    }
-                    if !reads && names_store(&words, s) {
-                        self.named.insert(child.id());
-                    }
-                    // The only word, or the only one written before a redirect:
-                    // a word after it leaves that one to read.
-                    if reads
-                        && matches!(name.as_str(), "echo" | "printf")
-                        && let ([only], _) | (_, [only]) = (words.as_slice(), &words[..own])
-                    {
-                        self.printed.insert(child.id(), only.byte_range());
-                    }
+                if let Some(previous) = previous {
+                    self.follows(child.id(), &previous, command.as_ref(), s);
                 }
                 previous = command;
             }
         }
+        // The stage before the first one, where the pipe between them follows
+        // the start of a here-document. The grammar hangs that pipe on the
+        // here-document, apart from the pipeline that is walked above.
+        let first = pipeline.is_none_or(|pipeline| {
+            pipeline
+                .named_child(0)
+                .is_some_and(|first| first.id() == stage.id())
+        });
+        if first
+            && self.read.insert(stage.id())
+            && let Some(previous) = super::hung_stage_before(n, s, deadline)
+            && let Some(previous) = stage_command(previous, s)
+        {
+            self.follows(stage.id(), &previous, stage_command(stage, s).as_ref(), s);
+        }
         Some(stage.id())
+    }
+
+    /// Record what the stage `id`, which runs `command`, is fed by `previous`,
+    /// the stage before it.
+    fn follows(&mut self, id: usize, previous: &Stage<'_>, command: Option<&Stage<'_>>, s: &str) {
+        let Stage {
+            name, words, own, ..
+        } = previous;
+        // Behind `xargs`, a command takes the stage before as arguments.
+        let reads = !command.is_some_and(|stage| stage.reads_pipe);
+        if reads_store(name, words, s) {
+            let stages = if reads {
+                &mut self.fed
+            } else {
+                &mut self.handed
+            };
+            stages.insert(id);
+        }
+        if !reads && names_store(words, s) {
+            self.named.insert(id);
+        }
+        // The only word, or the only one written before a redirect: a word
+        // after it leaves that one to read.
+        if reads
+            && matches!(name.as_str(), "echo" | "printf")
+            && let ([only], _) | (_, [only]) = (words.as_slice(), &words[..*own])
+        {
+            self.printed.insert(id, only.byte_range());
+        }
     }
 }
 

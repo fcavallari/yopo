@@ -230,7 +230,16 @@ fn code(line: &str, blocks: &mut usize) -> String {
     out
 }
 impl Scan {
-    pub(super) fn applescript(&mut self, raw: &[&str], line: usize, depth: usize) {
+    /// Read the AppleScript that `osascript` is given: the texts after `-e`
+    /// among its words `raw`, or, with none, each script in `typed`, which a
+    /// here-string or a here-document sets on its standard input.
+    pub(super) fn applescript(
+        &mut self,
+        raw: &[&str],
+        typed: &[String],
+        line: usize,
+        depth: usize,
+    ) {
         self.report.add(
             line,
             0,
@@ -314,21 +323,29 @@ impl Scan {
             self.report.partial(line);
         }
         if parts.is_empty() {
+            for source in typed {
+                self.written_script(source, line, depth);
+            }
             return;
         }
-        let source = parts.join("\n");
+        self.written_script(&parts.join("\n"), line, depth);
+    }
+
+    /// Read `source`, an AppleScript that is written out, as a layer of its
+    /// own.
+    fn written_script(&mut self, source: &str, line: usize, depth: usize) {
         if source.len() > self.remaining {
             self.unread(line);
             return;
         }
         self.remaining -= source.len();
         let parent = self.report.evidence.position;
-        let Some(layer) = self.report.preview(line, "Inline AppleScript", &source) else {
+        let Some(layer) = self.report.preview(line, "Inline AppleScript", source) else {
             self.unread(line);
             return;
         };
         self.report.evidence.position.layer = layer;
-        self.script(&source, Some(line), depth + 1);
+        self.script(source, Some(line), depth + 1);
         self.report.evidence.position = parent;
     }
 
