@@ -431,7 +431,10 @@ struct Layer {
     /// The texts that `cat` or `tee` writes into a file from text that is
     /// written out, by the last part of the file's path: a command of the
     /// same text that runs that file later runs them.
-    saved: HashMap<String, Vec<String>>,
+    /// Each text is read once for each kind of command that runs the file.
+    saved: HashMap<String, Vec<(String, Vec<Sink>)>>,
+    /// How much text `saved` holds.
+    saved_size: usize,
 }
 
 /// What a command does with a substitution among its words. The words are given
@@ -5094,8 +5097,18 @@ fn substituted(n: Node<'_>, source: &str, deadline: Instant, layer: &mut Layer) 
         // The target of a redirect feeds a stream. It is not an argument. The
         // stream can be the standard input of a sink.
         if word.kind() == "process_substitution" && enclosing.kind() == "file_redirect" {
-            if let Some(found) = numbered_target(enclosing, word, source, deadline) {
-                return Some(found);
+            // Every command inside the substitution asks, and the answer is
+            // worked out once, by the redirect.
+            let numbered = match layer.fed.get(&enclosing.id()) {
+                Some(known) => *known,
+                None => {
+                    let found = numbered_target(enclosing, word, source, deadline);
+                    layer.fed.insert(enclosing.id(), found);
+                    found
+                }
+            };
+            if numbered.is_some() {
+                return numbered;
             }
             let reader = fed_reader(enclosing, word, source)?;
             return reader_target(reader, source, deadline, &mut layer.fed);
@@ -5669,14 +5682,21 @@ impl Scan {
         // /tmp/x.sh`.
         if !xargs && !layer.saved.is_empty() {
             for word in nodes {
-                let saved = literal(&s[word.byte_range()])
+                let Some(file) = literal(&s[word.byte_range()])
                     .map(basename)
-                    .and_then(|file| layer.saved.get(file))
-                    .cloned();
-                if let Some(texts) = saved
-                    && layer.uses(n, s, self.deadline).files.contains(&word.id())
-                {
-                    run_files.extend(texts);
+                    .filter(|file| layer.saved.contains_key(*file))
+                else {
+                    continue;
+                };
+                let uses = layer.uses(n, s, self.deadline);
+                let Some(sink) = uses.sink.filter(|_| uses.files.contains(&word.id())) else {
+                    continue;
+                };
+                for (text, read) in layer.saved.get_mut(file).into_iter().flatten() {
+                    if !read.contains(&sink) {
+                        read.push(sink);
+                        run_files.push(text.clone());
+                    }
                 }
             }
         }
@@ -5691,10 +5711,21 @@ impl Scan {
                     statement = parent;
                 }
                 let text = stage_text(statement, s, self.deadline, false, &mut self.before);
-                if let Some(text) = text {
-                    for file in files {
+                // A few texts are kept for each file, and no more text in
+                // all than Yopo reads as input.
+                const KEPT: usize = 4;
+                'files: for file in files {
+                    for text in text.iter().flat_map(|text| &text.texts) {
                         let saved = layer.saved.entry(file.to_owned()).or_default();
-                        saved.extend(text.texts.iter().cloned());
+                        if saved.iter().any(|(kept, _)| kept == text) {
+                            continue;
+                        }
+                        if saved.len() >= KEPT || layer.saved_size + text.len() > LIMIT {
+                            self.report.partial(line);
+                            break 'files;
+                        }
+                        layer.saved_size += text.len();
+                        saved.push((text.clone(), Vec::new()));
                     }
                 }
             }

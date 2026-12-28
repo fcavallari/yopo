@@ -549,9 +549,26 @@ fn stage_node(stage: Node<'_>) -> Option<Node<'_>> {
 /// passes it on, puts it in order, takes a part of it, encodes it or
 /// compresses it. What a store holds is then still what leaves it, as in `cat
 /// ~/.ssh/id_rsa | base64 | curl -d @- …`. Which options it is given is not
-/// asked, nor whether it reads a file of its own in place of the pipe.
-fn relays(stage: &Stage<'_>) -> bool {
+/// asked, nor whether it reads a file of its own in place of the pipe, with
+/// two exceptions: `openssl` that makes a digest and `grep` that counts print
+/// something else.
+fn relays(stage: &Stage<'_>, s: &str) -> bool {
+    let has = |test: fn(&str) -> bool| stage.words.iter().any(|word| test(&s[word.byte_range()]));
+    let other = match stage.name.as_str() {
+        "openssl" => has(|word| {
+            matches!(
+                word,
+                "dgst" | "md5" | "sha1" | "sha224" | "sha256" | "sha384" | "sha512"
+            )
+        }),
+        "grep" | "egrep" | "fgrep" => has(|word| {
+            word == "--count"
+                || (word.starts_with('-') && !word.starts_with("--") && word.contains('c'))
+        }),
+        _ => false,
+    };
     !stage.reads_pipe
+        && !other
         && matches!(
             stage.name.as_str(),
             "cat"
@@ -614,15 +631,29 @@ fn command_reads_store(command: Node<'_>, stage: &Stage<'_>, s: &str) -> bool {
                 }) && run.iter().any(|word| text(word) == "{}")
             });
     }
-    if !relays(stage) {
+    if !relays(stage, s) {
         return false;
     }
     let store = |word: &Node<'_>| {
         let path = path_text(&s[word.byte_range()]);
         path.starts_with(['/', '~', '.', '$']) && store_file(&path)
     };
-    (!matches!(stage.name.as_str(), "tee" | "tr") && stage.words.iter().any(store))
-        || super::input_files(command, s).iter().any(store)
+    if !matches!(stage.name.as_str(), "tee" | "tr") && stage.words.iter().any(store) {
+        return true;
+    }
+    // A redirect is written among the words of the command or after them, up
+    // to the end of the stage. The statements around the command are asked
+    // only where the text has one, since each such question costs as much as
+    // the command lies deep.
+    let mut cursor = command.walk();
+    let own = command
+        .children(&mut cursor)
+        .any(|part| part.kind() == "file_redirect");
+    let hung = s.as_bytes()[command.end_byte()..]
+        .iter()
+        .take_while(|byte| !matches!(byte, b'\n' | b'|' | b';'))
+        .any(|byte| *byte == b'<');
+    (own || hung) && super::input_files(command, s).iter().any(store)
 }
 
 /// The statements of the command substitutions among the parts of `word`,
@@ -727,7 +758,7 @@ fn any_prints_store(mut nodes: Vec<Node<'_>>, s: &str, deadline: Instant) -> boo
                     .collect();
                 for stage in stages.into_iter().rev() {
                     nodes.push(stage);
-                    if !stage_command(stage, s).is_some_and(|stage| relays(&stage)) {
+                    if !stage_command(stage, s).is_some_and(|stage| relays(&stage, s)) {
                         break;
                     }
                 }
@@ -1362,6 +1393,8 @@ impl Feeds {
             // Whether the stage before is fed what a store holds and prints
             // what it is fed.
             let mut relayed = false;
+            // Whether a stage of the pipeline is an upload, once it is asked.
+            let mut sending: Option<bool> = None;
             for child in pipeline.named_children(&mut cursor) {
                 if Instant::now() > deadline {
                     return None;
@@ -1374,10 +1407,27 @@ impl Feeds {
                 let reads = !command.as_ref().is_some_and(|stage| stage.reads_pipe);
                 // A stage that is no command is walked only for a command
                 // that can send what the stage prints, so that every other
-                // pipeline costs what it did.
-                let sends = command
-                    .as_ref()
-                    .is_some_and(|stage| matches!(stage.name.as_str(), "curl" | "wget"));
+                // pipeline costs what it did. A stage that prints what it
+                // reads can hand that on to one, so it asks too where the
+                // pipeline holds such a command.
+                let uploads = |stage: &Stage<'_>| matches!(stage.name.as_str(), "curl" | "wget");
+                let relaying = command.as_ref().is_some_and(|stage| relays(stage, s));
+                let mut sends = command.as_ref().is_some_and(uploads);
+                if relaying
+                    && !relayed
+                    && previous.as_ref().is_some_and(|(_, stage)| {
+                        stage
+                            .as_ref()
+                            .is_none_or(|stage| matches!(stage.name.as_str(), "echo" | "printf"))
+                    })
+                {
+                    sends = *sending.get_or_insert_with(|| {
+                        let mut cursor = pipeline.walk();
+                        pipeline
+                            .named_children(&mut cursor)
+                            .any(|stage| stage_command(stage, s).as_ref().is_some_and(uploads))
+                    });
+                }
                 let mut fed = false;
                 if let Some((before, stage)) = &previous {
                     let prints = relayed
@@ -1405,7 +1455,7 @@ impl Feeds {
                     }
                     fed = prints && reads;
                 }
-                relayed = fed && command.as_ref().is_some_and(relays);
+                relayed = fed && relaying;
                 // A stage that only passes lines on hands the names it is fed
                 // to the stage after it.
                 let passes = command.as_ref().is_some_and(|stage| passes_lines(stage, s));
