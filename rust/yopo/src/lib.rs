@@ -4159,10 +4159,12 @@ impl Scan {
         let raw = Vec::from(words);
         let args: Vec<_> = raw.iter().map(|a| literal(a).unwrap_or(a)).collect();
         let args = args.as_slice();
-        // The node of each word in `raw`.
+        // The node of each word in `raw`, which has no descriptor of a
+        // redirect among its words either.
         let mut cursor = n.walk();
         let nodes: Vec<_> = n
             .children_by_field_name("argument", &mut cursor)
+            .filter(|word| !descriptor(word, s))
             .chain(hung.iter().copied())
             .collect();
         let nodes = &nodes[nodes.len().saturating_sub(raw.len())..];
