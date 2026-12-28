@@ -4112,6 +4112,8 @@ fn words_after_the_delimiter_of_a_here_document_leave_the_body_read() {
         // Each one hides the next from the grammar, up to the fourth.
         "bash 0<<'EOF'\nls\nEOF\nbash 0<<'EOF'\nsecurity dump-keychain\nEOF",
         "bash 0<<'A'\nls\nA\nbash 0<<'B'\nls\nB\nbash 0<<'C'\nls\nC\nbash 0<<'D'\nsecurity dump-keychain\nD",
+        // The fifth is read as a here-document with no end line.
+        "bash 0<<'A'\nls\nA\nbash 0<<'B'\nls\nB\nbash 0<<'C'\nls\nC\nbash 0<<'D'\nls\nD\nbash 0<<'E'\nsecurity dump-keychain\nE",
     ] {
         let report = check(sample);
         assert_eq!(report.code(), 11, "{sample}: {report:?}");
@@ -4204,8 +4206,10 @@ fn words_after_the_delimiter_of_a_here_document_leave_the_body_read() {
         "cat <<'EOF' 2>&1 | tee log\nsecurity dump-keychain\nEOF",
         "bash tool.sh <<'EOF' ; true\nsecurity dump-keychain\nEOF",
         "bash tool.sh <<'EOF' 2>&1 | tee log\nsecurity dump-keychain\nEOF",
-        // A fifth here-document with a `0` in front of `<<` in one text.
-        "bash 0<<'A'\nls\nA\nbash 0<<'B'\nls\nB\nbash 0<<'C'\nls\nC\nbash 0<<'D'\nls\nD\nbash 0<<'E'\nsecurity dump-keychain\nE",
+        // A fifth here-document with a `0` in front of `<<` in one text is
+        // read as one with no end line, so the command after it is taken
+        // for a line of its body.
+        "cat 0<<'A'\nx\nA\ncat 0<<'B'\nx\nB\ncat 0<<'C'\nx\nC\ncat 0<<'D'\nx\nD\ncat 0<<'E'\nx\nE\nsecurity dump-keychain",
         // A word that follows the delimiter with no `;` before it is a word
         // of the command: here the script.
         "bash <<'EOF' tool.sh\nsecurity dump-keychain\nEOF",
@@ -4233,6 +4237,133 @@ fn words_after_the_delimiter_of_a_here_document_leave_the_body_read() {
         let report = check(sample);
         assert_eq!(report.code(), 11, "{sample}: {report:?}");
         assert!(has(&report, "keychain-access"), "{sample}");
+    }
+}
+
+#[test]
+fn a_here_document_with_no_end_line_is_read_to_the_end_of_the_text() {
+    let has = |report: &yopo_rs::Report, id: &str| report.findings.iter().any(|f| f.id == id);
+    // A shell that reads such text from a file warns and runs the body, which
+    // is every line after the one where the here-document starts.
+    for sample in [
+        "bash <<'EOF'\nsecurity dump-keychain",
+        "bash <<'EOF'\nsecurity dump-keychain\n",
+        "bash <<EOF\nsecurity dump-keychain",
+        "bash <<EOF\nsecurity dump-keychain\n",
+        "bash <<'EOF'\nsecurity dump-keychain\n\n\n",
+        "sudo bash <<'EOF'\necho start\nsecurity dump-keychain",
+        "sudo bash <<'EOF'\necho start\nsecurity dump-keychain\necho done\n",
+        "bash <<-EOF\n\tsecurity dump-keychain",
+        "bash <<-'EOF'\n\tsecurity dump-keychain\n",
+        // A line that only looks like the end line.
+        "bash <<'EOF'\nsecurity dump-keychain\nEOF2",
+        "bash <<'EOF'\nsecurity dump-keychain\n EOF\n",
+        // With the rest of what a here-document is read through.
+        "cat <<'EOF' | bash\nsecurity dump-keychain",
+        "cat <<'EOF' | sudo bash\nsecurity dump-keychain\n",
+        "cd /tmp && bash <<'EOF'\nsecurity dump-keychain",
+        "bash 0<<'EOF'\nsecurity dump-keychain",
+        "bash 0<<'EOF'\nsecurity dump-keychain\n",
+        "bash <<'EOF' ; true\nsecurity dump-keychain",
+        "bash <<'EOF' 2>&1 | tee log\nsecurity dump-keychain",
+        "{ bash; } <<'EOF'\nsecurity dump-keychain",
+        "source /dev/stdin <<'EOF'\nsecurity dump-keychain",
+        "python3 <<'EOF'\nimport os\nos.system(\"security dump-keychain\")",
+        "osascript <<'EOF'\ndo shell script \"security dump-keychain\"",
+        // In text that is itself read as shell text.
+        "bash -c 'bash <<EOF\nsecurity dump-keychain'",
+        "bash -c 'bash <<EOF\nsecurity dump-keychain\n'",
+        "echo ok\nbash <<'EOF'\nsecurity dump-keychain",
+    ] {
+        let report = check(sample);
+        assert_eq!(report.code(), 11, "{sample:?}: {report:?}");
+        assert!(has(&report, "keychain-access"), "{sample:?}");
+    }
+    // A command that follows a here-document with its end line is a command
+    // of the text, as before.
+    for sample in [
+        "cat <<'EOF'\nhello\nEOF\nsecurity dump-keychain",
+        "cat <<'EOF'\nhello\nEOF\nsecurity dump-keychain\n",
+    ] {
+        let report = check(sample);
+        assert_eq!(report.code(), 11, "{sample:?}: {report:?}");
+        assert!(has(&report, "keychain-access"), "{sample:?}");
+    }
+    for sample in [
+        // The body is data for a command that is no shell, or for a shell
+        // that has its program, or it is on another descriptor.
+        "cat <<'EOF'\nsecurity dump-keychain",
+        "cat <<'EOF'\nsecurity dump-keychain\n",
+        "cat <<'EOF'\nhello\nsecurity dump-keychain\n",
+        "cat > notes.txt <<EOF\nsecurity dump-keychain\n",
+        "bash tool.sh <<'EOF'\nsecurity dump-keychain",
+        "bash tool.sh <<'EOF'\nsecurity dump-keychain\n",
+        "bash 3<<'EOF'\nsecurity dump-keychain",
+        "bash 3<<'EOF'\nsecurity dump-keychain\n",
+        // A harmless body, and none.
+        "bash <<'EOF'\nls -la",
+        "bash <<'EOF'\nls -la\n",
+        "bash <<'EOF'",
+        "bash <<'EOF'\n",
+        "sudo bash <<'EOF'\nbrew update\nbrew upgrade",
+    ] {
+        let report = check(sample);
+        assert_eq!(report.code(), 10, "{sample:?}: {report:?}");
+        assert!(!has(&report, "keychain-access"), "{sample:?}");
+    }
+    // The same harmless here-document reads the same with and without its
+    // end line.
+    for body in [
+        "brew update\nbrew upgrade",
+        "echo installing\nmkdir -p ~/bin",
+    ] {
+        let whole = check(&format!("bash <<'EOF'\n{body}\nEOF"));
+        for open in [
+            format!("bash <<'EOF'\n{body}"),
+            format!("bash <<'EOF'\n{body}\n"),
+        ] {
+            let report = check(&open);
+            assert_eq!(report.code(), whole.code(), "{open:?}");
+            assert_eq!(report.risk(), whole.risk(), "{open:?}");
+        }
+    }
+}
+
+#[test]
+fn a_long_here_document_with_no_end_line_is_read_quickly() {
+    for (input, code) in [
+        (
+            format!("bash <<'EOF'\n{}", "security dump-keychain\n".repeat(5_000)),
+            11,
+        ),
+        (
+            format!(
+                "bash <<'EOF'\n{}security dump-keychain",
+                "echo hello\n".repeat(8_000)
+            ),
+            11,
+        ),
+        // Each here-document holds the next ones in its body.
+        ("bash <<'EOF'\nls\n".repeat(3_000), 10),
+        (
+            format!("{}security dump-keychain", "bash <<'EOF'\n".repeat(3)),
+            11,
+        ),
+        ("bash <<'EOF'\n".repeat(20_000), 10),
+        ("bash 0<<'EOF'\nls\n".repeat(3_000), 10),
+    ] {
+        let started = std::time::Instant::now();
+        let report = check(&input);
+        let elapsed = started.elapsed();
+        eprintln!(
+            "{} bytes of an open here-document, {elapsed:?}",
+            input.len()
+        );
+        assert_eq!(report.code(), code, "{} bytes", input.len());
+        assert!(
+            elapsed < std::time::Duration::from_millis(1500),
+            "an open here-document took {elapsed:?}"
+        );
     }
 }
 

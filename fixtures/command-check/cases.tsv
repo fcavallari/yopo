@@ -342,3 +342,7 @@
 10|0|-|cat <<'EOF' ; true\nsecurity dump-keychain\nEOF
 10|0|-|cat <<EOF 2>errors.txt | bash\nsecurity dump-keychain\nEOF
 10|0|-|bash 3<<'EOF'\nsecurity dump-keychain\nEOF
+11|1|keychain-access|bash <<'EOF'\nsecurity dump-keychain
+11|2|keychain-access|echo start\nsudo bash <<'EOF'\necho hello\nsecurity dump-keychain
+10|0|-|cat <<'EOF'\nsecurity dump-keychain
+10|0|-|bash tool.sh <<'EOF'\nsecurity dump-keychain

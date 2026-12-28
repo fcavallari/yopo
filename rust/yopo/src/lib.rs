@@ -631,6 +631,24 @@ fn hidden_pipes(root: Node<'_>, s: &str, deadline: Instant) -> Option<Vec<std::o
     }
 }
 
+/// Whether the last here-document in the tree has no closing line, so that
+/// its body runs to the end of the text.
+fn open_here_document(root: Node<'_>) -> bool {
+    let mut n = root;
+    while n.kind() != "heredoc_redirect" {
+        match n
+            .child_count()
+            .checked_sub(1)
+            .and_then(|last| n.child(last))
+        {
+            Some(last) => n = last,
+            None => return false,
+        }
+    }
+    n.child(n.child_count() - 1)
+        .is_some_and(|end| end.kind() == "heredoc_end" && end.byte_range().is_empty())
+}
+
 /// A layer as parsed. Where the grammar joined two lines, the text is parsed
 /// again with a `;` at the end of the first, which is how the shell reads it.
 struct Parsed {
@@ -641,12 +659,15 @@ struct Parsed {
     inserted: Vec<usize>,
     /// The first line that the grammar joined to the next, counted from one.
     joined: Option<usize>,
+    /// How long the text as given is. The parsed text can end in a line
+    /// break that it lacks.
+    len: usize,
 }
 
 impl Parsed {
     /// A place in the parsed text, as a place in the text as given.
     fn place(&self, at: usize) -> usize {
-        at - self.inserted.partition_point(|&before| before < at)
+        (at - self.inserted.partition_point(|&before| before < at)).min(self.len)
     }
 }
 
@@ -670,14 +691,32 @@ fn parse(s: &str, deadline: Instant) -> Option<Parsed> {
         text: None,
         inserted: Vec::new(),
         joined: None,
+        len: s.len(),
     };
-    // The text as given, with spaces in place of what the grammar does not
-    // read on the line where a here-document starts: a `0` in front of the
-    // `<<`, and a redirect of standard error in front of a `|`. It is as
-    // long as the text as given, so every place in it is the same place
-    // there. A here-document that the grammar misread hides the ones after
-    // it, so a later pass finds those. What the last pass leaves is read as
-    // the grammar reads it.
+    // A here-document with no closing line runs to the end of the text. The
+    // grammar reads its body when the text ends in a line break. Without
+    // one it reads the last line as words and gives an error, so the text is
+    // parsed with the line break added, and that tree is kept where it ends
+    // in such a here-document. Every place in the text as given stays where
+    // it is.
+    let mut respelled = None::<String>;
+    if !s.ends_with('\n') && s.contains("<<") && parsed.tree.root_node().has_error() {
+        let text = format!("{s}\n");
+        let tree = tree_of(&text)?;
+        if open_here_document(tree.root_node()) {
+            parsed.tree = tree;
+            parsed.text = Some(text.clone());
+            respelled = Some(text);
+        }
+    }
+    let s = respelled.as_deref().unwrap_or(s);
+    // The same text with spaces in place of what the grammar does not read
+    // on the line where a here-document starts: a `0` in front of the `<<`,
+    // and a redirect of standard error in front of a `|`. It is as long as
+    // the text was, so every place in it is the same place there. A
+    // here-document that the grammar misread hides the ones after it, so a
+    // later pass finds those. What the last pass leaves is read as the
+    // grammar reads it.
     let mut respelled = None::<String>;
     if s.contains("<<") && (s.contains("0<<") || s.contains("2>")) {
         for _ in 0..LINE_REPAIRS {
@@ -703,7 +742,9 @@ fn parse(s: &str, deadline: Instant) -> Option<Parsed> {
             parsed.tree = tree_of(&text)?;
             respelled = Some(text);
         }
-        parsed.text.clone_from(&respelled);
+        if respelled.is_some() {
+            parsed.text.clone_from(&respelled);
+        }
     }
     let s = respelled.as_deref().unwrap_or(s);
     if !s.contains('\n') {
@@ -1601,10 +1642,16 @@ fn here_document(n: Node<'_>, s: &str) -> Option<String> {
             _ => (),
         }
     }
-    // Without its closing line, the grammar did not find where the body ends.
-    end.filter(|end| !end.byte_range().is_empty())?;
+    // Without its closing line the body runs to the end of the text: a shell
+    // that reads such text from a file warns and hands the body on. Where the
+    // grammar gives no closing line and stops the body earlier, it did not
+    // find where the body ends.
+    let (body, end) = (body?, end?);
+    if end.byte_range().is_empty() && !s[body.end_byte()..].trim().is_empty() {
+        return None;
+    }
     let quoted = s[start?.byte_range()].contains(['\'', '"', '\\']);
-    let body = &s[body?.byte_range()];
+    let body = &s[body.byte_range()];
     if !quoted && body.contains(['$', '`']) {
         return None;
     }
