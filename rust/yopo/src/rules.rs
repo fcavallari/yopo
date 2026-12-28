@@ -548,36 +548,22 @@ fn stage_node(stage: Node<'_>) -> Option<Node<'_>> {
 /// Whether the options of `grep` ask for a count, as `getopt` reads them: a
 /// cluster ends at the first letter that takes a value, which is the rest of
 /// the word or the word after it. The options end at `--` or at the first
-/// word that is none, which is the pattern. A word that is quoted or holds
-/// something to expand is not read, and ends them too.
+/// word that is none, which is the pattern. A word that is not read, such
+/// as a long option that may take the next word, ends them too.
 fn grep_counts<'a>(mut words: impl Iterator<Item = &'a str>) -> bool {
     while let Some(word) = words.next() {
         if word == "--count" {
             return true;
         }
         if let Some(long) = word.strip_prefix("--") {
-            if long.is_empty() || long.contains(['\'', '"', '$', '`', '\\']) {
+            // A long option can take the word after it as its value, and it
+            // can be cut short, so only one that is joined to its value by a
+            // `=` is read past.
+            let joined = long
+                .split_once('=')
+                .is_some_and(|(name, _)| name.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'));
+            if !joined {
                 return false;
-            }
-            // The value of a long option is the word after it where no `=`
-            // joins the two.
-            if matches!(
-                long,
-                "regexp"
-                    | "file"
-                    | "max-count"
-                    | "after-context"
-                    | "before-context"
-                    | "binary-files"
-                    | "devices"
-                    | "directories"
-                    | "exclude"
-                    | "exclude-dir"
-                    | "exclude-from"
-                    | "include"
-                    | "label"
-            ) {
-                words.next();
             }
             continue;
         }
@@ -720,19 +706,7 @@ fn command_reads_store(command: Node<'_>, stage: &Stage<'_>, s: &str, deadline: 
     if !matches!(stage.name.as_str(), "tee" | "tr") && stage.words.iter().any(store) {
         return true;
     }
-    // A redirect is written among the words of the command or after them, up
-    // to the end of the stage. The statements around the command are asked
-    // only where the text has one, since each such question costs as much as
-    // the command lies deep.
-    let mut cursor = command.walk();
-    let own = command
-        .children(&mut cursor)
-        .any(|part| part.kind() == "file_redirect");
-    let hung = s.as_bytes()[command.end_byte()..]
-        .iter()
-        .take_while(|byte| !matches!(byte, b'\n' | b'|' | b';'))
-        .any(|byte| *byte == b'<');
-    (own || hung) && super::input_files(command, s).iter().any(store)
+    super::input_files(command, s).iter().any(store)
 }
 
 /// The statements of the command substitutions among the parts of `word`,
@@ -945,18 +919,9 @@ pub(super) fn takes_outer_input(n: Node<'_>, s: &str, deadline: Instant) -> bool
 /// Whether a file of a store is set as the standard input of the command `n`,
 /// as in `bash -c '…' < ~/.ssh/id_rsa`.
 pub(super) fn input_is_store(n: Node<'_>, s: &str) -> bool {
-    let mut cursor = n.walk();
-    let own = n
-        .children(&mut cursor)
-        .any(|part| part.kind() == "file_redirect");
-    let hung = s.as_bytes()[n.end_byte()..]
+    super::input_files(n, s)
         .iter()
-        .take_while(|byte| !matches!(byte, b'\n' | b'|' | b';'))
-        .any(|byte| *byte == b'<');
-    (own || hung)
-        && super::input_files(n, s)
-            .iter()
-            .any(|file| store_file(&path_text(&s[file.byte_range()])))
+        .any(|file| store_file(&path_text(&s[file.byte_range()])))
 }
 
 /// Whether a here-string or a here-document that is the standard input of
