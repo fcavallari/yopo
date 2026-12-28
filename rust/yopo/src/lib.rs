@@ -3663,12 +3663,13 @@ fn stdin_target(
             (reads.then_some(Target::Shell), false)
         }
         // The file of `source` is standard input, or a process substitution,
-        // whose commands may print the input.
+        // whose commands may print the input. With no file, `source` reads
+        // standard input in `fish`.
         Some(Sink::Source)
             if stage
                 .words
                 .first()
-                .is_some_and(|word| substitutes(*word) || sinks::standard_input(text(word))) =>
+                .is_none_or(|word| substitutes(*word) || sinks::standard_input(text(word))) =>
         {
             (Some(Target::Shell), false)
         }
@@ -3682,6 +3683,64 @@ fn stdin_target(
         }
         _ => (None, false),
     }
+}
+/// The code of `fish` with its substitutions written as the grammar here
+/// reads them: `fish` writes a command substitution as `(…)`, which becomes
+/// `$(…)`, and a process substitution as `(… | psub)`, which becomes `<(…)`.
+/// A parenthesis in quotes or behind a backslash stays as it is.
+fn fish_code(code: &str) -> String {
+    let mut out = String::with_capacity(code.len() + 8);
+    // Where each open parenthesis stands in `out`, if it was rewritten.
+    let mut opens: Vec<Option<usize>> = Vec::new();
+    let (mut single, mut double, mut escaped) = (false, false, false);
+    let mut before = None;
+    for c in code.chars() {
+        if escaped {
+            escaped = false;
+            out.push(c);
+            before = Some(c);
+            continue;
+        }
+        match c {
+            '\\' if !single => {
+                escaped = true;
+                out.push(c);
+            }
+            '\'' if !double => {
+                single = !single;
+                out.push(c);
+            }
+            '"' if !single => {
+                double = !double;
+                out.push(c);
+            }
+            '(' if !single && !double => {
+                if before == Some('$') {
+                    opens.push(None);
+                    out.push(c);
+                } else {
+                    opens.push(Some(out.len()));
+                    out.push_str("$(");
+                }
+            }
+            ')' if !single && !double => {
+                let file = opens.pop().flatten().and_then(|at| {
+                    let inner = out[at + 2..].trim_end();
+                    let stages = inner.strip_suffix("psub")?.trim_end().strip_suffix('|')?;
+                    Some((at, stages.trim_end().to_owned()))
+                });
+                if let Some((at, stages)) = file {
+                    out.truncate(at);
+                    out.push_str("<(");
+                    out.push_str(&stages);
+                }
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+        before = Some(c);
+    }
+    out
 }
 /// The kind of sink that runs what `stage` is fed on standard input: read by
 /// the command itself, or by `xargs` in front of it. `exact`, `copies` and the
@@ -6192,13 +6251,14 @@ impl Scan {
                                 Some(named) => self.handed_names.replace(named),
                                 None => self.handed_names.clone(),
                             };
-                            self.derived(
-                                line,
-                                "Text passed to the shell",
-                                literal(a).unwrap(),
-                                depth,
-                                true,
-                            );
+                            // `fish` writes its substitutions another way.
+                            let written = literal(a).unwrap();
+                            let code = if v == "fish" {
+                                fish_code(written)
+                            } else {
+                                written.to_owned()
+                            };
+                            self.derived(line, "Text passed to the shell", &code, depth, true);
                             self.handed_names = outer;
                         }
                         // The nested curl is analyzed independently by the AST walk.

