@@ -823,6 +823,14 @@ pub(crate) struct Feeds {
     loops: HashMap<usize, bool>,
 }
 
+/// Whether the path names the file that the text `named` stands for: `named`
+/// is in the path, and what follows it does not make the file a public key.
+/// The `.pub` of a placeholder such as `x.pub` goes when the name replaces it.
+fn stands_for_file(path: &str, named: &str) -> bool {
+    path.rsplit_once(named)
+        .is_some_and(|(_, after)| !after.ends_with(".pub"))
+}
+
 /// The variables that the path names, as `f` in `$f` and in `${f}`. Only the
 /// first few are given: a path names one or two.
 fn variables(path: &str) -> Vec<&str> {
@@ -1316,13 +1324,16 @@ impl Scan {
                 || here_text_holds_store(n, s, self.deadline);
             // The file can be one that a loop or `xargs` names, as below for
             // the file that an upload option names.
-            let private = || files.iter().filter(|file| !file.ends_with(".pub"));
             sensitive = sensitive
                 || self
                     .handed_names
                     .as_ref()
-                    .is_some_and(|named| private().any(|file| file.contains(named.as_str())));
-            for variable in private().flat_map(|file| variables(file)) {
+                    .is_some_and(|named| files.iter().any(|file| stands_for_file(file, named)));
+            for variable in files
+                .iter()
+                .filter(|file| !file.ends_with(".pub"))
+                .flat_map(|file| variables(file))
+            {
                 if sensitive {
                     break;
                 }
@@ -1385,20 +1396,22 @@ impl Scan {
         // loop hands on in its variable, as in `for f in ~/.ssh/id_*; do curl
         // -T "$f" …; done`, or that `xargs` puts into the code of a shell.
         if uploads && !sensitive {
-            // A path that ends in `.pub` is that of a public key, whatever
-            // the name in front of it is.
             let files = || {
                 values
                     .iter()
                     .filter_map(|(option, value, _)| named_file(option, value))
-                    .filter(|path| !path.ends_with(".pub"))
             };
             sensitive = self
                 .handed_names
                 .as_ref()
-                .is_some_and(|named| files().any(|path| path.contains(named.as_str())));
+                .is_some_and(|named| files().any(|path| stands_for_file(path, named)));
             let mut asked: Vec<&str> = Vec::new();
-            for variable in files().flat_map(variables) {
+            // A path that ends in `.pub` behind a variable is that of a
+            // public key, whatever name the variable holds.
+            for variable in files()
+                .filter(|path| !path.ends_with(".pub"))
+                .flat_map(variables)
+            {
                 if sensitive || asked.contains(&variable) {
                     continue;
                 }
