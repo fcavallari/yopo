@@ -4881,6 +4881,24 @@ fn a_here_document_with_no_end_line_is_read_to_the_end_of_the_text() {
             assert_eq!(report.risk(), whole.risk(), "{open:?}");
         }
     }
+    // The lines of a body are commands of their own. The grammar's error
+    // once joined these two into one command, which read as High risk; they
+    // read as the same two lines read alone, and as the same here-document
+    // reads with its end line.
+    let body = "ls | sort | cat\necho > /dev/tcp/localhost/5432";
+    let alone = check(body);
+    let whole = check(&format!("bash <<'EOF'\n{body}\nEOF"));
+    for open in [
+        format!("bash <<'EOF'\n{body}"),
+        format!("bash <<'EOF'\n{body}\n"),
+    ] {
+        let report = check(&open);
+        assert_eq!(report.code(), 10, "{open:?}: {report:?}");
+        assert!(has(&report, "reverse-shell"), "{open:?}");
+        assert_eq!(report.code(), alone.code(), "{open:?}");
+        assert_eq!(report.code(), whole.code(), "{open:?}");
+        assert_eq!(report.risk(), whole.risk(), "{open:?}");
+    }
 }
 
 #[test]
