@@ -18,7 +18,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use explain::{command_name, normalized_name};
 use rules::{Named, Upload};
 use sinks::{Lang, Sink, Stdin, Target};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 const FINDING_LIMIT: usize = 64;
@@ -317,6 +317,7 @@ pub(crate) fn analyze_local(input: &str, input_kind: Input) -> Report {
         shadowed: false,
         own_shell: true,
         unread: false,
+        runs: VecDeque::new(),
     };
     scan.report.evidence.position.row = 1;
     if matches!(input_kind, Input::AppleScript) {
@@ -324,6 +325,7 @@ pub(crate) fn analyze_local(input: &str, input_kind: Input) -> Report {
     } else {
         scan.layer(input, 0, None);
     }
+    scan.runs_of_find();
     scan.report
         .findings
         .sort_by_key(|f| std::cmp::Reverse((f.level, f.id != "partial")));
@@ -353,6 +355,18 @@ struct Scan {
     /// depth, a limit or the deadline, or not parsed. Text that was read and is
     /// unclear does not set this.
     unread: bool,
+    /// The commands that `find` runs, to read once the text around them is
+    /// read. They then take no layer, size or time from it.
+    runs: VecDeque<Run>,
+}
+
+/// A command that `find` runs, as a line of shell code, with the line, the
+/// position and the depth of the `find`.
+struct Run {
+    code: String,
+    line: usize,
+    position: report::Position,
+    depth: usize,
 }
 
 #[derive(Default)]
@@ -2251,12 +2265,27 @@ fn coded_command(
     }
     // The commands that `find` runs read its input.
     if stage.name == "find" {
-        return exec_runs(&stage.words, s).into_iter().find_map(|run| {
-            let run = run_stage(run, s)?;
-            fed_target(&run, s, true, deadline, copies)
-                .0
-                .or_else(|| coded_target(&run, s, deadline, depth))
-        });
+        // One that starts with a wrapper, or with `su`, is read as a line of
+        // code, which finds the shell that `sudo -s` or `env -S` starts.
+        let line = |run: &[Node<'_>]| {
+            let words: Vec<_> = run.iter().map(|word| &s[word.byte_range()]).collect();
+            let first = normalized_name(words.first()?)?;
+            if depth >= 3 || !wrapper(&first) && first != "su" {
+                return None;
+            }
+            read_target(&words.join(" "), deadline, depth, Some(functions))
+        };
+        return exec_runs(&stage.words, |word| &s[word.byte_range()])
+            .into_iter()
+            .find_map(|run| {
+                run_stage(run, s)
+                    .and_then(|run| {
+                        fed_target(&run, s, true, deadline, copies)
+                            .0
+                            .or_else(|| coded_target(&run, s, deadline, depth))
+                    })
+                    .or_else(|| line(run))
+            });
     }
     match sinks::sink(&stage.name)? {
         Sink::Eval => {
@@ -2300,8 +2329,9 @@ fn coded_command(
 /// The commands that `find` runs, among its `words`: for each `-exec`,
 /// `-execdir`, `-ok` or `-okdir`, the words up to the `;` or the `+` that
 /// closes it, or to the end where none does. `{}` stands for a file's name.
-pub(crate) fn exec_runs<'a, 't>(words: &'a [Node<'t>], s: &str) -> Vec<&'a [Node<'t>]> {
-    let text = |word: &Node<'_>| command_name(&s[word.byte_range()]);
+/// `written` gives a word as it is written.
+fn exec_runs<W>(words: &[W], written: impl Fn(&W) -> &str) -> Vec<&[W]> {
+    let text = |word: &W| command_name(written(word));
     let mut runs = Vec::new();
     let mut at = 0;
     while at < words.len() {
@@ -2311,7 +2341,7 @@ pub(crate) fn exec_runs<'a, 't>(words: &'a [Node<'t>], s: &str) -> Vec<&'a [Node
         if !opens {
             continue;
         }
-        let closes = |word: &Node<'_>| text(word).is_some_and(|word| word == ";" || word == "+");
+        let closes = |word: &W| text(word).is_some_and(|word| word == ";" || word == "+");
         let end = words[at..]
             .iter()
             .position(closes)
@@ -3278,8 +3308,10 @@ impl Scan {
                 shadowed: self.shadowed,
                 own_shell: self.own_shell,
                 unread: false,
+                runs: VecDeque::new(),
             };
             apart.layer(line, depth + 1, Some(at));
+            apart.runs_of_find();
             // The words after a break are most often the options of the command
             // before it, which do not read as a command. That alone says
             // nothing about the text. A line that was refused or did not parse
@@ -3330,7 +3362,7 @@ impl Scan {
         let arguments = n
             .children_by_field_name("argument", &mut cursor)
             .filter(|word| !descriptor(word, s));
-        let mut words: std::collections::VecDeque<_> = std::iter::once(text(cmd))
+        let mut words: VecDeque<_> = std::iter::once(text(cmd))
             .chain(arguments.map(text))
             .chain(hung.iter().map(|word| text(*word)))
             .collect();
@@ -3445,6 +3477,16 @@ impl Scan {
         }
         self.report.evidence.indicators(name, args, line);
         self.command_rules(name, args, line);
+        if name == "find" {
+            let position = self.report.evidence.position;
+            self.runs
+                .extend(exec_runs(&raw, |word| word).into_iter().map(|words| Run {
+                    code: words.join(" "),
+                    line,
+                    position,
+                    depth,
+                }));
+        }
         if nohup && backgrounded(n) {
             self.background(line);
         }
@@ -4099,6 +4141,17 @@ impl Scan {
         let seen = std::mem::take(&mut self.report.observations);
         self.nested(line, kind, text, depth);
         self.report.observations = seen;
+    }
+
+    /// Read the commands that `find` runs, which `command` has put aside. One
+    /// that itself runs a `find` adds to them. Its layers are nested deeper
+    /// each time, so this ends.
+    fn runs_of_find(&mut self) {
+        while let Some(run) = self.runs.pop_front() {
+            let position = std::mem::replace(&mut self.report.evidence.position, run.position);
+            self.unobserved(run.line, "Command run by find", &run.code, run.depth);
+            self.report.evidence.position = position;
+        }
     }
 
     /// Note shell text that Yopo cannot read.

