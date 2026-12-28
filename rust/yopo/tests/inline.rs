@@ -379,11 +379,15 @@ fn piped_and_javascript_programs_are_read() {
             "osascript -l javascript -e 'eval(' -e 'atob(\"YQ==\"))'",
         ),
         (true, "osascript -e 'eval(atob(\"YQ==\"))' -l JavaScript"),
-        // More than one argument, a dynamic argument, or another program.
-        (false, "echo -n 'eval(atob(\"YQ==\"))' | node"),
+        // An option of `echo` is not printed, and a `cat` with no file hands
+        // the text on.
+        (true, "echo -n 'eval(atob(\"YQ==\"))' | node"),
+        (true, "echo 'eval(atob(\"YQ==\"))' | cat | node"),
+        // A dynamic argument, another program, or a command in between
+        // that changes the text.
         (false, "echo \"eval(atob('$X'))\" | node"),
         (false, "echo 'eval(atob(\"YQ==\"))' | node script.js"),
-        (false, "echo 'eval(atob(\"YQ==\"))' | cat | node"),
+        (false, "echo 'eval(atob(\"YQ==\"))' | sed -n p | node"),
         // AppleScript is not JavaScript.
         (false, "echo 'eval(atob(\"YQ==\"))' | osascript"),
         (false, "osascript -e 'eval(atob(\"YQ==\"))'"),

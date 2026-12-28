@@ -8,7 +8,6 @@ use super::{
 };
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::ops::Range;
 use std::time::Instant;
 use tree_sitter::Node;
 
@@ -831,8 +830,6 @@ pub(crate) struct Feeds {
     /// hands them the names that the command prints. A loop that such a
     /// command is piped into is among them: it can read the names.
     named: HashSet<usize>,
-    /// Stages fed by a command that prints one word, and where that word is.
-    printed: HashMap<usize, Range<usize>>,
     /// Pipelines that a redirect wraps, and whether the names of a store
     /// leave their last stage.
     leaves: HashMap<usize, bool>,
@@ -1095,18 +1092,6 @@ impl Feeds {
         Some(false)
     }
 
-    /// The only argument of the `echo` or `printf` just before the command `n`,
-    /// if that is what the stage before is. `None` when the deadline passes.
-    pub(crate) fn printed(
-        &mut self,
-        n: Node<'_>,
-        s: &str,
-        deadline: Instant,
-    ) -> Option<Option<Range<usize>>> {
-        let stage = self.stage(n, s, deadline)?;
-        Some(self.printed.get(&stage).cloned())
-    }
-
     /// Whether the names of a store leave the last stage of `pipeline`: it
     /// names one, or it only passes lines on and such names reach it. A
     /// redirect on a stage wraps the stages before it in a pipeline of their
@@ -1239,17 +1224,6 @@ impl Feeds {
                     if (!reads || loops) && names {
                         self.named.insert(child.id());
                     }
-                    let Stage {
-                        name, words, own, ..
-                    } = stage;
-                    // The only word, or the only one written before a redirect:
-                    // a word after it leaves that one to read.
-                    if reads
-                        && matches!(name.as_str(), "echo" | "printf")
-                        && let ([only], _) | (_, [only]) = (words.as_slice(), &words[..own])
-                    {
-                        self.printed.insert(child.id(), only.byte_range());
-                    }
                 }
                 carried = passes && names;
                 previous = Some((child, command));
@@ -1276,9 +1250,7 @@ impl Feeds {
     /// Record what the stage `id`, which runs `command`, is fed by `previous`,
     /// the stage before it.
     fn follows(&mut self, id: usize, previous: &Stage<'_>, command: Option<&Stage<'_>>, s: &str) {
-        let Stage {
-            name, words, own, ..
-        } = previous;
+        let Stage { name, words, .. } = previous;
         // Behind `xargs`, a command takes the stage before as arguments.
         let reads = !command.is_some_and(|stage| stage.reads_pipe);
         if reads_store(name, words, s) {
@@ -1291,14 +1263,6 @@ impl Feeds {
         }
         if !reads && names_store(name, words, s) {
             self.named.insert(id);
-        }
-        // The only word, or the only one written before a redirect: a word
-        // after it leaves that one to read.
-        if reads
-            && matches!(name.as_str(), "echo" | "printf")
-            && let ([only], _) | (_, [only]) = (words.as_slice(), &words[..*own])
-        {
-            self.printed.insert(id, only.byte_range());
         }
     }
 }

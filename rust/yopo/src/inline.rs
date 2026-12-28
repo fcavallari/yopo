@@ -6,14 +6,12 @@
 //! The table is `tokens/inline.tsv`: language, class, form, name.
 
 use super::explain::command_name;
-use super::rules::Feeds;
-use super::sinks::{self, Lang, Stdin};
+use super::sinks::Lang;
 use super::{Scan, literal};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::LazyLock;
 use std::time::Instant;
-use tree_sitter::Node;
 
 /// Where a decoding name stands relative to the calls that execute.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -455,31 +453,6 @@ impl Scan {
             .collect();
         if let Some(code) = code {
             self.inline(Lang::Osascript, &code.join("\n"), line, depth);
-        }
-    }
-
-    /// The program an interpreter reads from standard input, when the stage
-    /// before it prints one static argument.
-    pub(super) fn piped_program(
-        &mut self,
-        n: Node<'_>,
-        s: &str,
-        lang: Lang,
-        args: &[&str],
-        line: usize,
-        feeds: &mut Feeds,
-    ) -> Option<String> {
-        if sinks::stdin(lang, args) != Stdin::Program
-            || (lang == Lang::Osascript && javascript_words(args).is_none())
-        {
-            return None;
-        }
-        match feeds.printed(n, s, self.deadline) {
-            Some(word) => command_name(&s[word?]),
-            None => {
-                self.report.partial(line);
-                None
-            }
         }
     }
 }

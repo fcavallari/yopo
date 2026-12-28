@@ -345,6 +345,7 @@ pub(crate) fn analyze_local(input: &str, input_kind: Input) -> Report {
         own_shell: true,
         unread: false,
         runs: VecDeque::new(),
+        before: StagesBefore::new(),
     };
     scan.report.evidence.position.row = 1;
     if matches!(input_kind, Input::AppleScript) {
@@ -389,7 +390,15 @@ struct Scan {
     /// The commands that `find` runs, to read once the text around them is
     /// read. They then take no layer, size or time from it.
     runs: VecDeque<FindRun>,
+    /// The stage in front of each stage of a pipeline with comment lines
+    /// between its stages, for the text being read. Emptied for each text
+    /// that is parsed, because the ids of its nodes can come again.
+    before: StagesBefore,
 }
+
+/// By the id of a pipeline and the id of a stage in it: which named child of
+/// the pipeline is the stage in front, comments left out.
+type StagesBefore = HashMap<usize, HashMap<usize, usize>>;
 
 /// A command that `find` runs, as a line of shell code, with the line, the
 /// position and the depth of the `find`.
@@ -2644,17 +2653,153 @@ fn handed_code(stage: &Stage<'_>, s: &str, text: &str) -> Option<String> {
     }
 }
 /// The text of the word `word` where it is written out: what stands between
-/// its quotes, or what the shell makes of its quotes and backslashes.
+/// its quotes, what the shell makes of its quotes and backslashes, or what
+/// ANSI-C quotes (`$'…'`) spell.
 fn written_word(word: &str) -> Option<String> {
     literal(word)
         .map(str::to_owned)
         .or_else(|| command_name(word))
+        .or_else(|| {
+            let inner = word.strip_prefix("$'")?.strip_suffix('\'')?;
+            // One pair of quotes: a `'` inside it follows a backslash.
+            let mut after_backslash = false;
+            for c in inner.chars() {
+                if c == '\'' && !after_backslash {
+                    return None;
+                }
+                after_backslash = c == '\\' && !after_backslash;
+            }
+            let spelled = escaped(inner, Escapes::Quoted)?;
+            spelled.exact().then_some(spelled.text)
+        })
 }
-/// The text that an `echo` of `words` prints, where every word is written
-/// out: the words with one blank between them, without the `-n`, `-e` and
-/// `-E` in front, which are options. A backslash stays as it is written,
-/// since the shell that runs the `echo` decides what it stands for.
-fn echoed(words: &[Node<'_>], s: &str) -> Option<String> {
+/// Who reads the backslashes of a text: an `echo` that is told to (`\0` and
+/// up to three digits is a character), the format of a `printf` (`\` and up
+/// to three digits), or ANSI-C quotes (as the format, and `\'`, `\"` and
+/// `\?` too). `\c` ends what an `echo` or a `printf` prints.
+#[derive(Clone, Copy, PartialEq)]
+enum Escapes {
+    Echo,
+    Format,
+    Quoted,
+}
+/// The text that backslashes spell.
+struct Spelled {
+    text: String,
+    /// `\c` ended it: the text is what stands before that.
+    ended: bool,
+    /// A character number 0 was left out of it, as a shell that reads the
+    /// text leaves it out.
+    dropped: bool,
+}
+
+impl Spelled {
+    /// Whether the text is all of what is written, character for character.
+    fn exact(&self) -> bool {
+        !self.ended && !self.dropped
+    }
+}
+/// The text that `text` spells with its backslashes. `None` for an escape
+/// that is not read here, such as `\u`, and for one that spells no character
+/// of its own in UTF-8.
+fn escaped(text: &str, escapes: Escapes) -> Option<Spelled> {
+    let mut out = Vec::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    let mut dropped = false;
+    let mut ended = false;
+    // A number of up to `most` digits in `base`, and where it ends.
+    let number = |from: usize, most: usize, base: u32| {
+        let digits = bytes[from..]
+            .iter()
+            .take(most)
+            .take_while(|b| (**b as char).is_digit(base))
+            .count();
+        let value = u32::from_str_radix(&text[from..from + digits], base).ok()?;
+        (digits > 0).then_some((value, from + digits))
+    };
+    while at < bytes.len() {
+        if bytes[at] != b'\\' {
+            out.push(bytes[at]);
+            at += 1;
+            continue;
+        }
+        let code = *bytes.get(at + 1)?;
+        at += 2;
+        let byte = match code {
+            b'n' => b'\n',
+            b't' => b'\t',
+            b'\\' => b'\\',
+            b'a' => 7,
+            b'b' => 8,
+            b'e' | b'E' => 27,
+            b'f' => 12,
+            b'r' => b'\r',
+            b'v' => 11,
+            b'\'' | b'"' | b'?' if escapes == Escapes::Quoted => code,
+            b'c' if escapes != Escapes::Quoted => {
+                ended = true;
+                break;
+            }
+            b'x' => {
+                let (value, end) = number(at, 2, 16)?;
+                at = end;
+                value as u8
+            }
+            b'0' if escapes == Escapes::Echo => match number(at, 3, 8) {
+                Some((value, end)) => {
+                    at = end;
+                    u8::try_from(value).ok()?
+                }
+                None => 0,
+            },
+            b'0'..=b'7' if escapes != Escapes::Echo => {
+                let (value, end) = number(at - 1, 3, 8)?;
+                at = end;
+                u8::try_from(value).ok()?
+            }
+            _ => return None,
+        };
+        if byte == 0 {
+            dropped = true;
+            continue;
+        }
+        out.push(byte);
+    }
+    let text = String::from_utf8(out).ok()?;
+    Some(Spelled {
+        text,
+        ended,
+        dropped,
+    })
+}
+/// Text that a command prints, as Yopo reads it.
+struct Printed {
+    /// The texts that it may print: one, or two where the shell that runs
+    /// the command decides what a backslash stands for.
+    texts: Vec<String>,
+    /// Whether one of them is exactly what is printed.
+    exact: bool,
+}
+
+impl Printed {
+    fn one(text: String) -> Option<Self> {
+        (!text.is_empty()).then(|| Printed {
+            texts: vec![text],
+            exact: true,
+        })
+    }
+}
+/// The texts that an `echo` of `words` may print, where every word is
+/// written out: the words with one blank between them, without the `-n`,
+/// `-e` and `-E` in front, which are options. The shell that runs the `echo`
+/// decides what a backslash stands for: `bash` prints it as it is unless it
+/// is given `-e`, and `zsh`, and `sh` on macOS, which does not know `-E`,
+/// print the character that it spells. So the text is given as it is
+/// written, and after it the text that its backslashes spell, where that is
+/// another. Where they spell something that is not read here, what is
+/// printed is not exactly either.
+fn echoed(words: &[Node<'_>], s: &str) -> Option<Printed> {
     let words = words
         .iter()
         .map(|word| written_word(&s[word.byte_range()]))
@@ -2668,19 +2813,252 @@ fn echoed(words: &[Node<'_>], s: &str) -> Option<String> {
         })
         .count();
     let text = words[options..].join(" ");
-    (!text.is_empty()).then_some(text)
-}
-/// The text that a `printf` of `words` prints, where it is given a format
-/// alone that is written out and holds no `%`: the format, with a line break
-/// for each `\n`. An option, an argument or another escape leaves it unread.
-fn formatted(words: &[Node<'_>], s: &str) -> Option<String> {
-    let [format] = words else { return None };
-    let format = written_word(&s[format.byte_range()])?;
-    if format.starts_with('-') || format.contains('%') {
+    if text.is_empty() {
         return None;
     }
-    let text = format.replace("\\n", "\n");
-    (!text.contains('\\') && !text.is_empty()).then_some(text)
+    let spelled = escaped(&text, Escapes::Echo);
+    let exact = spelled.as_ref().is_some_and(Spelled::exact);
+    let spelled = spelled
+        .map(|spelled| spelled.text)
+        .filter(|spelled| *spelled != text && !spelled.is_empty());
+    Some(Printed {
+        texts: std::iter::once(text).chain(spelled).collect(),
+        exact,
+    })
+}
+/// The text that the `print` of `zsh` prints for `words`, where every word
+/// is written out: as an `echo` that reads the backslashes, or with `-r` one
+/// that does not, and with `-l` one word to a line. Another option leaves it
+/// unread.
+fn zsh_printed(words: &[Node<'_>], s: &str) -> Option<Printed> {
+    let words = words
+        .iter()
+        .map(|word| written_word(&s[word.byte_range()]))
+        .collect::<Option<Vec<_>>>()?;
+    // `-` or `--` ends the options.
+    let ends = |word: &String| matches!(word.as_str(), "-" | "--");
+    let options = words
+        .iter()
+        .take_while(|word| word.starts_with('-') && !ends(word))
+        .count();
+    let letters: String = words[..options].iter().map(|word| &word[1..]).collect();
+    if !letters.chars().all(|c| "nrl".contains(c)) {
+        return None;
+    }
+    let from = options + usize::from(words.get(options).is_some_and(ends));
+    let text = words[from..].join(if letters.contains('l') { "\n" } else { " " });
+    if letters.contains('r') {
+        return Printed::one(text);
+    }
+    let spelled = escaped(&text, Escapes::Echo)?;
+    let exact = spelled.exact();
+    Printed::one(spelled.text).map(|printed| Printed { exact, ..printed })
+}
+/// The text that a `printf` of `words` prints, where every word is written
+/// out: the format, in which the backslashes spell characters, `%%` is a
+/// `%`, and `%s` and `%b` stand for the next argument, `%b` with its
+/// backslashes read as an `echo` reads them. The format is used again while
+/// arguments are left, and an argument that is missing is empty. An option,
+/// any other `%`, or a text longer than Yopo reads, leaves it unread.
+fn formatted(words: &[Node<'_>], s: &str) -> Option<Printed> {
+    let words = words
+        .iter()
+        .map(|word| written_word(&s[word.byte_range()]))
+        .collect::<Option<Vec<_>>>()?;
+    let words = match words.first().map(String::as_str) {
+        Some("--") => &words[1..],
+        _ => &words[..],
+    };
+    let (format, arguments) = words.split_first()?;
+    if format.starts_with('-') {
+        return None;
+    }
+    let mut arguments = arguments.iter();
+    let mut text = String::new();
+    let mut exact = true;
+    // Add the text that a part spells, and say whether `\c` ended it there,
+    // which ends all that the `printf` prints.
+    let mut spelled = |part: &str, escapes: Escapes, text: &mut String| {
+        let part = escaped(part, escapes)?;
+        exact &= part.exact();
+        text.push_str(&part.text);
+        Some(part.ended)
+    };
+    'printed: loop {
+        let mut parts = format.split('%');
+        if spelled(parts.next()?, Escapes::Format, &mut text)? {
+            break;
+        }
+        let mut took = false;
+        // After a `%%` the next part is text and not a conversion.
+        let mut plain = false;
+        for part in parts {
+            if plain {
+                if spelled(part, Escapes::Format, &mut text)? {
+                    break 'printed;
+                }
+                plain = false;
+                continue;
+            }
+            let Some(conversion) = part.chars().next() else {
+                text.push('%');
+                plain = true;
+                continue;
+            };
+            let argument = arguments.next();
+            took |= argument.is_some();
+            let argument = argument.map_or("", String::as_str);
+            let ended = match conversion {
+                's' => {
+                    text.push_str(argument);
+                    false
+                }
+                'b' => spelled(argument, Escapes::Echo, &mut text)?,
+                _ => return None,
+            };
+            if ended || spelled(&part[1..], Escapes::Format, &mut text)? {
+                break 'printed;
+            }
+        }
+        if text.len() > LIMIT {
+            return None;
+        }
+        if !took || arguments.len() == 0 {
+            break;
+        }
+    }
+    Printed::one(text).map(|printed| Printed { exact, ..printed })
+}
+/// What the command `command` prints, where that is text that is written
+/// out: the words of an `echo` or a `print`, or the format of a `printf`
+/// with its arguments.
+fn printed_words(name: &str, words: &[Node<'_>], s: &str) -> Option<Printed> {
+    match name {
+        "echo" => echoed(words, s),
+        "print" => zsh_printed(words, s),
+        "printf" => formatted(words, s),
+        _ => None,
+    }
+}
+/// The text that the stage `prev` prints into a pipe or into a substitution,
+/// where that is written out: what an `echo`, a `print` or a `printf` prints
+/// for its words, and what a `cat` that is given no file, or a `tee`, hands
+/// on: the here-string or here-document that is set as its input, or else
+/// what the stage before it prints, read the same way. A file or a process
+/// substitution that is set as the input of a `cat` or a `tee` is not read.
+/// With `kept`, a stage whose redirects send what it prints elsewhere prints
+/// nothing that is read; a redirect of its errors or of its input leaves it.
+/// Without `kept`, which stream a redirect names is not asked. Where a word
+/// that follows a redirect is not written out, the words before the redirect
+/// are the text, and are not all of it.
+fn stage_text(
+    prev: Node<'_>,
+    s: &str,
+    deadline: Instant,
+    kept: bool,
+    before: &mut StagesBefore,
+) -> Option<Printed> {
+    /// How many stages that hand their input on are followed.
+    const HANDED: usize = 4;
+    let mut stage = prev;
+    for _ in 0..=HANDED {
+        // The grammar wraps a redirect around the stages before the command
+        // too.
+        let command = Some(stage)
+            .filter(|p| match kept {
+                true => rules::keeps_output(*p, s, deadline),
+                false => p.kind() == "redirected_statement",
+            })
+            .and_then(|p| p.child_by_field_name("body"))
+            .and_then(|body| match body.kind() {
+                "pipeline" => last_stage(body),
+                _ => Some(body),
+            })
+            .unwrap_or(stage);
+        let Stage {
+            name, words, own, ..
+        } = unwrapped_stage(command, s)?;
+        let input = |file: &Node<'_>| {
+            literal(&s[file.byte_range()]).is_some_and(|f| f == "-" || sinks::standard_input(f))
+        };
+        match name.as_str() {
+            "echo" | "print" | "printf" => {
+                return printed_words(&name, &words, s).or_else(|| {
+                    let before = words
+                        .get(..own)
+                        .filter(|before| before.len() < words.len())?;
+                    printed_words(&name, before, s).map(|printed| Printed {
+                        exact: false,
+                        ..printed
+                    })
+                });
+            }
+            // With an option or a file, `cat` prints something else.
+            "cat" if !words.iter().all(input) => return None,
+            // `tee` prints its input whatever files it also writes.
+            "cat" | "tee" => (),
+            _ => return None,
+        }
+        let mut texts = here_texts(command, s);
+        if let Some(text) = texts.pop() {
+            return texts.is_empty().then(|| text.printed()).flatten();
+        }
+        if !input_files(command, s).is_empty() || !input_substitutions(command, s).is_empty() {
+            return None;
+        }
+        stage = printing_stage_before(command, s, deadline, before)?;
+    }
+    None
+}
+/// The stage whose output the command `n` reads through a pipe, past the
+/// comments that stand between them.
+fn printing_stage_before<'t>(
+    n: Node<'t>,
+    s: &str,
+    deadline: Instant,
+    before: &mut StagesBefore,
+) -> Option<Node<'t>> {
+    let stage = stage_before(n, s, deadline)?;
+    if stage.kind() != "comment" {
+        return Some(stage);
+    }
+    // One walk over the pipeline, however many comments and stages it has:
+    // asking each comment for the one before it walks them all again, and
+    // so does a walk for each stage.
+    let pipeline = n.parent()?;
+    let stages = before.entry(pipeline.id()).or_insert_with(|| {
+        let mut stages = HashMap::new();
+        let mut cursor = pipeline.walk();
+        let mut last = None;
+        for (at, child) in pipeline.named_children(&mut cursor).enumerate() {
+            // A stage that the walk does not reach has no stage in front,
+            // and its text stays unread.
+            if at % 1024 == 0 && Instant::now() > deadline {
+                break;
+            }
+            if child.kind() == "comment" {
+                continue;
+            }
+            if let Some(last) = last {
+                stages.insert(child.id(), last);
+            }
+            last = Some(at);
+        }
+        stages
+    });
+    stages.get(&n.id()).and_then(|at| pipeline.named_child(*at))
+}
+/// The stage that prints what the substitution `substitution` stands for:
+/// its one statement, or the last stage of its one pipeline. Several
+/// statements all print there, so none is given.
+fn substitution_stage(substitution: Node<'_>) -> Option<Node<'_>> {
+    Some(substitution)
+        .filter(|inner| inner.named_child_count() == 1)
+        .and_then(|inner| inner.named_child(0))
+        .and_then(|inner| match inner.kind() {
+            "pipeline" => last_stage(inner),
+            _ => Some(inner),
+        })
 }
 /// The process substitutions that redirects set as the standard input of `n`:
 /// a command, or a statement that holds commands, such as a group.
@@ -2767,6 +3145,18 @@ impl Here {
         match self {
             Here::Written(text) => Some(text),
             Here::Expanded(_) | Here::Unknown => None,
+        }
+    }
+    /// The text as what a command that is given it prints. What the shell
+    /// puts where an expansion stands is not read, so that text is not
+    /// exactly what is printed.
+    fn printed(self) -> Option<Printed> {
+        let exact = self.exact().is_some();
+        match self {
+            Here::Written(text) | Here::Expanded(text) => {
+                Printed::one(text).map(|printed| Printed { exact, ..printed })
+            }
+            Here::Unknown => None,
         }
     }
 }
@@ -3015,11 +3405,13 @@ fn cat_text(n: Node<'_>, s: &str) -> Option<Here> {
     texts.pop().filter(|_| texts.is_empty())
 }
 /// The text that the word `word` stands for, where it is one substitution in
-/// double quotes that holds one `cat` as `cat_text` reads it:
-/// `"$(cat <<'EOF' … EOF)"`. The shell takes the line breaks at its end out,
-/// which changes nothing for code. Without the quotes it splits the text
-/// into words, so that is not read, and neither is a word that holds more.
-fn printed_word(word: Node<'_>, s: &str) -> Option<Here> {
+/// double quotes that holds one command that prints text that is written
+/// out: an `echo`, a `print` or a `printf` of its words, or one `cat` as
+/// `cat_text` reads it, as in `"$(echo …)"` and `"$(cat <<'EOF' … EOF)"`.
+/// The shell takes the line breaks at its end out, which changes nothing for
+/// code. Without the quotes it splits the text into words, so that is not
+/// read, and neither is a word that holds more.
+fn printed_word(word: Node<'_>, s: &str) -> Option<Printed> {
     if word.kind() != "string" || word.named_child_count() != 1 {
         return None;
     }
@@ -3054,9 +3446,14 @@ fn printed_word(word: Node<'_>, s: &str) -> Option<Here> {
         }
         _ => statement,
     };
-    (command.kind() == "command")
-        .then(|| cat_text(command, s))
-        .flatten()
+    if command.kind() != "command" {
+        return None;
+    }
+    let (name, words) = unwrapped(command, s)?;
+    match name.as_str() {
+        "echo" | "print" | "printf" => printed_words(&name, &words, s),
+        _ => cat_text(command, s)?.printed(),
+    }
 }
 /// The words that say where an interpreter's program comes from. `own` counts
 /// those written before any redirect. A word after a redirect can leave that
@@ -4600,6 +4997,9 @@ impl Scan {
             self.unread(line);
             return;
         };
+        // A tree that was dropped may have had nodes with the ids of this
+        // one's.
+        self.before.clear();
         // The grammar misread this text, so its reading stays partial.
         if let Some(row) = parsed.joined {
             self.report.evidence.position.row = row;
@@ -4826,6 +5226,7 @@ impl Scan {
             own_shell: self.own_shell,
             unread: false,
             runs: VecDeque::new(),
+            before: StagesBefore::new(),
         };
         apart.layer(line, depth + 1, Some(at));
         apart.runs_of_find();
@@ -4998,6 +5399,28 @@ impl Scan {
         // The text of a word that is what `cat` prints from its here-document
         // or its here-string: `"$(cat <<'EOF' … EOF)"`.
         let printed = |at: usize| nodes.get(at).and_then(|word| printed_word(*word, s));
+        // The text that a process substitution prints, where the command
+        // runs the file that the word names and the text is written out, as
+        // in `bash <(echo …)`.
+        let mut run_files = Vec::new();
+        for word in nodes.iter().filter(|word| {
+            !xargs
+                && word.kind() == "process_substitution"
+                && s[word.byte_range()].starts_with("<(")
+        }) {
+            if !layer.uses(n, s).files.contains(&word.id()) {
+                continue;
+            }
+            let text = substitution_stage(*word)
+                .and_then(|stage| stage_text(stage, s, self.deadline, true, &mut self.before));
+            if let Some(text) = text {
+                // What the shell puts where an expansion stands is not read.
+                if !text.exact {
+                    self.report.partial(line);
+                }
+                run_files.extend(text.texts);
+            }
+        }
         // How many of the arguments are written before any redirect. The words
         // after one come last. Fewer are left than there are when the name is
         // itself among them, and the command then reads as it does written
@@ -5294,17 +5717,16 @@ impl Scan {
             }
             "osascript" => {
                 let lang = Lang::Osascript;
-                if !xargs
-                    && let Some(code) = self.piped(n, s, lang, (args, own), line, &mut layer.feeds)
-                {
-                    self.inline(lang, &code, line, depth);
-                }
-                // The programs that here-strings and here-documents set on
-                // standard input, in the language that the words name.
+                // The programs that reach standard input and are written
+                // out, in the language that the words name: what the stage
+                // before a pipe or a process substitution prints, and the
+                // texts of here-strings and here-documents.
                 let typed = if xargs {
                     Vec::new()
                 } else {
-                    self.here_programs(n, s, lang, (args, own), line)
+                    let mut typed = self.piped(n, s, lang, (args, own), line);
+                    typed.extend(self.here_programs(n, s, lang, (args, own), line));
+                    typed
                 };
                 if inline::javascript_words(args).is_some() {
                     for code in &typed {
@@ -5491,6 +5913,10 @@ impl Scan {
                 if other_grammar(v) {
                     self.report.partial(line);
                 }
+                // The script is what a process substitution prints.
+                for text in &run_files {
+                    self.derived(line, "Text passed to the shell", text, depth, true);
+                }
                 let decoded = |stage: Node<'_>| layer.decoded_stage == Some(stage.id());
                 // Behind `xargs`, the stage before can print what the shell
                 // takes as its code.
@@ -5550,9 +5976,9 @@ impl Scan {
                             &r#""$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)""#,
                         ) => {}
                         _ => {
-                            // What `cat` prints into the word is the code.
-                            let code = printed(code);
-                            if let Some(code) = code.as_ref().and_then(Here::code) {
+                            // What `cat`, `echo` or `printf` prints into the
+                            // word is the code.
+                            for code in printed(code).iter().flat_map(|code| &code.texts) {
                                 self.derived(line, "Text passed to the shell", code, depth, true);
                             }
                             self.report.partial(line);
@@ -5588,7 +6014,12 @@ impl Scan {
                 // Whether a word holds text that the shell expands first, so
                 // that some of it exists only at run time.
                 let expands = std::cell::Cell::new(false);
-                let resolved = |words: &[&str]| -> Option<Vec<String>> {
+                // Whether a word may print one of two texts: an `echo` whose
+                // backslashes the shell that runs it reads or leaves.
+                let twofold = std::cell::Cell::new(false);
+                // The words, with the text that each prints: the text as it
+                // is written, or with `spelled` what its backslashes spell.
+                let resolved = |words: &[&str], spelled: bool| -> Option<Vec<String>> {
                     words
                         .iter()
                         .enumerate()
@@ -5596,23 +6027,39 @@ impl Scan {
                         .filter(|(_, a)| literal(a) != Some(""))
                         .map(|(at, a)| {
                             command_name(a).or_else(|| {
-                                // What `cat` prints into the word.
-                                let text = printed(at)?;
-                                expands.set(expands.get() || text.exact().is_none());
-                                text.code().map(str::to_owned)
+                                // What `cat`, `echo` or `printf` prints into
+                                // the word.
+                                let mut text = printed(at)?;
+                                expands.set(expands.get() || !text.exact);
+                                twofold.set(twofold.get() || text.texts.len() > 1);
+                                match spelled {
+                                    true => text.texts.pop(),
+                                    false => Some(text.texts.swap_remove(0)),
+                                }
                             })
                         })
                         .collect()
                 };
-                let all = resolved(&raw);
+                let all = resolved(&raw, false);
                 if all.is_none() || expands.get() {
                     self.dynamic_shell(line);
                 }
                 // A word after a redirect that exists only at run time leaves
                 // the words before the redirect to read.
-                let read = all.or_else(|| resolved(&raw[..own]).filter(|words| !words.is_empty()));
+                let whole = all.is_some();
+                let read =
+                    all.or_else(|| resolved(&raw[..own], false).filter(|words| !words.is_empty()));
                 if let Some(words) = read {
                     self.unobserved(line, "Text passed to the shell", &words.join(" "), depth);
+                    let words = match whole {
+                        true => &raw[..],
+                        false => &raw[..own],
+                    };
+                    if twofold.get()
+                        && let Some(words) = resolved(words, true)
+                    {
+                        self.unobserved(line, "Text passed to the shell", &words.join(" "), depth);
+                    }
                 }
                 self.report.partial(line);
             }
@@ -5624,7 +6071,12 @@ impl Scan {
                 let reads =
                     !xargs && command_target(n, s, self.deadline, 0, &[]) == Some(Target::Shell);
                 let texts = if reads { here_texts(n, s) } else { Vec::new() };
-                let mut written = !texts.is_empty();
+                // The file is what a process substitution prints, where that
+                // is written out.
+                for text in &run_files {
+                    self.unobserved(line, "Text passed to the shell", text, depth);
+                }
+                let mut written = !texts.is_empty() || !run_files.is_empty();
                 for text in &texts {
                     // What the shell puts where an expansion stands exists
                     // only at run time.
@@ -5659,23 +6111,26 @@ impl Scan {
                             // One pair of quotes holds the option and the code.
                             Some(args[at][from..].to_owned())
                         } else {
-                            command_name(&raw[at][from..]).or_else(|| {
-                                // What `cat` prints into the word is the code.
-                                let text = printed(at).filter(|_| from == 0)?;
-                                text.code().map(str::to_owned)
-                            })
+                            command_name(&raw[at][from..])
                         };
-                        if let Some(code) = code {
-                            self.inline(lang, &code, line, depth);
+                        // What `cat`, `echo` or `printf` prints into the word
+                        // is the code.
+                        let printed = match code {
+                            None if from == 0 => printed(at).map(|text| text.texts),
+                            _ => None,
+                        };
+                        for code in code.iter().chain(printed.iter().flatten()) {
+                            self.inline(lang, code, line, depth);
                         }
                     }
-                    if !xargs
-                        && let Some(code) =
-                            self.piped(n, s, lang, (args, own), line, &mut layer.feeds)
-                    {
-                        self.inline(lang, &code, line, depth);
+                    // The script is what a process substitution prints.
+                    for code in &run_files {
+                        self.inline(lang, code, line, depth);
                     }
                     if !xargs {
+                        for code in self.piped(n, s, lang, (args, own), line) {
+                            self.inline(lang, &code, line, depth);
+                        }
                         for code in self.here_programs(n, s, lang, (args, own), line) {
                             self.inline(lang, &code, line, depth);
                         }
@@ -5747,14 +6202,7 @@ impl Scan {
         for substitution in substitutions {
             // The output of one statement, or of the last stage of one
             // pipeline. Several statements all print there.
-            let only = Some(*substitution)
-                .filter(|inner| inner.named_child_count() == 1)
-                .and_then(|inner| inner.named_child(0))
-                .and_then(|inner| match inner.kind() {
-                    "pipeline" => last_stage(inner),
-                    _ => Some(inner),
-                });
-            match only {
+            match substitution_stage(*substitution) {
                 Some(prev) => {
                     let decoded = decoded == Some(prev.id());
                     self.shell_input(prev, s, at, decoded, Reader::Program);
@@ -5805,7 +6253,7 @@ impl Scan {
         reader: Reader<'_, '_>,
     ) -> bool {
         let (line, depth) = at;
-        let (source, piped) = unwrapped(prev, s).unwrap_or_default();
+        let (source, _) = unwrapped(prev, s).unwrap_or_default();
         if matches!(source.as_str(), "curl" | "wget") {
             return false;
         }
@@ -5819,43 +6267,48 @@ impl Scan {
                 "pipeline" => last_stage(body),
                 _ => Some(body),
             });
-        let (command, (source, piped)) = body
-            .and_then(|body| Some((body, unwrapped(body, s)?)))
-            .unwrap_or((prev, (source, piped)));
+        let source = body
+            .and_then(|body| unwrapped(body, s))
+            .map_or(source, |(source, _)| source);
         self.pipe_shell(line);
-        let printed = match source.as_str() {
-            // The words of an `echo` and the format of a `printf` that are
-            // written out are the text that is printed.
-            "echo" => echoed(&piped, s),
-            "printf" => formatted(&piped, s),
-            // With no file to print, `cat` prints its standard input. A shell
-            // that is given a script reads that as data, as it reads any
-            // input that is set for it.
-            _ => {
-                let reads = |shell| command_target(shell, s, self.deadline, 0, &[]);
-                let text = cat_text(command, s);
-                // What the shell puts where an expansion stands is not read.
-                if text.as_ref().is_some_and(|text| text.exact().is_none()) {
-                    self.report.partial(line);
-                }
-                text.and_then(|text| text.code().map(str::to_owned))
-                    .filter(|_| match reader {
-                        Reader::Shell(shell) => reads(shell) == Some(Target::Shell),
-                        Reader::Program | Reader::Code(_) => true,
-                    })
-            }
-        };
+        // The words of an `echo` and the format of a `printf` that are
+        // written out are the text that is printed. With no file to print,
+        // `cat` prints its standard input, and `tee` hands its own on. A
+        // shell that is given a script reads that as data, as it reads any
+        // input that is set for it.
+        let words = matches!(source.as_str(), "echo" | "print" | "printf");
+        let text = stage_text(prev, s, self.deadline, true, &mut self.before);
+        // Text that is not exactly what is printed is read, and is not all:
+        // what the shell puts where an expansion stands is not read.
+        if text.as_ref().is_some_and(|text| !text.exact) {
+            self.report.partial(line);
+        }
+        let reads = |shell| command_target(shell, s, self.deadline, 0, &[]);
+        let printed = text.filter(|_| match reader {
+            Reader::Shell(shell) => words || reads(shell) == Some(Target::Shell),
+            Reader::Program | Reader::Code(_) => true,
+        });
         match (printed, reader) {
             // The decoder stage already analyzed its literal input.
             _ if decoded => (),
-            (Some(inner), Reader::Code(stage)) => {
-                if let Some(code) = handed_code(stage, s, &inner) {
-                    self.nested(line, "Text passed to the shell", &code, depth);
+            (Some(printed), Reader::Code(stage)) => {
+                let mut read = false;
+                for inner in &printed.texts {
+                    if let Some(code) = handed_code(stage, s, inner) {
+                        self.nested(line, "Text passed to the shell", &code, depth);
+                        read = true;
+                    }
+                }
+                if read {
                     return true;
                 }
                 self.report.partial(line);
             }
-            (Some(inner), _) => self.nested(line, "Piped shell input", &inner, depth),
+            (Some(printed), _) => {
+                for inner in &printed.texts {
+                    self.nested(line, "Piped shell input", inner, depth);
+                }
+            }
             (None, _) => self.report.partial(line),
         }
         false
@@ -5901,8 +6354,12 @@ impl Scan {
     }
 
     /// Note an interpreter `n` that reads its program from the stage before,
-    /// and return that program when it is static. `own` counts the arguments
-    /// written before any redirect.
+    /// and return the programs that reach its standard input that way and
+    /// are written out: what the stage before a pipe prints, and what a
+    /// process substitution that a redirect sets as its input prints, each
+    /// as `stage_text` reads it. An `echo` that the shell may read in two
+    /// ways gives both. `own` counts the arguments written before any
+    /// redirect.
     fn piped(
         &mut self,
         n: Node<'_>,
@@ -5910,14 +6367,40 @@ impl Scan {
         lang: Lang,
         (args, own): (&[&str], usize),
         line: usize,
-        feeds: &mut rules::Feeds,
-    ) -> Option<String> {
+    ) -> Vec<String> {
         let placed = placed(lang, args, own);
         if placed.len() < args.len() {
             self.report.partial(line);
         }
         self.piped_code(n, s, lang, placed, line);
-        self.piped_program(n, s, lang, placed, line, feeds)
+        if sinks::stdin(lang, placed) != Stdin::Program {
+            return Vec::new();
+        }
+        // Which stream a redirect on the stage before names is not asked, as
+        // it is not where a store is read.
+        let stages: Vec<_> = printing_stage_before(n, s, self.deadline, &mut self.before)
+            .into_iter()
+            .chain(
+                input_substitutions(n, s)
+                    .into_iter()
+                    .filter_map(substitution_stage),
+            )
+            .collect();
+        let mut programs = Vec::new();
+        for stage in stages {
+            match stage_text(stage, s, self.deadline, false, &mut self.before) {
+                Some(text) => {
+                    // What the shell puts where an expansion stands is not
+                    // read.
+                    if !text.exact {
+                        self.report.partial(line);
+                    }
+                    programs.extend(text.texts);
+                }
+                None => self.report.partial(line),
+            }
+        }
+        programs
     }
 
     /// Note an interpreter `n` that reads its program from a here-string or a
