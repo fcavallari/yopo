@@ -315,6 +315,7 @@ pub(crate) fn analyze_local(input: &str, input_kind: Input) -> Report {
         deadline: Instant::now() + Duration::from_secs(2),
         commands: 0,
         shadowed: false,
+        handed_names: None,
         own_shell: true,
         unread: false,
         runs: VecDeque::new(),
@@ -347,6 +348,10 @@ struct Scan {
     /// name of a command that a port check may use. Kept for every layer,
     /// because `eval` defines names for the text after it.
     shadowed: bool,
+    /// The text that stands for the name of a file of a store in the layer
+    /// being read: the placeholder of an `xargs` that is handed such names
+    /// and puts each into the code of a shell, which is that layer.
+    handed_names: Option<String>,
     /// Whether the layer being read is the text as given, or the code argument
     /// of a shell that runs as its own process. Text from any other origin,
     /// such as `eval`, can run inside a substitution that its tree lacks.
@@ -1842,10 +1847,32 @@ fn formatted(words: &[Node<'_>], s: &str) -> Option<String> {
 /// The process substitutions that redirects set as the standard input of `n`:
 /// a command, or a statement that holds commands, such as a group.
 pub(crate) fn input_substitutions<'t>(n: Node<'t>, s: &str) -> Vec<Node<'t>> {
+    input_targets(n, &|redirect, target| {
+        sets_standard_input(redirect, target, s)
+    })
+}
+/// The files that redirects set as the standard input of the command `n`, as
+/// in `< file` or `0< file`. A word that the grammar hung on the redirect is
+/// not among them: the shell hands it to the command.
+pub(crate) fn input_files<'t>(n: Node<'t>, s: &str) -> Vec<Node<'t>> {
+    input_targets(n, &|redirect, target| {
+        let mut cursor = redirect.walk();
+        target.kind() != "process_substitution"
+            && redirect
+                .children(&mut cursor)
+                .any(|part| part.kind() == "<")
+            && redirect
+                .child_by_field_name("descriptor")
+                .is_none_or(|descriptor| &s[descriptor.byte_range()] == "0")
+    })
+}
+/// The targets of the redirects of the command `n` for which `sets` holds.
+/// `sets` is given a redirect and its target.
+fn input_targets<'t>(n: Node<'t>, sets: &dyn Fn(Node<'t>, Node<'t>) -> bool) -> Vec<Node<'t>> {
     let linked = |redirect: Node<'t>| {
         redirect
             .child_by_field_name("destination")
-            .filter(|target| sets_standard_input(redirect, *target, s))
+            .filter(|target| sets(redirect, *target))
     };
     // A redirect written before the name is part of the command.
     let mut cursor = n.walk();
@@ -3920,6 +3947,7 @@ impl Scan {
             deadline: self.deadline,
             commands: 0,
             shadowed: self.shadowed,
+            handed_names: self.handed_names.clone(),
             own_shell: self.own_shell,
             unread: false,
             runs: VecDeque::new(),
@@ -4278,6 +4306,7 @@ impl Scan {
                 run: shell_run,
             });
         }
+        self.copies_named(n, s, name, &raw, line, &mut layer.feeds);
         match name {
             "curl" | "wget" | "git" if name != "git" || has("clone") => {
                 layer.download = true;
@@ -4625,13 +4654,23 @@ impl Scan {
                         self.shell_input(prev, s, (line, depth), decoded(prev), Reader::Shell(n));
                     }
                     match raw.get(code) {
-                        Some(a) if literal(a).is_some() => self.derived(
-                            line,
-                            "Text passed to the shell",
-                            literal(a).unwrap(),
-                            depth,
-                            true,
-                        ),
+                        Some(a) if literal(a).is_some() => {
+                            // Behind `xargs`, the placeholder in the code can
+                            // stand for the names of a store.
+                            let named = self.names_for_code(n, s, line, &mut layer.feeds);
+                            let outer = match named {
+                                Some(named) => self.handed_names.replace(named),
+                                None => self.handed_names.clone(),
+                            };
+                            self.derived(
+                                line,
+                                "Text passed to the shell",
+                                literal(a).unwrap(),
+                                depth,
+                                true,
+                            );
+                            self.handed_names = outer;
+                        }
                         // The nested curl is analyzed independently by the AST walk.
                         Some(
                             &r#""$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)""#,
