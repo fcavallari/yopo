@@ -3852,6 +3852,69 @@ fn fed_reader<'t>(n: Node<'t>, target: Node<'_>, s: &str) -> Option<Node<'t>> {
         _ => redirected(n),
     }
 }
+/// The kind of sink that runs what the process substitution `target` prints,
+/// where the redirect `n` opens it on a descriptor other than standard input
+/// and the command that the redirect stands on names that descriptor as its
+/// program: as its standard input (`bash <&3 3< <(…)`, `bash < /dev/fd/3 3<
+/// <(…)`), or as its file (`bash /dev/fd/3 3< <(…)`, `source /dev/fd/3 3<
+/// <(…)`). A command that does not name the descriptor does not read it, as
+/// in `bash 3< <(…)`. Only a redirect on a command is asked: not one on a
+/// group, and not one of `exec`, which opens the descriptor for the commands
+/// that follow.
+fn numbered_target(n: Node<'_>, target: Node<'_>, s: &str, deadline: Instant) -> Option<Target> {
+    let number = n
+        .child_by_field_name("descriptor")
+        .map(|descriptor| &s[descriptor.byte_range()])
+        .filter(|number| *number != "0")?;
+    let mut cursor = n.walk();
+    let opens = n.children(&mut cursor).any(|part| part.kind() == "<")
+        && n.child_by_field_name("destination")
+            .is_some_and(|first| first.id() == target.id())
+        && s[target.byte_range()].starts_with("<(");
+    if !opens {
+        return None;
+    }
+    let statement = n.parent()?;
+    let reader = match statement.kind() {
+        "command" => statement,
+        _ => redirected(n).filter(|reader| reader.kind() == "command")?,
+    };
+    if matches!(behind_wrappers(reader, s, true), Some(Behind::Streams)) {
+        return None;
+    }
+    // Another redirect makes the descriptor the standard input.
+    let mut cursor = statement.walk();
+    let input = statement.children(&mut cursor).any(|part| {
+        if part.kind() != "file_redirect"
+            || part
+                .child_by_field_name("descriptor")
+                .is_some_and(|descriptor| &s[descriptor.byte_range()] != "0")
+        {
+            return false;
+        }
+        let mut cursor = part.walk();
+        let operator = part
+            .children(&mut cursor)
+            .find(|sign| !sign.is_named() && sign.kind().starts_with('<'))
+            .map(|sign| sign.kind());
+        let from = part
+            .child_by_field_name("destination")
+            .map(|from| &s[from.byte_range()]);
+        match (operator, from) {
+            (Some("<&"), Some(from)) => from == number,
+            (Some("<"), Some(from)) => literal(from).and_then(sinks::descriptor) == Some(number),
+            _ => false,
+        }
+    });
+    if input {
+        return command_target(reader, s, deadline, 0, &[]);
+    }
+    // The descriptor is named as the file to run: with it the command runs
+    // its input, and without it the command is given a file.
+    let named = command_target(reader, s, deadline, 0, &[number]);
+    let plain = command_target(reader, s, deadline, 0, &[]);
+    named.filter(|_| plain.is_none())
+}
 /// The kind of sink that runs the standard input of `reader`, where a redirect
 /// or a pipe sets that: a command, a group whose commands read it, or `exec`
 /// with no command, which sets it for the commands that follow. `fed` keeps the
@@ -4968,6 +5031,9 @@ fn substituted(n: Node<'_>, source: &str, deadline: Instant, layer: &mut Layer) 
         // The target of a redirect feeds a stream. It is not an argument. The
         // stream can be the standard input of a sink.
         if word.kind() == "process_substitution" && enclosing.kind() == "file_redirect" {
+            if let Some(found) = numbered_target(enclosing, word, source, deadline) {
+                return Some(found);
+            }
             let reader = fed_reader(enclosing, word, source)?;
             return reader_target(reader, source, deadline, &mut layer.fed);
         }
