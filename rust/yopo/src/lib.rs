@@ -316,6 +316,7 @@ pub(crate) fn analyze_local(input: &str, input_kind: Input) -> Report {
         commands: 0,
         shadowed: false,
         handed_names: None,
+        public_keys: Some(Vec::new()),
         own_shell: true,
         unread: false,
     };
@@ -348,8 +349,14 @@ struct Scan {
     shadowed: bool,
     /// The text that stands for the name of a file of a store in the layer
     /// being read: the placeholder of an `xargs` that is handed such names
-    /// and puts each into the code of a shell, which is that layer.
-    handed_names: Option<String>,
+    /// and puts each into the code of a shell, which is that layer, and what
+    /// the names are.
+    handed_names: Option<(String, rules::Names)>,
+    /// The lines of the uploads that are read as ordinary ones because the
+    /// names they are handed are a selection of public keys. `None` once the
+    /// text gives a command another meaning: no selection is read then, and
+    /// the uploads on these lines are reported as those of a store.
+    public_keys: Option<Vec<usize>>,
     /// Whether the layer being read is the text as given, or the code argument
     /// of a shell that runs as its own process. Text from any other origin,
     /// such as `eval`, can run inside a substitution that its tree lacks.
@@ -996,6 +1003,9 @@ fn unwrapped<'t>(command: Node<'t>, source: &str) -> Option<(String, Vec<Node<'t
 /// A command with the wrappers in front of it skipped.
 pub(crate) struct Stage<'t> {
     pub(crate) name: String,
+    /// Whether the name is written as that of a program of the system: alone,
+    /// or in one of the folders of those. `/tmp/find` is not.
+    pub(crate) system: bool,
     /// The words after the name.
     pub(crate) words: Vec<Node<'t>>,
     /// Whether a wrapper in front reads the pipe itself. `xargs` does: it hands
@@ -2206,6 +2216,7 @@ fn run_stage<'t>(run: &[Node<'t>], s: &str) -> Option<Stage<'t>> {
     let words = run[at + 1..].to_vec();
     Some(Stage {
         name: name(&run[at])?,
+        system: false,
         own: words.len(),
         words,
         reads_pipe: false,
@@ -2666,8 +2677,15 @@ fn behind_wrappers<'t>(command: Node<'t>, source: &str, any_shell: bool) -> Opti
     let stage = |name: String, at: usize| {
         let before = |word: &&Node<'_>| word.start_byte() < command.end_byte();
         let rest = &words[at + 1..];
+        let system = command_name(&source[words[at].byte_range()]).is_some_and(|written| {
+            !written.contains('/')
+                || ["/usr/bin/", "/bin/", "/usr/sbin/", "/sbin/"]
+                    .iter()
+                    .any(|folder| written.strip_prefix(folder) == Some(name.as_str()))
+        });
         Stage {
             name,
+            system,
             own: if before(&&words[at]) {
                 rest.iter().take_while(before).count()
             } else {
@@ -2923,6 +2941,9 @@ impl Scan {
         if depth > 0 {
             self.remaining -= s.len();
         }
+        if self.public_keys.is_some() && rules::changes_selections(s) {
+            self.distrust_selections();
+        }
         if let Some((i, _)) = s
             .split('\n')
             .enumerate()
@@ -3098,10 +3119,14 @@ impl Scan {
                 commands: 0,
                 shadowed: self.shadowed,
                 handed_names: self.handed_names.clone(),
+                public_keys: self.public_keys.as_ref().map(|_| Vec::new()),
                 own_shell: self.own_shell,
                 unread: false,
             };
             apart.layer(line, depth + 1, Some(at));
+            if apart.public_keys.is_none() {
+                self.distrust_selections();
+            }
             // The words after a break are most often the options of the command
             // before it, which do not read as a command. That alone says
             // nothing about the text. A line that was refused or did not parse

