@@ -754,8 +754,12 @@ pub(crate) enum Names {
     /// names of its files. An upload of them is that of no store, where each
     /// name reaches it as it was selected.
     Public,
-    /// The names of the files in a folder of `ssh`. Those that end in `.pub`
-    /// are public keys. In another store the end of a name says nothing.
+    /// The names of the files in a folder of `ssh`, one to a line, as `find`
+    /// and `ls` print them. The lines that end in `.pub` name public keys. In
+    /// another store the end of a name says nothing.
+    Listed,
+    /// What a command prints that names a folder of `ssh`, and is not read
+    /// well enough to say that each line holds one name.
     Keys,
     /// The names of a store.
     Store,
@@ -791,11 +795,13 @@ fn names_store(name: &str, words: &[Node<'_>], s: &str) -> Names {
     names
 }
 
-/// As `names_store`, for the command of a stage or a statement, whose tests
-/// can select the public keys among the files of a folder of `ssh`.
+/// As `names_store`, for the command of a stage or a statement, which can
+/// select the public keys among the files of a folder of `ssh`, or list its
+/// files one to a line.
 fn stage_names(stage: &Stage<'_>, s: &str) -> Names {
     match names_store(&stage.name, &stage.words, s) {
         Names::Keys if finds_public_keys(stage, s) => Names::Public,
+        Names::Keys if lists_names(stage, s) => Names::Listed,
         names => names,
     }
 }
@@ -824,32 +830,34 @@ fn written_words<'s>(stage: &Stage<'_>, s: &'s str) -> Option<Vec<&'s str>> {
         .collect()
 }
 
-/// Whether `find` prints only names that end in `.pub`: every word is written
-/// out, the words after the places to look in are tests that Yopo reads and
-/// that all have to hold, and one of them is `-name` with a pattern that ends
-/// in `.pub`. A test that is turned around, one of several of which any may
-/// hold, a group, an action other than a `-print` written last, and a test
-/// that is not listed here are not read. Behind `xargs` more words follow.
-fn finds_public_keys(stage: &Stage<'_>, s: &str) -> bool {
+/// What the words of a `find` that Yopo reads in full say of the names that it
+/// prints: every word is written out, the words after the places to look in
+/// are tests that Yopo reads and that all have to hold, and nothing but a
+/// `-print` or `-print0` written last says how they are printed. A test that
+/// is turned around, one of several of which any may hold, a group, another
+/// action and a test that is not listed here are not read. Behind `xargs` more
+/// words follow. `None` for a `find` that is not read.
+fn finds<'s>(stage: &Stage<'_>, s: &'s str) -> Option<Found<'s>> {
     if stage.name != "find" || !stage.system || stage.reads_pipe {
-        return false;
+        return None;
     }
-    let Some(words) = written_words(stage, s) else {
-        return false;
-    };
+    let words = written_words(stage, s)?;
     if words
         .iter()
         .any(|word| matches!(*word, "!" | "(" | ")" | ","))
     {
-        return false;
+        return None;
     }
     let mut at = words.iter().take_while(|w| !w.starts_with('-')).count();
-    let mut public = false;
+    let mut found = Found::default();
     while let Some(test) = words.get(at) {
         let value = words.get(at + 1);
         at += match *test {
             "-name" if value.is_some() => {
-                public |= value.is_some_and(|name| name.ends_with(".pub"));
+                found.pattern = value
+                    .copied()
+                    .filter(|name| name.ends_with(".pub"))
+                    .or(found.pattern);
                 2
             }
             "-iname" | "-path" | "-ipath" | "-regex" | "-iregex" | "-type" | "-maxdepth"
@@ -860,11 +868,49 @@ fn finds_public_keys(stage: &Stage<'_>, s: &str) -> bool {
                 2
             }
             "-a" | "-and" => 1,
-            "-print" | "-print0" if value.is_none() => 1,
-            _ => return false,
+            "-print" if value.is_none() => 1,
+            "-print0" if value.is_none() => {
+                found.zeros = true;
+                1
+            }
+            _ => return None,
         };
     }
-    public
+    Some(found)
+}
+
+#[derive(Default)]
+struct Found<'s> {
+    /// The pattern of a `-name` that ends in `.pub`.
+    pattern: Option<&'s str>,
+    /// Whether a zero byte ends each name, in place of a line break.
+    zeros: bool,
+}
+
+/// Whether `find` prints only names that end in `.pub`.
+fn finds_public_keys(stage: &Stage<'_>, s: &str) -> bool {
+    finds(stage, s).is_some_and(|found| found.pattern.is_some())
+}
+
+/// Whether a command prints the names of files one to a line: a `find` that is
+/// read in full, or `ls` with no option but `-1`, `-a` and `-A`, which writes
+/// that way into a pipe. A word that starts with a pattern or that holds a
+/// variable can turn into another option.
+fn lists_names(stage: &Stage<'_>, s: &str) -> bool {
+    if stage.name != "ls" {
+        return finds(stage, s).is_some_and(|found| !found.zeros);
+    }
+    stage.system
+        && stage.words.iter().all(|word| {
+            let word = &s[word.byte_range()];
+            match word.strip_prefix('-') {
+                Some(flags) => !flags.is_empty() && flags.chars().all(|c| "1aA".contains(c)),
+                None => {
+                    !word.starts_with(['*', '?', '['])
+                        && !word.contains(['$', '`', '\\', '"', '\'', '{', '}', '(', ')', '<', '>'])
+                }
+            }
+        })
 }
 
 /// Whether a stage is a `grep` for `\.pub$` and for nothing else, which passes
@@ -912,13 +958,14 @@ fn keeps_lines(stage: &Stage<'_>, s: &str) -> bool {
 
 /// What leaves a stage that only passes lines on, given what reaches it. With
 /// `elsewhere`, its input is set to something other than the stage before. A
-/// selection of public keys is one only as long as every stage behind it
-/// keeps the names whole and adds none.
+/// selection of public keys, and a list with one name to a line, stay what
+/// they are only as long as every stage behind them keeps the names whole and
+/// adds none. A `grep` for `\.pub$` selects the public keys from such a list.
 fn passed_on(stage: &Stage<'_>, names: Names, elsewhere: bool, s: &str) -> Names {
     match names {
-        Names::Public if selects_public_keys(stage, s) => Names::Public,
-        Names::Public if elsewhere || !keeps_lines(stage, s) => Names::Keys,
-        Names::Keys if selects_public_keys(stage, s) => Names::Public,
+        Names::Public | Names::Listed if elsewhere => Names::Keys,
+        Names::Public | Names::Listed if selects_public_keys(stage, s) => Names::Public,
+        Names::Public | Names::Listed if !keeps_lines(stage, s) => Names::Keys,
         names => names,
     }
 }
@@ -1059,6 +1106,26 @@ fn alone_in(body: Node<'_>, n: Node<'_>) -> bool {
         })
 }
 
+/// Whether the text holds a substitution of a command or of a process, which
+/// runs more than the command that it stands in.
+fn substitutes(code: &str) -> bool {
+    code.contains('`') || ["$(", "<(", ">("].iter().any(|mark| code.contains(mark))
+}
+
+/// Whether the code of a shell is one command and nothing else, with or
+/// without redirects: no other command there can send more, or change what a
+/// name stands for.
+pub(crate) fn is_one_command(root: Node<'_>, code: &str) -> bool {
+    let only = root
+        .named_child(0)
+        .filter(|_| root.named_child_count() == 1);
+    let command = only.and_then(|only| match only.kind() {
+        "redirected_statement" => only.child_by_field_name("body"),
+        _ => Some(only),
+    });
+    command.is_some_and(|command| command.kind() == "command") && !substitutes(code)
+}
+
 /// Whether the path is the variable `name` and nothing else, as `$f` and
 /// `${f}` are.
 fn is_variable(path: &str, name: &str) -> bool {
@@ -1072,10 +1139,12 @@ fn is_variable(path: &str, name: &str) -> bool {
 }
 
 /// Whether the text changes what a selection is read from: it sets
-/// `GREP_OPTIONS`, which `grep` obeys, or `PATH`, or `IFS` to something, which
-/// splits what a substitution prints, or it writes into the tables of
-/// functions and aliases of `zsh`. Quotes and backslashes are taken out first.
-/// A name that is put together as the text runs is not seen.
+/// `GREP_OPTIONS`, which `grep` obeys, or `PATH` or `FPATH`, or a file that a
+/// shell reads as it starts or a function that it takes from its environment,
+/// or `IFS` to something, which splits what a substitution prints, or it
+/// writes into the tables of functions and aliases of `zsh`. Quotes and
+/// backslashes are taken out first. A name that is put together as the text
+/// runs is not seen.
 pub(crate) fn changes_selections(text: &str) -> bool {
     let plain: String = text
         .chars()
@@ -1090,9 +1159,16 @@ pub(crate) fn changes_selections(text: &str) -> bool {
         "functions[",
         "aliases[",
         "IFS+=",
+        "BASH_ENV",
+        "BASH_FUNC_",
+        "ZDOTDIR",
     ]
     .iter()
     .any(|mark| plain.contains(mark))
+        // `ENV`, not a name that ends in it, such as `NODE_ENV`.
+        || plain.match_indices("ENV=").any(|(at, _)| {
+            !plain[..at].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+        })
         || plain.match_indices("IFS=").any(|(at, mark)| {
             plain[at + mark.len()..]
                 .chars()
@@ -1323,7 +1399,7 @@ impl Feeds {
             }
         }
         Some(match found {
-            Names::Public if !alone => Names::Keys,
+            Names::Public | Names::Listed if !alone => Names::Keys,
             found => found,
         })
     }
@@ -1400,6 +1476,14 @@ impl Feeds {
                 }
             }
             names
+        };
+        // A substitution in the body can send more than the upload that the
+        // variable stands in.
+        let names = match looped.child_by_field_name("body") {
+            Some(body) if names == Names::Public && substitutes(&s[body.byte_range()]) => {
+                Names::Keys
+            }
+            _ => names,
         };
         self.loops.insert(looped.id(), names);
         Some(names)

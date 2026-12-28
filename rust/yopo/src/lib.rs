@@ -2971,6 +2971,13 @@ impl Scan {
         let given = s;
         let s = parsed.text.as_deref().unwrap_or(given);
         let root = parsed.tree.root_node();
+        // A selection of public keys that `xargs` puts into the code of a shell
+        // is one only where the upload is all that the code does.
+        if let Some((_, names @ rules::Names::Public)) = &mut self.handed_names
+            && !rules::is_one_command(root, s)
+        {
+            *names = rules::Names::Keys;
+        }
         let before = self.commands;
         if root.has_error() {
             self.unread(line);
