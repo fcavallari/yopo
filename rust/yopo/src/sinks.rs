@@ -265,30 +265,39 @@ fn walk(lang: Lang, args: &[&str]) -> Program {
     settled(Stdin::Program)
 }
 
-/// Whether a shell runs the file named by word `at`: its script, or the value
-/// of `--rcfile` or `--init-file`.
-fn shell_file(args: &[&str], at: usize) -> bool {
+/// Where the words that name a file a shell runs stand: its script, and the
+/// value of each `--rcfile` or `--init-file`. A place can lie past the last
+/// word.
+fn shell_files(args: &[&str]) -> Vec<usize> {
+    let mut files = Vec::new();
     let mut i = 0;
-    while i < at {
-        let word = args[i];
-        i += match word {
-            "--rcfile" | "--init-file" if i + 1 == at => return true,
-            "--rcfile" | "--init-file" => 2,
+    while let Some(word) = args.get(i) {
+        i += match *word {
+            "--rcfile" | "--init-file" => {
+                files.push(i + 1);
+                2
+            }
             // The options end here, so the next word is the script.
-            "-" | "--" => return i + 1 == at,
+            "-" | "--" => {
+                files.push(i + 1);
+                break;
+            }
             _ if word.starts_with("--") => 1,
             _ if word.starts_with(['-', '+']) => {
                 // After `-c` or `-s` the program is not in a file.
                 if word.starts_with('-') && word.contains(['c', 's']) {
-                    return false;
+                    break;
                 }
                 // Each `o` or `O` takes one of the next words as its value.
                 1 + word.matches(['o', 'O']).count()
             }
-            _ => return false,
+            _ => {
+                files.push(i);
+                break;
+            }
         };
     }
-    i == at
+    files
 }
 
 /// The descriptor that `path` names as a file that a command is given: the
@@ -371,13 +380,14 @@ pub(crate) fn shell_stdin(args: &[Option<&str>]) -> Stdin {
     Stdin::Program
 }
 
-/// Whether the sink runs the file named by word `at`.
-pub(crate) fn runs_file(sink: Sink, args: &[&str], at: usize) -> bool {
+/// Where the words that name a file the sink runs stand. A place can lie past
+/// the last word.
+pub(crate) fn files(sink: Sink, args: &[&str]) -> Vec<usize> {
     match sink {
-        Sink::Shell => shell_file(args, at),
-        Sink::Interpreter(lang) => walk(lang, args).script == Some(at),
-        Sink::Source => at == 0,
-        Sink::Eval => false,
+        Sink::Shell => shell_files(args),
+        Sink::Interpreter(lang) => walk(lang, args).script.into_iter().collect(),
+        Sink::Source => vec![0],
+        Sink::Eval => Vec::new(),
     }
 }
 

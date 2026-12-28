@@ -365,6 +365,80 @@ struct Layer {
     /// input, by the redirect. Every command inside the substitution asks, and
     /// the answer is worked out once.
     fed: HashMap<usize, Option<Target>>,
+    /// What each command does with its words, by the command. Every command
+    /// inside a substitution among those words asks, and reading them each time
+    /// would take a time that grows with the square of their number.
+    uses: HashMap<usize, Uses>,
+    /// The words that the grammar hung on each redirect, by the redirect.
+    hung: HashMap<usize, HashSet<usize>>,
+}
+
+/// What a command does with a substitution among its words. The words are given
+/// by the ids of their nodes.
+#[derive(Default)]
+struct Uses {
+    /// None when the command runs none of its words.
+    sink: Option<Sink>,
+    /// The words whose text it runs as code. A shell and `source` have none
+    /// here: a caller handles a command substitution into a shell, and for
+    /// `source` it names a file.
+    code: HashSet<usize>,
+    /// The words that name a file it runs.
+    files: HashSet<usize>,
+}
+
+impl Uses {
+    fn of(command: Node<'_>, source: &str) -> Self {
+        let Some((sink, words)) =
+            unwrapped(command, source).and_then(|(name, words)| Some((sinks::sink(&name)?, words)))
+        else {
+            return Self::default();
+        };
+        let args: Vec<_> = words
+            .iter()
+            .map(|word| &source[word.byte_range()])
+            .map(|word| literal(word).unwrap_or(word))
+            .collect();
+        let id = |at: usize| words.get(at).map(Node::id);
+        Self {
+            sink: Some(sink),
+            code: match sink {
+                Sink::Eval => words.iter().map(Node::id).collect(),
+                // Not when the code is attached to its option.
+                Sink::Interpreter(lang) => sinks::code_word(lang, &args)
+                    .filter(|(_, from)| *from == 0)
+                    .and_then(|(at, _)| id(at))
+                    .into_iter()
+                    .collect(),
+                Sink::Shell | Sink::Source => HashSet::new(),
+            },
+            files: sinks::files(sink, &args)
+                .into_iter()
+                .filter_map(id)
+                .collect(),
+        }
+    }
+}
+
+impl Layer {
+    fn uses(&mut self, command: Node<'_>, s: &str) -> &Uses {
+        self.uses
+            .entry(command.id())
+            .or_insert_with(|| Uses::of(command, s))
+    }
+    /// The command that takes `word`, when `word` is one that the grammar hung
+    /// on the redirect `n`.
+    fn taker<'t>(&mut self, n: Node<'t>, word: Node<'_>, s: &str) -> Option<Node<'t>> {
+        if !matches!(n.kind(), "file_redirect" | "heredoc_redirect") {
+            return None;
+        }
+        self.hung
+            .entry(n.id())
+            .or_insert_with(|| hung(n, s).iter().map(Node::id).collect())
+            .contains(&word.id())
+            .then(|| owner(n))
+            .flatten()
+    }
 }
 
 fn children(n: Node<'_>) -> impl Iterator<Item = Node<'_>> {
@@ -914,14 +988,6 @@ fn hung_words<'t>(n: Node<'t>, s: &str) -> Vec<Node<'t>> {
 /// The last stage of a pipeline, which prints what the pipeline prints.
 fn last_stage(pipeline: Node<'_>) -> Option<Node<'_>> {
     pipeline.named_child(pipeline.named_child_count().checked_sub(1)?)
-}
-/// The command that takes `word`, when `word` is one that the grammar hung on
-/// the redirect `n`.
-fn taker<'t>(n: Node<'t>, word: Node<'_>, s: &str) -> Option<Node<'t>> {
-    if !hung(n, s).iter().any(|hung| hung.id() == word.id()) {
-        return None;
-    }
-    owner(n)
 }
 /// The command that the redirect `n` belongs to. A redirect around a pipeline
 /// belongs to the last stage.
@@ -2765,20 +2831,16 @@ fn behind_wrappers<'t>(command: Node<'t>, source: &str, any_shell: bool) -> Opti
     (current == "exec" && words.iter().all(own)).then_some(Behind::Streams)
 }
 /// The sink that runs what `n` prints, when a substitution around `n` stands
-/// where the enclosing command takes its code. `fed` keeps what reads each
-/// substitution that a redirect sets as standard input.
-fn substituted(
-    n: Node<'_>,
-    source: &str,
-    deadline: Instant,
-    fed: &mut HashMap<usize, Option<Target>>,
-) -> Option<Target> {
+/// where the enclosing command takes its code. `layer` keeps what that command
+/// does with its words, and what reads each substitution that a redirect sets
+/// as standard input.
+fn substituted(n: Node<'_>, source: &str, deadline: Instant, layer: &mut Layer) -> Option<Target> {
     // `word` ends as the enclosing command's own argument.
     let (mut word, mut enclosing) = (n, n.parent()?);
     let mut printed = false;
     while enclosing.kind() != "command" {
         // A word that the grammar hung on a redirect is the command's argument.
-        if let Some(command) = taker(enclosing, word, source) {
+        if let Some(command) = layer.taker(enclosing, word, source) {
             enclosing = command;
             break;
         }
@@ -2786,32 +2848,18 @@ fn substituted(
         // stream can be the standard input of a sink.
         if word.kind() == "process_substitution" && enclosing.kind() == "file_redirect" {
             let reader = fed_reader(enclosing, word, source)?;
-            return reader_target(reader, source, deadline, fed);
+            return reader_target(reader, source, deadline, &mut layer.fed);
         }
         printed |= enclosing.kind() == "command_substitution";
         (word, enclosing) = (enclosing, enclosing.parent()?);
     }
-    let (name, args) = unwrapped(enclosing, source)?;
-    let at = args.iter().position(|arg| arg.id() == word.id())?;
-    let args: Vec<_> = args[..=at]
-        .iter()
-        .map(|arg| &source[arg.byte_range()])
-        .map(|arg| literal(arg).unwrap_or(arg))
-        .collect();
-    let sink = sinks::sink(&name)?;
+    let uses = layer.uses(enclosing, source);
+    let sink = uses.sink?;
     let runs = if word.kind() == "process_substitution" {
         // `>(…)` takes the sink's output and hands it nothing.
-        args[at].starts_with("<(") && sinks::runs_file(sink, &args, at)
+        source[word.byte_range()].starts_with("<(") && uses.files.contains(&word.id())
     } else {
-        printed
-            && match sink {
-                Sink::Eval => true,
-                // Not when the code is attached to its option.
-                Sink::Interpreter(lang) => sinks::code_word(lang, &args) == Some((at, 0)),
-                // The caller handles command substitutions into a shell. For
-                // `source` they name a file.
-                Sink::Shell | Sink::Source => false,
-            }
+        printed && uses.code.contains(&word.id())
     };
     runs.then_some(match sink {
         Sink::Interpreter(_) => Target::Interpreter,
@@ -3274,16 +3322,14 @@ impl Scan {
                 break;
             }
             // A word hung on a redirect belongs to the command before it.
-            if let Some(command) = taker(p, inner, s) {
+            if let Some(command) = layer.taker(p, inner, s) {
                 ancestor = Some(command);
                 break;
             }
             (inner, ancestor) = (p, p.parent());
         }
-        let shell_sub = substitution
-            && ancestor
-                .and_then(|x| unwrapped(x, s))
-                .is_some_and(|(v, _)| shell(&v));
+        let shell_sub =
+            substitution && ancestor.is_some_and(|x| layer.uses(x, s).sink == Some(Sink::Shell));
         // The installer preview describes pipes and command substitutions into
         // shells only. Findings use `target`, which names the closest sink: the
         // pipe before the command around it.
@@ -3293,7 +3339,7 @@ impl Scan {
             None if shell_run => Some(Target::Shell),
             // The command itself may write what it prints into `>(…)`.
             None => grouped
-                .or_else(|| substituted(n, s, self.deadline, &mut layer.fed))
+                .or_else(|| substituted(n, s, self.deadline, layer))
                 .or_else(|| poured_target(n, s, self.deadline)),
         };
         // rustup probes TLS backends with version-only commands. Keep checking
