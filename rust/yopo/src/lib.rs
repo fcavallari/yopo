@@ -342,6 +342,7 @@ pub(crate) fn analyze_local(input: &str, input_kind: Input) -> Report {
         commands: 0,
         shadowed: false,
         handed_names: None,
+        fed_store: false,
         own_shell: true,
         unread: false,
         runs: VecDeque::new(),
@@ -379,6 +380,11 @@ struct Scan {
     /// being read: the placeholder of an `xargs` that is handed such names
     /// and puts each into the code of a shell, which is that layer.
     handed_names: Option<String>,
+    /// Whether the standard input of the layer being read is what a store
+    /// holds: the layer is the code of a shell, or a command that `find`
+    /// runs, and a stage before that shell or that `find` prints a store. A
+    /// command of the layer that takes no input of its own reads it.
+    fed_store: bool,
     /// Whether the layer being read is the text as given, or the code argument
     /// of a shell that runs as its own process. Text from any other origin,
     /// such as `eval`, can run inside a substitution that its tree lacks.
@@ -410,6 +416,9 @@ struct FindRun {
     /// The `{}` that stands for the name of a file of a store, where the
     /// `find` names one.
     names: Option<String>,
+    /// Whether the `find` is fed what a store holds, which the command that
+    /// it runs then reads.
+    fed: bool,
 }
 
 #[derive(Default)]
@@ -5469,6 +5478,7 @@ impl Scan {
             commands: 0,
             shadowed: self.shadowed,
             handed_names: self.handed_names.clone(),
+            fed_store: self.fed_store,
             own_shell: self.own_shell,
             unread: false,
             runs: VecDeque::new(),
@@ -5747,6 +5757,7 @@ impl Scan {
             let position = self.report.evidence.position;
             // In a store, `{}` stands for the name of one of its files.
             let names = rules::find_names_store(n, s).then(|| "{}".to_owned());
+            let fed = self.reads_store_input(n, s, layer);
             self.runs.extend(
                 exec_runs(&raw, |word| word)
                     .into_iter()
@@ -5756,6 +5767,7 @@ impl Scan {
                         position,
                         depth,
                         names: names.clone(),
+                        fed,
                     }),
             );
         }
@@ -6237,6 +6249,9 @@ impl Scan {
                 for text in &run_files {
                     self.derived(line, "Text passed to the shell", text, depth, true);
                 }
+                // Whether the shell is fed what a store holds, which its
+                // code then reads.
+                let fed_store = self.reads_store_input(n, s, layer);
                 let decoded = |stage: Node<'_>| layer.decoded_stage == Some(stage.id());
                 // Behind `xargs`, the stage before can print what the shell
                 // takes as its code.
@@ -6289,7 +6304,10 @@ impl Scan {
                             } else {
                                 written.to_owned()
                             };
+                            // The code reads what the shell is fed.
+                            let fed = std::mem::replace(&mut self.fed_store, fed_store);
                             self.derived(line, "Text passed to the shell", &code, depth, true);
+                            self.fed_store = fed;
                             self.handed_names = outer;
                         }
                         // The nested curl is analyzed independently by the AST walk.
@@ -6643,6 +6661,24 @@ impl Scan {
         self.report.observations = seen;
     }
 
+    /// Whether the standard input of the command `n` is what a store holds:
+    /// the stage before it prints one, or the layer is fed one and `n` takes
+    /// no input of its own. Behind `xargs` a command is handed words, and its
+    /// input is not asked.
+    fn reads_store_input(&mut self, n: Node<'_>, s: &str, layer: &mut Layer) -> bool {
+        if unwrapped_stage(n, s).is_some_and(|stage| stage.reads_pipe) {
+            return false;
+        }
+        match layer.feeds.feeds(n, s, self.deadline) {
+            Some(true) => true,
+            Some(false) => {
+                rules::input_is_store(n, s)
+                    || (self.fed_store && rules::takes_outer_input(n, s, self.deadline))
+            }
+            None => false,
+        }
+    }
+
     /// Read the commands that `find` runs, which `command` has put aside. One
     /// that itself runs a `find` adds to them. Its layers are nested deeper
     /// each time, so this ends.
@@ -6650,7 +6686,9 @@ impl Scan {
         while let Some(run) = self.runs.pop_front() {
             let position = std::mem::replace(&mut self.report.evidence.position, run.position);
             let outer = std::mem::replace(&mut self.handed_names, run.names);
+            let fed = std::mem::replace(&mut self.fed_store, run.fed);
             self.unobserved(run.line, "Command run by find", &run.code, run.depth);
+            self.fed_store = fed;
             self.handed_names = outer;
             self.report.evidence.position = position;
         }

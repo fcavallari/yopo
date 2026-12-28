@@ -604,9 +604,34 @@ fn relays(stage: &Stage<'_>, s: &str) -> bool {
 /// a file of a store, among its words (`base64 ~/.ssh/id_rsa`) or as its
 /// standard input (`cat < ~/.ssh/id_rsa`). `tee` writes the files it names,
 /// and the words of `tr` are no files.
-fn command_reads_store(command: Node<'_>, stage: &Stage<'_>, s: &str) -> bool {
+fn command_reads_store(command: Node<'_>, stage: &Stage<'_>, s: &str, deadline: Instant) -> bool {
     if reads_store(&stage.name, &stage.words, s) {
         return true;
+    }
+    // A shell prints what the commands of its code print, as in `bash -c
+    // 'cat ~/.ssh/id_rsa' | curl -d @- …`. The code is read where it is
+    // written out, and only where it names a store.
+    if super::shell(&stage.name) && !stage.reads_pipe {
+        let words: Vec<_> = stage
+            .words
+            .iter()
+            .map(|word| &s[word.byte_range()])
+            .collect();
+        let alone = words.iter().position(|word| *word == "-c");
+        let at = super::shell_code(&words)
+            .flatten()
+            .or(alone.map(|at| at + 1));
+        let code = at
+            .and_then(|at| words.get(at))
+            .and_then(|word| super::literal(word))
+            .filter(|code| code.contains(['~', '/', '$']) || code.contains("security"));
+        if let Some(code) = code
+            && let Some(parsed) = super::parse(code, deadline)
+        {
+            let text = parsed.text.as_deref().unwrap_or(code);
+            return any_prints_store(vec![parsed.tree.root_node()], text, deadline);
+        }
+        return false;
     }
     // A `find` in a store that runs a command which prints each file it is
     // given, as in `find ~/.ssh -type f -exec cat {} +`.
@@ -722,7 +747,7 @@ fn any_prints_store(mut nodes: Vec<Node<'_>>, s: &str, deadline: Instant) -> boo
                 let Some(stage) = unwrapped_stage(n, s) else {
                     continue;
                 };
-                if command_reads_store(n, &stage, s) {
+                if command_reads_store(n, &stage, s, deadline) {
                     return true;
                 }
                 if matches!(stage.name.as_str(), "echo" | "printf") {
@@ -816,6 +841,41 @@ fn value_holds_store(
     }
     let mut printed = Vec::new();
     printed_substitutions(*word, s, &mut printed) || any_prints_store(printed, s, deadline)
+}
+
+/// Whether the command `n` takes the standard input of the text that it
+/// stands in: no stage feeds it, and no redirect, here-string or
+/// here-document sets its input. Whether a command before it has read that
+/// input is not asked.
+pub(super) fn takes_outer_input(n: Node<'_>, s: &str, deadline: Instant) -> bool {
+    let mut outer = n;
+    while let Some(parent) = outer
+        .parent()
+        .filter(|parent| parent.kind() == "redirected_statement")
+    {
+        outer = parent;
+    }
+    super::stage_before(n, s, deadline).is_none()
+        && !s[outer.byte_range()].contains("<<")
+        && super::input_files(n, s).is_empty()
+        && super::input_substitutions(n, s).is_empty()
+}
+
+/// Whether a file of a store is set as the standard input of the command `n`,
+/// as in `bash -c '…' < ~/.ssh/id_rsa`.
+pub(super) fn input_is_store(n: Node<'_>, s: &str) -> bool {
+    let mut cursor = n.walk();
+    let own = n
+        .children(&mut cursor)
+        .any(|part| part.kind() == "file_redirect");
+    let hung = s.as_bytes()[n.end_byte()..]
+        .iter()
+        .take_while(|byte| !matches!(byte, b'\n' | b'|' | b';'))
+        .any(|byte| *byte == b'<');
+    (own || hung)
+        && super::input_files(n, s)
+            .iter()
+            .any(|file| store_file(&path_text(&s[file.byte_range()])))
 }
 
 /// Whether a here-string or a here-document that is the standard input of
@@ -1162,7 +1222,7 @@ fn wrapped_pipeline(stage: Node<'_>) -> Option<Node<'_>> {
 impl Feeds {
     /// Whether the stage just before the command `n` reads a store. `None` when
     /// the deadline passes.
-    fn feeds(&mut self, n: Node<'_>, s: &str, deadline: Instant) -> Option<bool> {
+    pub(super) fn feeds(&mut self, n: Node<'_>, s: &str, deadline: Instant) -> Option<bool> {
         let stage = self.stage(n, s, deadline)?;
         Some(self.fed.contains(&stage))
     }
@@ -1437,7 +1497,7 @@ impl Feeds {
                             Some(stage) => {
                                 stage_node(*before).map_or_else(
                                     || reads_store(&stage.name, &stage.words, s),
-                                    |command| command_reads_store(command, stage, s),
+                                    |command| command_reads_store(command, stage, s, deadline),
                                 ) || (sends
                                     && matches!(stage.name.as_str(), "echo" | "printf")
                                     && prints_store(*before, s, deadline))
@@ -1641,6 +1701,9 @@ impl Scan {
                     .handed_names
                     .as_ref()
                     .is_some_and(|named| files.iter().any(|file| stands_for_file(file, named)));
+            // The upload reads the input of the code that it stands in, as in
+            // `cat ~/.ssh/id_rsa | bash -c 'curl -d @- …'`.
+            sensitive = sensitive || (self.fed_store && takes_outer_input(n, s, self.deadline));
             for variable in files
                 .iter()
                 .filter(|file| !file.ends_with(".pub"))

