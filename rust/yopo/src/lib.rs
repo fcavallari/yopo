@@ -556,6 +556,81 @@ fn gaps<'t>(
     }
 }
 
+/// Where a `0` stands in front of the `<<` of a here-document, as in
+/// `bash 0<<EOF`. The grammar reads no descriptor there: it takes `0<<EOF`
+/// whole for the word that ends the here-document, and so finds no end. `0`
+/// names standard input, which `<<` sets with no number too, so the text
+/// means the same with a space in its place. Only a `0` that the grammar read
+/// in that way is one: in a quoted string, a comment, the body of a
+/// here-document or arithmetic it reads something else, as it does for the
+/// here-string `0<<<` and for the end of a word, `a0<<EOF`.
+fn zero_descriptors(root: Node<'_>, s: &str) -> Vec<usize> {
+    s.match_indices("0<<")
+        .map(|(at, _)| at)
+        .filter(|&at| {
+            root.descendant_for_byte_range(at, at + 1)
+                .is_some_and(|n| n.kind() == "heredoc_start" && n.start_byte() == at)
+        })
+        .collect()
+}
+
+/// Where `2>&1` or `2>/dev/null` stands between the start of a here-document
+/// and a `|`, as in `cat <<EOF 2>/dev/null | bash`. The grammar reads a pipe
+/// after the start of a here-document, and not one that follows a redirect
+/// there: it gives an error for the `|` and takes the next stage for more
+/// targets of the redirect. Such a redirect sends standard error away and
+/// names no file that is written, so the pipeline reads the same with spaces
+/// in its place. `None` when the deadline passes.
+fn hidden_pipes(root: Node<'_>, s: &str, deadline: Instant) -> Option<Vec<std::ops::Range<usize>>> {
+    let text = |n: Node<'_>| &s[n.byte_range()];
+    let mut found = Vec::new();
+    let mut cursor = root.walk();
+    loop {
+        if Instant::now() > deadline {
+            return None;
+        }
+        let n = cursor.node();
+        if n.kind() == "heredoc_redirect" {
+            let mut parts = n.walk();
+            for redirect in n.children(&mut parts) {
+                if redirect.kind() != "file_redirect" {
+                    continue;
+                }
+                let mut inner = redirect.walk();
+                let Some(pipe) = redirect
+                    .children(&mut inner)
+                    .find(|p| p.is_error() && matches!(text(*p), "|" | "|&"))
+                else {
+                    continue;
+                };
+                let descriptor = redirect.child_by_field_name("descriptor").map(text);
+                let target = redirect.child_by_field_name("destination").map(text);
+                let to = redirect
+                    .children(&mut inner)
+                    .find(|p| !p.is_named() && !p.is_error())
+                    .map(text);
+                if descriptor == Some("2")
+                    && matches!(
+                        (to, target),
+                        (Some(">&"), Some("1")) | (Some(">" | ">>"), Some("/dev/null"))
+                    )
+                {
+                    found.push(redirect.start_byte()..pipe.start_byte());
+                }
+            }
+        }
+        // Only a part of the tree that holds an error can hold one.
+        if n.has_error() && cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return Some(found);
+            }
+        }
+    }
+}
+
 /// A layer as parsed. Where the grammar joined two lines, the text is parsed
 /// again with a `;` at the end of the first, which is how the shell reads it.
 struct Parsed {
@@ -596,6 +671,41 @@ fn parse(s: &str, deadline: Instant) -> Option<Parsed> {
         inserted: Vec::new(),
         joined: None,
     };
+    // The text as given, with spaces in place of what the grammar does not
+    // read on the line where a here-document starts: a `0` in front of the
+    // `<<`, and a redirect of standard error in front of a `|`. It is as
+    // long as the text as given, so every place in it is the same place
+    // there. A here-document that the grammar misread hides the ones after
+    // it, so a later pass finds those. What the last pass leaves is read as
+    // the grammar reads it.
+    let mut respelled = None::<String>;
+    if s.contains("<<") && (s.contains("0<<") || s.contains("2>")) {
+        for _ in 0..LINE_REPAIRS {
+            let text = respelled.as_deref().unwrap_or(s);
+            let root = parsed.tree.root_node();
+            let mut blanks: Vec<_> = zero_descriptors(root, text)
+                .into_iter()
+                .map(|at| at..at + 1)
+                .collect();
+            if root.has_error() && text.contains("2>") {
+                // Past the deadline, the walk of the layer records partial
+                // coverage.
+                blanks.extend(hidden_pipes(root, text, deadline).unwrap_or_default());
+            }
+            if blanks.is_empty() {
+                break;
+            }
+            let mut bytes = text.as_bytes().to_vec();
+            for blank in blanks {
+                bytes[blank].fill(b' ');
+            }
+            let text = String::from_utf8(bytes).ok()?;
+            parsed.tree = tree_of(&text)?;
+            respelled = Some(text);
+        }
+        parsed.text.clone_from(&respelled);
+    }
+    let s = respelled.as_deref().unwrap_or(s);
     if !s.contains('\n') {
         return Some(parsed);
     }
@@ -826,9 +936,38 @@ fn wrapper_setting(wrapper: &str, word: &str) -> usize {
         _ => 0,
     }
 }
+/// Whether `n` is a `;`, a `&` or a `|` that the grammar read as an error.
+/// It does so on the line where a here-document starts: after a `;` or a `&`
+/// that words follow, and after a redirect that a `|` or a `;` follows. The
+/// shell ends the command there, or pipes it on, and reads the words after it
+/// as the next command.
+fn error_operator(n: Node<'_>, s: &str) -> bool {
+    n.is_error() && matches!(&s[n.byte_range()], ";" | "&" | "|" | "|&")
+}
+/// The `error_operator` among the words after the start of the here-document
+/// `n`, on the here-document itself or on a redirect that is written there.
+fn here_operator<'t>(n: Node<'t>, s: &str) -> Option<Node<'t>> {
+    let mut cursor = n.walk();
+    for part in n.children(&mut cursor) {
+        match part.kind() {
+            "heredoc_body" => break,
+            "file_redirect" => {
+                let mut inner = part.walk();
+                let found = part.children(&mut inner).find(|p| error_operator(*p, s));
+                if found.is_some() {
+                    return found;
+                }
+            }
+            _ if error_operator(part, s) => return Some(part),
+            _ => (),
+        }
+    }
+    None
+}
 /// The words that the grammar hangs on the redirect `n` and that the shell
 /// hands to the command: `dump-keychain` in `security 2>/dev/null dump-keychain`.
-/// A redirect has one target, which is not among them.
+/// A redirect has one target, which is not among them. Nor are the words
+/// after an `error_operator`: they are the next command.
 fn hung<'t>(n: Node<'t>, s: &str) -> Vec<Node<'t>> {
     match n.kind() {
         "file_redirect" => {
@@ -843,9 +982,14 @@ fn hung<'t>(n: Node<'t>, s: &str) -> Vec<Node<'t>> {
                     .filter(|part| part.kind() != "file_descriptor")
                     .collect();
             }
+            let end = n
+                .children(&mut cursor)
+                .find(|part| error_operator(*part, s))
+                .map_or(usize::MAX, |operator| operator.start_byte());
             let mut words: Vec<_> = n
                 .children_by_field_name("destination", &mut cursor)
                 .skip(1)
+                .filter(|word| word.start_byte() < end)
                 .collect();
             // The grammar reads the descriptor number of the redirect that
             // follows as a word here: the `0` in `>& /dev/tcp/… 0>&1`.
@@ -859,10 +1003,11 @@ fn hung<'t>(n: Node<'t>, s: &str) -> Vec<Node<'t>> {
         // The words after the opening of a here-document, and those hung on a
         // redirect written there.
         "heredoc_redirect" => {
+            let end = here_operator(n, s).map_or(usize::MAX, |operator| operator.start_byte());
             let mut cursor = n.walk();
             let mut words = Vec::new();
             let mut more = cursor.goto_first_child();
-            while more {
+            while more && cursor.node().start_byte() < end {
                 let part = cursor.node();
                 if part.kind() == "file_redirect" {
                     words.extend(hung(part, s));
@@ -3100,6 +3245,12 @@ impl Scan {
                     self.group_input(n, s, (at, depth), &mut layer);
                     self.report.partial(at);
                 }
+                // The command after a `;` or a `|` on the line where a
+                // here-document starts is read where the grammar lost it.
+                "heredoc_redirect" => {
+                    self.after_here_start(n, s, at, depth);
+                    self.report.partial(at);
+                }
                 _ => self.report.partial(at),
             }
             let nodes = children(n).collect::<Vec<_>>();
@@ -3177,43 +3328,65 @@ impl Scan {
             if line.is_empty() {
                 continue;
             }
-            // Read apart first, to learn whether the line has a finding.
-            let mut apart = Scan {
-                installer: self.installer,
-                report: Report::default(),
-                remaining: self.remaining,
-                deadline: self.deadline,
-                commands: 0,
-                shadowed: self.shadowed,
-                own_shell: self.own_shell,
-                unread: false,
-            };
-            apart.layer(line, depth + 1, Some(at));
             // The words after a break are most often the options of the command
             // before it, which do not read as a command. That alone says
-            // nothing about the text. A line that was refused or did not parse
-            // is another matter: it was not read.
-            if apart.report.findings.iter().all(|f| f.id == "partial") {
-                if apart.unread {
-                    self.report.evidence.position.row = row;
-                    if depth == 0 {
-                        self.report.evidence.position.span = Some((start, end));
-                    }
-                    self.unread(at);
-                }
-                continue;
-            }
+            // nothing about the text.
             self.report.evidence.position.row = row;
             if depth == 0 {
                 self.report.evidence.position.span = Some((start, end));
             }
-            let own_shell = self.own_shell;
-            self.derived(
+            self.line_apart(at, "Line after an escaped line ending", line, depth);
+        }
+    }
+
+    /// Read `line` as a line of its own, where the grammar read its words as
+    /// part of something else. This adds to the grammar's reading. A line with
+    /// no finding of its own adds no layer. A line that was refused or did
+    /// not parse is another matter: it was not read, and coverage stays
+    /// partial.
+    fn line_apart(&mut self, at: usize, kind: &'static str, line: &str, depth: usize) {
+        // Read apart first, to learn whether the line has a finding.
+        let mut apart = Scan {
+            installer: self.installer,
+            report: Report::default(),
+            remaining: self.remaining,
+            deadline: self.deadline,
+            commands: 0,
+            shadowed: self.shadowed,
+            own_shell: self.own_shell,
+            unread: false,
+        };
+        apart.layer(line, depth + 1, Some(at));
+        if apart.report.findings.iter().all(|f| f.id == "partial") {
+            if apart.unread {
+                self.unread(at);
+            }
+            return;
+        }
+        let own_shell = self.own_shell;
+        self.derived(at, kind, line, depth, own_shell);
+    }
+
+    /// Read the words that follow a `;`, a `&` or a `|` on the line where the
+    /// here-document `n` starts as a line of their own, where the grammar
+    /// read that operator as an error and the words as words of the
+    /// here-document. The shell reads them as the next command.
+    fn after_here_start(&mut self, n: Node<'_>, s: &str, at: usize, depth: usize) {
+        let Some(operator) = here_operator(n, s) else {
+            return;
+        };
+        let mut cursor = n.walk();
+        let end = n
+            .children(&mut cursor)
+            .find(|part| part.kind() == "heredoc_body")
+            .map_or(n.end_byte(), |body| body.start_byte());
+        let line = s.get(operator.end_byte()..end).unwrap_or_default().trim();
+        if !line.is_empty() {
+            self.line_apart(
                 at,
-                "Line after an escaped line ending",
+                "Command after the start of a here-document",
                 line,
                 depth,
-                own_shell,
             );
         }
     }

