@@ -15,6 +15,10 @@ yopo-rs = { path = ".." }
 # Its own workspace, so the app's lockfile and notices stay free of fuzzing crates.
 [workspace]
 
+# A patch counts only in the workspace that is built, so this repeats `../Cargo.toml`.
+[patch.crates-io]
+tree-sitter = { path = "../vendor/tree-sitter" }
+
 [[bin]]
 name = "shell"
 path = "fuzz_targets/shell.rs"

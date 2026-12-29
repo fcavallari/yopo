@@ -76,3 +76,5 @@ The only thing Yopo stores between launches is one on/off preference for the Ser
 ## Supply chain
 
 `Cargo.lock` is committed and every build uses `--locked`. CI runs `cargo audit` and `cargo deny` (advisories, licenses, sources and duplicate versions), the test suite, short fuzzing runs of the parsers and of the helper's reply format, and builds and checks the signed app. Each release publishes a SHA-256 checksum next to the ZIP.
+
+tree-sitter is built from a copy in `rust/yopo/vendor` with one change, described in [its README](rust/yopo/vendor/README.md). `cargo audit` and `cargo deny` match advisories only to crates from a registry, so they do not report advisories for that copy.
