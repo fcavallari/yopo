@@ -46,6 +46,14 @@ typedef struct {
 
 typedef Array(StackNode *) StackNodeArray;
 
+// Yopo: two nodes that `ts_stack_merge` has already merged.
+typedef struct {
+  StackNode *node;
+  StackNode *merged_node;
+} StackNodePair;
+
+typedef Array(StackNodePair) StackNodePairArray;
+
 typedef enum {
   StackStatusActive,
   StackStatusPaused,
@@ -66,6 +74,7 @@ struct Stack {
   StackSliceArray slices;
   Array(StackIterator) iterators;
   StackNodeArray node_pool;
+  StackNodePairArray merged_pairs;
   StackNode *base_node;
   SubtreePool *subtree_pool;
 };
@@ -197,10 +206,19 @@ static bool stack__subtree_is_equivalent(Subtree left, Subtree right) {
   );
 }
 
+static inline int stack_node_pair__compare(const StackNodePair *a, const StackNodePair *b) {
+  if (a->node != b->node) return (uintptr_t)a->node < (uintptr_t)b->node ? -1 : 1;
+  if (a->merged_node != b->merged_node) {
+    return (uintptr_t)a->merged_node < (uintptr_t)b->merged_node ? -1 : 1;
+  }
+  return 0;
+}
+
 static void stack_node_add_link(
   StackNode *self,
   StackLink link,
-  SubtreePool *subtree_pool
+  SubtreePool *subtree_pool,
+  StackNodePairArray *merged_pairs
 ) {
   if (link.node == self) return;
 
@@ -231,8 +249,17 @@ static void stack_node_add_link(
         existing_link->node->position.bytes == link.node->position.bytes &&
         existing_link->node->error_cost == link.node->error_cost
       ) {
-        for (int j = 0; j < link.node->link_count; j++) {
-          stack_node_add_link(existing_link->node, link.node->links[j], subtree_pool);
+        // Yopo: an ambiguous stack can reach the same two nodes through many paths, and the number
+        // of paths can grow exponentially with the depth. Merge each pair only once per call of
+        // `ts_stack_merge`.
+        StackNodePair pair = {existing_link->node, link.node};
+        uint32_t index, exists;
+        array_search_sorted_with(merged_pairs, stack_node_pair__compare, &pair, &index, &exists);
+        if (!exists) {
+          array_insert(merged_pairs, index, pair);
+          for (int j = 0; j < link.node->link_count; j++) {
+            stack_node_add_link(existing_link->node, link.node->links[j], subtree_pool, merged_pairs);
+          }
         }
         int32_t dynamic_precedence = link.node->dynamic_precedence;
         if (link.subtree.ptr) {
@@ -425,6 +452,7 @@ Stack *ts_stack_new(SubtreePool *subtree_pool) {
   array_init(&self->slices);
   array_init(&self->iterators);
   array_init(&self->node_pool);
+  array_init(&self->merged_pairs);
   array_reserve(&self->heads, 4);
   array_reserve(&self->slices, 4);
   array_reserve(&self->iterators, 4);
@@ -442,6 +470,8 @@ void ts_stack_delete(Stack *self) {
     array_delete(&self->slices);
   if (self->iterators.contents)
     array_delete(&self->iterators);
+  if (self->merged_pairs.contents)
+    array_delete(&self->merged_pairs);
   stack_node_release(self->base_node, &self->node_pool, self->subtree_pool);
   for (uint32_t i = 0; i < self->heads.size; i++) {
     stack_head_delete(array_get(&self->heads, i), &self->node_pool, self->subtree_pool);
@@ -709,8 +739,9 @@ bool ts_stack_merge(Stack *self, StackVersion version1, StackVersion version2) {
   if (!ts_stack_can_merge(self, version1, version2)) return false;
   StackHead *head1 = array_get(&self->heads, version1);
   StackHead *head2 = array_get(&self->heads, version2);
+  array_clear(&self->merged_pairs);
   for (uint32_t i = 0; i < head2->node->link_count; i++) {
-    stack_node_add_link(head1->node, head2->node->links[i], self->subtree_pool);
+    stack_node_add_link(head1->node, head2->node->links[i], self->subtree_pool, &self->merged_pairs);
   }
   if (head1->node->state == ERROR_STATE) {
     head1->node_count_at_last_error = head1->node->node_count;

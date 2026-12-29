@@ -14,3 +14,7 @@ serde_json = "1"
 
 [build-dependencies]
 cc = "1"
+
+# 0.25.10 with one change, see vendor/README.md. `fuzz/Cargo.toml` has the same entry.
+[patch.crates-io]
+tree-sitter = { path = "vendor/tree-sitter" }
