@@ -1,6 +1,24 @@
 use yopo_rs::check_installer as check;
 
 #[test]
+fn a_command_that_names_a_browser_or_wallet_file_is_listed() {
+    // Also where the name is only looked for or left out, and a name that the
+    // file system opens whatever its case.
+    for input in [
+        "find ~ -name wallet.dat",
+        "find ~ -name Cookies",
+        "zip -r a.zip src -x wallet.dat",
+        "cat KEY4.DB",
+    ] {
+        let listed = check(input)
+            .actions()
+            .iter()
+            .any(|action| action.row()["heading"] == "Sensitive data");
+        assert!(listed, "{input}");
+    }
+}
+
+#[test]
 fn distinguishes_shell_execution_and_saving() {
     let save = check("curl -o setup.sh https://pkg.invalid/setup.sh\nsh setup.sh");
     assert_eq!(save.actions()[0].row()["heading"], "Save download");

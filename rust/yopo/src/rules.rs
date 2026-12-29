@@ -1655,11 +1655,19 @@ fn command_reads_store(command: Node<'_>, stage: &Stage<'_>, s: &str, deadline: 
     if !relays(stage, s) {
         return false;
     }
-    let store = |word: &Node<'_>| {
+    // The words of an encoder, a compressor, `head`, `sort` and the like are
+    // files that the command reads, except the one behind `-o`, which it
+    // writes. A word of `grep` can be what is searched for, so there a file
+    // of a store is one that is written as a path.
+    let searches = matches!(stage.name.as_str(), "grep" | "egrep" | "fgrep");
+    let mut before = "";
+    let reads_word = |word: &Node<'_>| {
         let path = path_text(&s[word.byte_range()]);
-        path.starts_with(['/', '~', '.', '$']) && store_file(&path)
+        let written = matches!(before, "-o" | "--output" | "-out");
+        before = literal(&s[word.byte_range()]).unwrap_or_default();
+        (path.starts_with(['/', '~', '.', '$']) || !(searches || written)) && store_file(&path)
     };
-    if !matches!(stage.name.as_str(), "tee" | "tr") && stage.words.iter().any(store) {
+    if !matches!(stage.name.as_str(), "tee" | "tr") && stage.words.iter().any(reads_word) {
         return true;
     }
     // A redirect names a file, however the name is written.
