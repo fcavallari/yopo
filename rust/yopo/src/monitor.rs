@@ -91,7 +91,11 @@ fn language(input: &str) -> Option<Language> {
         {
             return Some(Language::Shell);
         }
-        if fallback_word(super::basename(first)) {
+        // `find` starts ordinary sentences too, but not with an option that
+        // runs a command.
+        let runs = super::basename(first) == "find"
+            && ["-exec", "-ok"].iter().any(|option| line.contains(option));
+        if runs || fallback_word(super::basename(first)) {
             fallback = Some(Language::Shell);
         }
     }
@@ -106,6 +110,7 @@ fn fallback_word(name: &str) -> bool {
         || matches!(
             name,
             "dscl"
+                | "su"
                 | "tccutil"
                 | "crontab"
                 | "nc"

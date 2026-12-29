@@ -8,7 +8,6 @@ use super::{
 };
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::ops::Range;
 use std::time::Instant;
 use tree_sitter::Node;
 
@@ -768,6 +767,64 @@ fn worth_reading(command: &str) -> bool {
         }) && words.next().is_some()
 }
 
+/// Whether `curl` or `wget` sends the word `at` of `words` to the server as
+/// it is written: the address, or the value of an option that sets a header,
+/// the user agent, the referer, the credentials or a cookie. A word that
+/// follows any other option that may take a value counts only where it is
+/// written with a scheme.
+fn sent_word(name: &str, words: &[&str], at: usize) -> bool {
+    let sends: &[&str] = if name == "curl" {
+        &[
+            "-H",
+            "--header",
+            "--proxy-header",
+            "-A",
+            "--user-agent",
+            "-e",
+            "--referer",
+            "-u",
+            "--user",
+            "--oauth2-bearer",
+            "-b",
+            "--cookie",
+        ]
+    } else {
+        &[
+            "--header",
+            "-U",
+            "--user-agent",
+            "--referer",
+            "--user",
+            "--password",
+            "--http-user",
+            "--http-password",
+        ]
+    };
+    let word = words[at];
+    if word.starts_with('-') {
+        // The value is attached to its option.
+        return sends.iter().any(|option| {
+            word.strip_prefix(option).is_some_and(|value| {
+                if option.starts_with("--") {
+                    value.starts_with('=')
+                } else {
+                    !value.is_empty()
+                }
+            })
+        });
+    }
+    let Some(before) = at.checked_sub(1).map(|before| words[before]) else {
+        return true;
+    };
+    if !before.starts_with('-') || sends.contains(&before) || word.contains("://") {
+        return true;
+    }
+    // After a cluster of `curl` options that take no value.
+    name == "curl"
+        && !before.starts_with("--")
+        && before[1..].chars().all(|c| CURL_FLAGS.contains(c))
+}
+
 fn is_form(option: &str) -> bool {
     option.starts_with("-F") || option.starts_with("--form")
 }
@@ -821,28 +878,52 @@ pub(crate) enum Upload {
     Sensitive,
 }
 
-/// Whether `n` is a redirected statement whose redirects touch only standard
-/// input or standard error, so what the statement prints still goes to the next
-/// stage. False when the deadline passes; the walk of the layer records that.
+/// Whether `n` is a redirected statement whose redirects leave standard output
+/// where it goes: they set an input, or a descriptor other than 1. What the
+/// statement prints then still goes to the next stage. False when the deadline
+/// passes; the walk of the layer records that.
 pub(crate) fn keeps_output(n: Node<'_>, s: &str, deadline: Instant) -> bool {
     let mut cursor = n.walk();
     n.kind() == "redirected_statement"
         && n.children_by_field_name("redirect", &mut cursor)
-            .all(|redirect| {
-                Instant::now() <= deadline
-                    && redirect.kind() == "file_redirect"
-                    && match redirect.child_by_field_name("descriptor") {
-                        Some(descriptor) => matches!(&s[descriptor.byte_range()], "0" | "2"),
-                        // Without a number, `<` means standard input. The other
-                        // operators mean standard output.
-                        None => s[redirect.byte_range()].starts_with('<'),
-                    }
-            })
+            .all(|redirect| Instant::now() <= deadline && leaves_output(redirect, s))
+}
+
+/// Whether the redirect `n` leaves standard output where it goes. A here-string
+/// and a here-document are read, so they do unless they name standard output.
+/// The grammar hangs a redirect that follows the start of a here-document on
+/// that here-document, and it counts too.
+fn leaves_output(n: Node<'_>, s: &str) -> bool {
+    let descriptor = n
+        .child_by_field_name("descriptor")
+        .map(|descriptor| &s[descriptor.byte_range()]);
+    match (n.kind(), descriptor) {
+        // `3>&1` gives descriptor 3 a copy of standard output, and standard
+        // output stays where it was.
+        ("file_redirect", Some(descriptor)) => descriptor != "1",
+        // Without a number, `<` means standard input. The other operators
+        // mean standard output.
+        ("file_redirect", None) => s[n.byte_range()].starts_with('<'),
+        ("herestring_redirect", descriptor) => descriptor != Some("1"),
+        ("heredoc_redirect", descriptor) => {
+            let mut cursor = n.walk();
+            descriptor != Some("1")
+                && n.children(&mut cursor)
+                    .filter(|part| part.kind().ends_with("_redirect"))
+                    .all(|part| leaves_output(part, s))
+        }
+        _ => false,
+    }
 }
 
 /// The command that a pipeline stage runs: the one whose output goes to the
 /// next stage.
 fn stage_command<'t>(stage: Node<'t>, s: &str) -> Option<Stage<'t>> {
+    stage_node(stage).and_then(|command| unwrapped_stage(command, s))
+}
+
+/// The command that the pipeline stage `stage` runs, if it is one.
+fn stage_node(stage: Node<'_>) -> Option<Node<'_>> {
     let mut command = stage;
     // A redirect wraps the command it belongs to. In `a | b 2>/dev/null | c`
     // the grammar wraps it around `a | b`, and `b` is the stage before `c`.
@@ -853,9 +934,171 @@ fn stage_command<'t>(stage: Node<'t>, s: &str) -> Option<Stage<'t>> {
             command = last_stage(command)?;
         }
     }
-    Some(command)
-        .filter(|p| p.kind() == "command")
-        .and_then(|command| unwrapped_stage(command, s))
+    Some(command).filter(|p| p.kind() == "command")
+}
+
+/// Whether the options of `grep` ask for a count, as `getopt` reads them: a
+/// cluster ends at the first letter that takes a value, which is the rest of
+/// the word or the word after it. The options end at `--` or at the first
+/// word that is none, which is the pattern. A word that is not read, such
+/// as a long option that may take the next word, ends them too.
+fn grep_counts<'a>(mut words: impl Iterator<Item = &'a str>) -> bool {
+    while let Some(word) = words.next() {
+        if word == "--count" {
+            return true;
+        }
+        if let Some(long) = word.strip_prefix("--") {
+            // A long option can take the word after it as its value, and it
+            // can be cut short, so only one that is joined to its value by a
+            // `=` is read past.
+            let joined = long
+                .split_once('=')
+                .is_some_and(|(name, _)| name.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'));
+            if !joined {
+                return false;
+            }
+            continue;
+        }
+        let Some(letters) = word.strip_prefix('-').filter(|letters| !letters.is_empty()) else {
+            return false;
+        };
+        for (at, letter) in letters.char_indices() {
+            match letter {
+                'c' => return true,
+                'e' | 'f' | 'm' | 'A' | 'B' | 'C' | 'd' | 'D' => {
+                    if at + 1 == letters.len() {
+                        words.next();
+                    }
+                    break;
+                }
+                _ if letter.is_ascii_alphanumeric() => (),
+                _ => return false,
+            }
+        }
+    }
+    false
+}
+
+/// Whether a stage prints what it reads, as it is or in another form: it
+/// passes it on, puts it in order, takes a part of it, encodes it or
+/// compresses it. What a store holds is then still what leaves it, as in `cat
+/// ~/.ssh/id_rsa | base64 | curl -d @- …`. Which options it is given is not
+/// asked, nor whether it reads a file of its own in place of the pipe, with
+/// two exceptions: `openssl` that makes a digest and `grep` that counts print
+/// something else. The digest is the subcommand, which is the first word,
+/// and the count is an option that is written before the pattern.
+fn relays(stage: &Stage<'_>, s: &str) -> bool {
+    let mut words = stage.words.iter().map(|word| &s[word.byte_range()]);
+    let other = match stage.name.as_str() {
+        "openssl" => words.next().is_some_and(|word| {
+            matches!(
+                word,
+                "dgst" | "md5" | "sha1" | "sha224" | "sha256" | "sha384" | "sha512"
+            )
+        }),
+        "grep" | "egrep" | "fgrep" => grep_counts(words),
+        _ => false,
+    };
+    !stage.reads_pipe
+        && !other
+        && matches!(
+            stage.name.as_str(),
+            "cat"
+                | "tee"
+                | "sort"
+                | "uniq"
+                | "head"
+                | "tail"
+                | "tac"
+                | "rev"
+                | "tr"
+                | "grep"
+                | "egrep"
+                | "fgrep"
+                | "base64"
+                | "base32"
+                | "xxd"
+                | "od"
+                | "hexdump"
+                | "openssl"
+                | "uuencode"
+                | "gzip"
+                | "bzip2"
+                | "xz"
+                | "zstd"
+                | "lz4"
+                | "compress"
+        )
+}
+
+/// Whether the command `command`, which `stage` describes, reads a store: as
+/// `reads_store` says, or as a command that prints what it reads and is given
+/// a file of a store, among its words (`base64 ~/.ssh/id_rsa`) or as its
+/// standard input (`cat < ~/.ssh/id_rsa`). `tee` writes the files it names,
+/// and the words of `tr` are no files.
+fn command_reads_store(command: Node<'_>, stage: &Stage<'_>, s: &str, deadline: Instant) -> bool {
+    if reads_store(&stage.name, &stage.words, s) {
+        return true;
+    }
+    // A shell prints what the commands of its code print, as in `bash -c
+    // 'cat ~/.ssh/id_rsa' | curl -d @- …`. The code is read where it is
+    // written out, and only where it names a store.
+    if super::shell(&stage.name) && !stage.reads_pipe {
+        let words: Vec<_> = stage
+            .words
+            .iter()
+            .map(|word| &s[word.byte_range()])
+            .collect();
+        let alone = words.iter().position(|word| *word == "-c");
+        let at = super::shell_code(&words)
+            .flatten()
+            .or(alone.map(|at| at + 1));
+        let code = at
+            .and_then(|at| words.get(at))
+            .and_then(|word| super::literal(word))
+            .filter(|code| code.contains(['~', '/', '$']) || code.contains("security"));
+        if let Some(code) = code
+            && let Some(parsed) = super::parse(code, deadline)
+        {
+            let text = parsed.text.as_deref().unwrap_or(code);
+            return any_prints_store(vec![parsed.tree.root_node()], text, deadline);
+        }
+        return false;
+    }
+    // A `find` in a store that runs a command which prints each file it is
+    // given, as in `find ~/.ssh -type f -exec cat {} +`.
+    if stage.name == "find" && !stage.reads_pipe && names_store("find", &stage.words, s) {
+        let text = |word: &Node<'_>| path_text(&s[word.byte_range()]);
+        return super::exec_runs(&stage.words, |word| &s[word.byte_range()])
+            .into_iter()
+            .any(|run| {
+                run.first().is_some_and(|first| {
+                    matches!(
+                        text(first).as_str(),
+                        "cat"
+                            | "head"
+                            | "tail"
+                            | "base64"
+                            | "xxd"
+                            | "gzip"
+                            | "bzip2"
+                            | "xz"
+                            | "zstd"
+                    )
+                }) && run.iter().any(|word| text(word) == "{}")
+            });
+    }
+    if !relays(stage, s) {
+        return false;
+    }
+    let store = |word: &Node<'_>| {
+        let path = path_text(&s[word.byte_range()]);
+        path.starts_with(['/', '~', '.', '$']) && store_file(&path)
+    };
+    if !matches!(stage.name.as_str(), "tee" | "tr") && stage.words.iter().any(store) {
+        return true;
+    }
+    super::input_files(command, s).iter().any(store)
 }
 
 /// The statements of the command substitutions among the parts of `word`,
@@ -915,6 +1158,11 @@ fn any_prints_store(mut nodes: Vec<Node<'_>>, s: &str, deadline: Instant) -> boo
     // in no fixed order, and it reads each body once.
     let mut defined: HashMap<String, Node<'_>> = HashMap::new();
     let mut called: HashSet<String> = HashSet::new();
+    // How many stages that print what they read the walk has gone back
+    // through, and how many it goes back through at most: each one costs as
+    // much as it lies deep in groups.
+    const RELAYS: usize = 64;
+    let mut relayed = 0;
     while let Some(n) = nodes.pop() {
         if Instant::now() > deadline {
             return false;
@@ -924,7 +1172,7 @@ fn any_prints_store(mut nodes: Vec<Node<'_>>, s: &str, deadline: Instant) -> boo
                 let Some(stage) = unwrapped_stage(n, s) else {
                     continue;
                 };
-                if reads_store(&stage.name, &stage.words, s) {
+                if command_reads_store(n, &stage, s, deadline) {
                     return true;
                 }
                 if matches!(stage.name.as_str(), "echo" | "printf") {
@@ -952,8 +1200,22 @@ fn any_prints_store(mut nodes: Vec<Node<'_>>, s: &str, deadline: Instant) -> boo
                 }
             }
             "command_substitution" | "process_substitution" => (),
-            // The last stage prints what the pipeline prints.
-            "pipeline" => nodes.extend(last_stage(n)),
+            // The last stage prints what the pipeline prints, and so does
+            // the stage before one that prints what it reads.
+            "pipeline" => {
+                let stages: Vec<_> = super::children(n)
+                    .filter(|stage| stage.kind() != "comment")
+                    .collect();
+                for stage in stages.into_iter().rev() {
+                    nodes.push(stage);
+                    if relayed >= RELAYS
+                        || !stage_command(stage, s).is_some_and(|stage| relays(&stage, s))
+                    {
+                        break;
+                    }
+                    relayed += 1;
+                }
+            }
             // Around a command, a group, or a pipeline, whose last stage it
             // then belongs to. Which stream the redirect names is not asked.
             "redirected_statement" => nodes.extend(n.child_by_field_name("body")),
@@ -1007,6 +1269,51 @@ fn value_holds_store(
     }
     let mut printed = Vec::new();
     printed_substitutions(*word, s, &mut printed) || any_prints_store(printed, s, deadline)
+}
+
+/// Whether the command `n` takes the standard input of the text that it
+/// stands in: no stage feeds it, and no redirect, here-string or
+/// here-document sets its input. Whether a command before it has read that
+/// input is not asked.
+pub(super) fn takes_outer_input(n: Node<'_>, s: &str, deadline: Instant) -> bool {
+    if super::stage_before(n, s, deadline).is_some()
+        || s[n.byte_range()].contains("<<")
+        || !super::input_files(n, s).is_empty()
+        || !super::input_substitutions(n, s).is_empty()
+    {
+        return false;
+    }
+    // The same for each group, loop or branch around the command: a stage
+    // before it feeds what it holds, and so does a redirect after it. A
+    // command that lies deeper than this is not asked.
+    let mut node = n;
+    for _ in 0..32 {
+        let Some(parent) = node.parent() else {
+            return true;
+        };
+        match parent.kind() {
+            "pipeline" if node.prev_named_sibling().is_some() => return false,
+            "redirected_statement" => {
+                let set = parent
+                    .child_by_field_name("body")
+                    .is_some_and(|body| s[body.end_byte()..parent.end_byte()].contains('<'));
+                if set {
+                    return false;
+                }
+            }
+            _ => (),
+        }
+        node = parent;
+    }
+    false
+}
+
+/// Whether a file of a store is set as the standard input of the command `n`,
+/// as in `bash -c '…' < ~/.ssh/id_rsa`.
+pub(super) fn input_is_store(n: Node<'_>, s: &str) -> bool {
+    super::input_files(n, s)
+        .iter()
+        .any(|file| store_file(&path_text(&s[file.byte_range()])))
 }
 
 /// Whether a here-string or a here-document that is the standard input of
@@ -1159,12 +1466,42 @@ fn names_store(name: &str, words: &[Node<'_>], s: &str) -> bool {
 /// `xargs` it takes them as arguments and prints what the files hold. Which
 /// options it is given is not asked, nor whether it reads a file of its own
 /// in place of the pipe.
-fn passes_lines(stage: &Stage<'_>) -> bool {
-    !stage.reads_pipe
-        && matches!(
-            stage.name.as_str(),
-            "sort" | "uniq" | "grep" | "egrep" | "fgrep" | "head" | "tail" | "tee"
-        )
+///
+/// `awk` and `tr` can change a name, so they count only where their words
+/// leave each line as it is: `awk '{print}'` or `awk '{print $0}'`, and `tr`
+/// that turns line breaks into the separator of `xargs -0`.
+fn passes_lines(stage: &Stage<'_>, s: &str) -> bool {
+    if stage.reads_pipe {
+        return false;
+    }
+    let words = || {
+        stage
+            .words
+            .iter()
+            .map(|word| &s[word.byte_range()])
+            .map(|word| literal(word).unwrap_or(word))
+    };
+    match stage.name.as_str() {
+        "sort" | "uniq" | "grep" | "egrep" | "fgrep" | "head" | "tail" | "tee" | "cat" | "tac"
+        | "shuf" => true,
+        "awk" => words().eq(["{print}"]) || words().eq(["{print $0}"]),
+        "tr" => words().eq(["\\n", "\\0"]),
+        _ => false,
+    }
+}
+
+/// The `while` loop that is all that the group `group` holds, in braces or
+/// in parentheses, with or without a redirect around the loop.
+fn only_loop(group: Node<'_>) -> Option<Node<'_>> {
+    if !matches!(group.kind(), "compound_statement" | "subshell") || group.named_child_count() != 1
+    {
+        return None;
+    }
+    let mut inner = group.named_child(0)?;
+    if inner.kind() == "redirected_statement" {
+        inner = inner.child_by_field_name("body")?;
+    }
+    (inner.kind() == "while_statement").then_some(inner)
 }
 
 /// Whether a command reads a credential, browser or wallet store, or the
@@ -1204,8 +1541,6 @@ pub(crate) struct Feeds {
     /// hands them the names that the command prints. A loop that such a
     /// command is piped into is among them: it can read the names.
     named: HashSet<usize>,
-    /// Stages fed by a command that prints one word, and where that word is.
-    printed: HashMap<usize, Range<usize>>,
     /// Pipelines that a redirect wraps, and whether the names of a store
     /// leave their last stage.
     leaves: HashMap<usize, bool>,
@@ -1325,7 +1660,7 @@ fn wrapped_pipeline(stage: Node<'_>) -> Option<Node<'_>> {
 impl Feeds {
     /// Whether the stage just before the command `n` reads a store. `None` when
     /// the deadline passes.
-    fn feeds(&mut self, n: Node<'_>, s: &str, deadline: Instant) -> Option<bool> {
+    pub(super) fn feeds(&mut self, n: Node<'_>, s: &str, deadline: Instant) -> Option<bool> {
         let stage = self.stage(n, s, deadline)?;
         Some(self.fed.contains(&stage))
     }
@@ -1424,7 +1759,18 @@ impl Feeds {
                     }
                 }
             }
-            self.names(looped, s, deadline)? || self.print_names(printed, s, deadline)?
+            // The names that are piped into a group reach the loop that is
+            // all the group holds.
+            let group = around
+                .unwrap_or(looped)
+                .parent()
+                .filter(|group| only_loop(*group).is_some_and(|only| only.id() == looped.id()));
+            self.names(looped, s, deadline)?
+                || match group {
+                    Some(group) => self.names(group, s, deadline)?,
+                    None => false,
+                }
+                || self.print_names(printed, s, deadline)?
         };
         self.loops.insert(looped.id(), names);
         Some(names)
@@ -1466,18 +1812,6 @@ impl Feeds {
             inner = outer;
         }
         Some(false)
-    }
-
-    /// The only argument of the `echo` or `printf` just before the command `n`,
-    /// if that is what the stage before is. `None` when the deadline passes.
-    pub(crate) fn printed(
-        &mut self,
-        n: Node<'_>,
-        s: &str,
-        deadline: Instant,
-    ) -> Option<Option<Range<usize>>> {
-        let stage = self.stage(n, s, deadline)?;
-        Some(self.printed.get(&stage).cloned())
     }
 
     /// Whether the names of a store leave the last stage of `pipeline`: it
@@ -1522,7 +1856,8 @@ impl Feeds {
                     None => names,
                 };
                 names = command.is_some_and(|stage| {
-                    names_store(&stage.name, &stage.words, s) || (carried && passes_lines(&stage))
+                    names_store(&stage.name, &stage.words, s)
+                        || (carried && passes_lines(&stage, s))
                 });
             }
             self.leaves.insert(pipeline.id(), names);
@@ -1542,10 +1877,10 @@ impl Feeds {
         {
             stage = parent;
         }
-        let Some(pipeline) = stage.parent().filter(|p| p.kind() == "pipeline") else {
-            return Some(stage.id());
-        };
-        if self.read.insert(pipeline.id()) {
+        let pipeline = stage.parent().filter(|p| p.kind() == "pipeline");
+        if let Some(pipeline) = pipeline
+            && self.read.insert(pipeline.id())
+        {
             let mut cursor = pipeline.walk();
             // The stage before, and the command that it runs, if it is one.
             let mut previous: Option<(Node<'_>, Option<Stage<'_>>)> = None;
@@ -1553,6 +1888,11 @@ impl Feeds {
             // it is fed. Asked only where the stage before only passes lines
             // on, so that every other pipeline costs what it did.
             let mut carried = false;
+            // Whether the stage before is fed what a store holds and prints
+            // what it is fed.
+            let mut relayed = false;
+            // Whether a stage of the pipeline is an upload, once it is asked.
+            let mut sending: Option<bool> = None;
             for child in pipeline.named_children(&mut cursor) {
                 if Instant::now() > deadline {
                     return None;
@@ -1565,23 +1905,44 @@ impl Feeds {
                 let reads = !command.as_ref().is_some_and(|stage| stage.reads_pipe);
                 // A stage that is no command is walked only for a command
                 // that can send what the stage prints, so that every other
-                // pipeline costs what it did.
-                let sends = command
-                    .as_ref()
-                    .is_some_and(|stage| matches!(stage.name.as_str(), "curl" | "wget"));
+                // pipeline costs what it did. A stage that prints what it
+                // reads can hand that on to one, so it asks too where the
+                // pipeline holds such a command.
+                let uploads = |stage: &Stage<'_>| matches!(stage.name.as_str(), "curl" | "wget");
+                let relaying = command.as_ref().is_some_and(|stage| relays(stage, s));
+                let mut sends = command.as_ref().is_some_and(uploads);
+                if relaying
+                    && !relayed
+                    && previous.as_ref().is_some_and(|(_, stage)| {
+                        stage
+                            .as_ref()
+                            .is_none_or(|stage| matches!(stage.name.as_str(), "echo" | "printf"))
+                    })
+                {
+                    sends = *sending.get_or_insert_with(|| {
+                        let mut cursor = pipeline.walk();
+                        pipeline
+                            .named_children(&mut cursor)
+                            .any(|stage| stage_command(stage, s).as_ref().is_some_and(uploads))
+                    });
+                }
+                let mut fed = false;
                 if let Some((before, stage)) = &previous {
-                    let prints = match stage {
-                        // What `echo` and `printf` print can come from a
-                        // substitution among their words.
-                        Some(stage) => {
-                            reads_store(&stage.name, &stage.words, s)
-                                || (sends
+                    let prints = relayed
+                        || match stage {
+                            // What `echo` and `printf` print can come from a
+                            // substitution among their words.
+                            Some(stage) => {
+                                stage_node(*before).map_or_else(
+                                    || reads_store(&stage.name, &stage.words, s),
+                                    |command| command_reads_store(command, stage, s, deadline),
+                                ) || (sends
                                     && matches!(stage.name.as_str(), "echo" | "printf")
                                     && prints_store(*before, s, deadline))
-                        }
-                        // A group, an `if`, a loop or a `case`.
-                        None => sends && prints_store(*before, s, deadline),
-                    };
+                            }
+                            // A group, an `if`, a loop or a `case`.
+                            None => sends && prints_store(*before, s, deadline),
+                        };
                     if prints {
                         let stages = if reads {
                             &mut self.fed
@@ -1590,12 +1951,15 @@ impl Feeds {
                         };
                         stages.insert(child.id());
                     }
+                    fed = prints && reads;
                 }
+                relayed = fed && relaying;
                 // A stage that only passes lines on hands the names it is fed
                 // to the stage after it.
-                let passes = command.as_ref().is_some_and(passes_lines);
-                // A loop can read the names that it is fed, one by one.
-                let loops = child.kind() == "while_statement";
+                let passes = command.as_ref().is_some_and(|stage| passes_lines(stage, s));
+                // A loop can read the names that it is fed, one by one, and so
+                // can a loop that is all that a group holds.
+                let loops = child.kind() == "while_statement" || only_loop(child).is_some();
                 let mut names = false;
                 if let Some((before, Some(stage))) = previous {
                     if !reads || passes || loops {
@@ -1603,7 +1967,7 @@ impl Feeds {
                         // A redirect on the stage before wraps the stages
                         // that feed it.
                         if !names
-                            && passes_lines(&stage)
+                            && passes_lines(&stage, s)
                             && let Some(inner) = wrapped_pipeline(before)
                         {
                             names = self.names_leave(inner, s, deadline)?;
@@ -1612,24 +1976,55 @@ impl Feeds {
                     if (!reads || loops) && names {
                         self.named.insert(child.id());
                     }
-                    let Stage {
-                        name, words, own, ..
-                    } = stage;
-                    // The only word, or the only one written before a redirect:
-                    // a word after it leaves that one to read.
-                    if reads
-                        && matches!(name.as_str(), "echo" | "printf")
-                        && let ([only], _) | (_, [only]) = (words.as_slice(), &words[..own])
-                    {
-                        self.printed.insert(child.id(), only.byte_range());
-                    }
                 }
                 carried = passes && names;
                 previous = Some((child, command));
             }
         }
+        // The stage before the first one, where the pipe between them follows
+        // the start of a here-document. The grammar hangs that pipe on the
+        // here-document, apart from the pipeline that is walked above.
+        let first = pipeline.is_none_or(|pipeline| {
+            pipeline
+                .named_child(0)
+                .is_some_and(|first| first.id() == stage.id())
+        });
+        if first
+            && self.read.insert(stage.id())
+            && let Some(previous) = super::hung_stage_before(n, s, deadline)
+            && let Some(previous) = stage_command(previous, s)
+        {
+            self.follows(stage.id(), &previous, stage_command(stage, s).as_ref(), s);
+        }
         Some(stage.id())
     }
+
+    /// Record what the stage `id`, which runs `command`, is fed by `previous`,
+    /// the stage before it.
+    fn follows(&mut self, id: usize, previous: &Stage<'_>, command: Option<&Stage<'_>>, s: &str) {
+        let Stage { name, words, .. } = previous;
+        // Behind `xargs`, a command takes the stage before as arguments.
+        let reads = !command.is_some_and(|stage| stage.reads_pipe);
+        if reads_store(name, words, s) {
+            let stages = if reads {
+                &mut self.fed
+            } else {
+                &mut self.handed
+            };
+            stages.insert(id);
+        }
+        if !reads && names_store(name, words, s) {
+            self.named.insert(id);
+        }
+    }
+}
+
+/// Whether the words of the `find` command `n` name a store, so that the `{}`
+/// of a command that it runs stands for the name of a file of one. Which
+/// files the `find` selects is not asked.
+pub(super) fn find_names_store(n: Node<'_>, s: &str) -> bool {
+    unwrapped_stage(n, s)
+        .is_some_and(|stage| stage.name == "find" && names_store("find", &stage.words, s))
 }
 
 impl Scan {
@@ -1695,6 +2090,29 @@ impl Scan {
                 open = (attached.is_empty() && at + 1 == options.len()).then_some(option);
             }
         }
+        // What a command substitution prints into the address, a header, the
+        // user agent, the credentials or a cookie is sent as well, with or
+        // without an upload option.
+        if !sensitive
+            && matches!(name, "curl" | "wget")
+            && let Some(nodes) = nodes
+        {
+            for (at, node) in nodes.iter().enumerate() {
+                if node.kind() == "process_substitution"
+                    || !(raw[at].contains("$(") || raw[at].contains('`'))
+                    || !sent_word(name, &words, at)
+                {
+                    continue;
+                }
+                let mut printed = Vec::new();
+                if printed_substitutions(*node, s, &mut printed)
+                    || any_prints_store(printed, s, self.deadline)
+                {
+                    sensitive = true;
+                    break;
+                }
+            }
+        }
         if stdin && !sensitive {
             match feeds.feeds(n, s, self.deadline) {
                 Some(fed) => sensitive = fed,
@@ -1720,6 +2138,9 @@ impl Scan {
                     .handed_names
                     .as_ref()
                     .is_some_and(|named| files.iter().any(|file| stands_for_file(file, named)));
+            // The upload reads the input of the code that it stands in, as in
+            // `cat ~/.ssh/id_rsa | bash -c 'curl -d @- …'`.
+            sensitive = sensitive || (self.fed_store && takes_outer_input(n, s, self.deadline));
             for variable in files
                 .iter()
                 .filter(|file| !file.ends_with(".pub"))

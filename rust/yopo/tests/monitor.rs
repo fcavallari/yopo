@@ -120,6 +120,10 @@ fn prose_that_starts_with_a_command_name_stays_silent() {
         "system_profiler lists hardware",
         "tee is a pipe fitting",
         "sqlite3 is a database engine",
+        "su is short for substitute user",
+        "fish is a friendly shell",
+        "find the files in ~/.ssh first",
+        "find is the tool, and -exec runs a command",
     ] {
         assert_eq!(monitor_classify(input.as_bytes()), 0, "{input}");
     }
@@ -138,6 +142,9 @@ fn prose_that_starts_with_a_wrapper_name_stays_silent() {
         "builtin commands are listed below",
         "noglob turns off filename generation",
         "nocorrect is a zsh word",
+        "ionice sets the priority for the disk",
+        "chroot changes the root folder",
+        "unbuffer turns off buffering",
     ] {
         assert_eq!(monitor_classify(input.as_bytes()), 0, "{input}");
     }
@@ -154,9 +161,18 @@ fn a_wrapper_name_alone_selects_the_shell() {
         ("arch -x86_64 security dump-keychain", 2),
         ("xargs security dump-keychain", 2),
         ("nohup security dump-keychain", 2),
+        ("ionice -c3 security dump-keychain", 2),
+        ("chroot / security dump-keychain", 2),
+        ("unbuffer security dump-keychain", 2),
         ("noglob security dump-keychain", 2),
         ("nocorrect security dump-keychain", 2),
         ("builtin eval security dump-keychain", 2),
+        ("env -S 'security dump-keychain'", 2),
+        ("tcsh -c 'security dump-keychain'", 2),
+        ("su <<< 'security dump-keychain'", 2),
+        ("find . -exec security dump-keychain {} +", 2),
+        ("find . -ok security dump-keychain", 2),
+        ("find . -name x -print", 0),
         // The line after a backslash and a Windows line ending is read too.
         ("echo hi \\\r\nsecurity dump-keychain", 2),
         ("ls \\\r\n  -la\r\n", 0),

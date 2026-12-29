@@ -379,11 +379,15 @@ fn piped_and_javascript_programs_are_read() {
             "osascript -l javascript -e 'eval(' -e 'atob(\"YQ==\"))'",
         ),
         (true, "osascript -e 'eval(atob(\"YQ==\"))' -l JavaScript"),
-        // More than one argument, a dynamic argument, or another program.
-        (false, "echo -n 'eval(atob(\"YQ==\"))' | node"),
+        // An option of `echo` is not printed, and a `cat` with no file hands
+        // the text on.
+        (true, "echo -n 'eval(atob(\"YQ==\"))' | node"),
+        (true, "echo 'eval(atob(\"YQ==\"))' | cat | node"),
+        // A dynamic argument, another program, or a command in between
+        // that changes the text.
         (false, "echo \"eval(atob('$X'))\" | node"),
         (false, "echo 'eval(atob(\"YQ==\"))' | node script.js"),
-        (false, "echo 'eval(atob(\"YQ==\"))' | cat | node"),
+        (false, "echo 'eval(atob(\"YQ==\"))' | sed -n p | node"),
         // AppleScript is not JavaScript.
         (false, "echo 'eval(atob(\"YQ==\"))' | osascript"),
         (false, "osascript -e 'eval(atob(\"YQ==\"))'"),
@@ -697,21 +701,32 @@ fn many_shell_strings_stay_inside_the_limits() {
     assert!(layers > 1, "{layers}");
 }
 
-/// The layer limit is shared with every other nested text, in reading order.
+/// The layers that the report shows are shared with every other nested text,
+/// in reading order. A nested text after those is read all the same, so
+/// harmless strings in front of one do not hide it.
 #[test]
-fn harmless_shell_strings_can_use_up_the_layers() {
+fn harmless_shell_strings_do_not_hide_a_later_nested_text() {
     let harmless = format!("python3 -c \"{}\"", "os.system('ls');".repeat(40));
     let risky = "bash -c 'security dump-keychain'";
-    for (code, input) in [
-        (10, format!("{harmless}\n{risky}")),
-        (11, format!("{risky}\n{harmless}")),
+    for input in [
+        format!("{harmless}\n{risky}"),
+        format!("{risky}\n{harmless}"),
     ] {
         let report = check(&input);
-        assert_eq!(report.code(), code);
+        assert_eq!(report.code(), 11, "{input}");
         assert_eq!(report.coverage(), "Partial");
-        let found = report.findings.iter().any(|f| f.id == "keychain-access");
-        assert_eq!(found, code == 11);
+        assert!(report.findings.iter().any(|f| f.id == "keychain-access"));
+        let layers = report.export()["layers"].as_array().unwrap().len();
+        assert!(layers <= 32, "{layers}");
     }
+    // A shell string after the ones that are shown is read too.
+    let code = format!(
+        "{}os.system('security dump-keychain')",
+        "os.system('ls');".repeat(40)
+    );
+    let report = check(&format!("python3 -c \"{code}\""));
+    assert_eq!(report.code(), 11, "{report:?}");
+    assert!(report.findings.iter().any(|f| f.id == "keychain-access"));
 }
 
 #[test]
