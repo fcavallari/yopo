@@ -567,6 +567,11 @@ fn children(n: Node<'_>) -> impl Iterator<Item = Node<'_>> {
 /// grammar joined two lines. One pass finds every such place in the tree it is
 /// given, so a later pass is needed only when that changes how the rest reads.
 const LINE_REPAIRS: usize = 4;
+/// How many times one layer is parsed again after a space is put for the `!`
+/// in front of a form that the grammar does not parse behind one. One pass
+/// finds every such `!` that the tree shows, and one inside such a form shows
+/// only in the next tree, so this many are followed, one inside the other.
+const NEGATION_REPAIRS: usize = 4;
 /// How many bytes one layer parses again, in all, to repair the lines where
 /// here-documents start, when it takes more than `LINE_REPAIRS` passes: a
 /// short text gets more passes than a long one.
@@ -1302,6 +1307,9 @@ struct Parsed {
     unpiped: Option<usize>,
     /// The first line that the grammar joined to the next, counted from one.
     joined: Option<usize>,
+    /// The lines, counted from one, with a `!` that the tree holds a space
+    /// for: one in front of a form that the grammar does not parse behind it.
+    unnegated: Vec<usize>,
     /// How long the text as given is. The parsed text can end in a line
     /// break that it lacks.
     len: usize,
@@ -1504,6 +1512,70 @@ fn fewer_pipes(s: &str) -> Option<(String, usize)> {
     Some((String::from_utf8(bytes).ok()?, line))
 }
 
+/// Where each `!` stands that the grammar reads with a form that it does not
+/// parse behind one, and that a shell reads as the `!` of the form as a
+/// whole. The grammar takes only a command, an assignment, a test or a group
+/// in parentheses after `!`. So it reads `{`, `if`, a loop's first word,
+/// `case`, `select`, `function` or a second `!` as the name of a command, and
+/// the words after it as that command's arguments: the `!` of `! { curl … ;
+/// } | sh`. Of a row of `!`, all but the last are given, and the last one is
+/// then read with what follows it. A `!` that a word follows with no blank
+/// between is no `!` of a shell. None when the deadline passes; the walk of
+/// the layer records that.
+///
+/// The `!` in front of an assignment that a redirect follows is not given,
+/// though the grammar wraps the redirect around the two together and the
+/// assignment is then not asked what it runs with that input (`! x=$(bash) <
+/// <(curl …)`). With no `!` the grammar reads such an assignment with what
+/// stands around it: it takes what follows into the assignment's command, and
+/// hangs the redirect on a pipeline or a list in front. A space for that `!`
+/// would change how those read.
+fn unparsed_negations(root: Node<'_>, s: &str, deadline: Instant) -> Vec<usize> {
+    let mut found = Vec::new();
+    let mut nodes = vec![root];
+    while let Some(n) = nodes.pop() {
+        if Instant::now() > deadline {
+            return Vec::new();
+        }
+        nodes.extend(children(n));
+        if n.kind() != "negated_command" {
+            continue;
+        }
+        let (Some(mark), Some(inner)) = (n.child(0), n.named_child(0)) else {
+            continue;
+        };
+        if mark.kind() != "!" || mark.end_byte() == inner.start_byte() || inner.kind() != "command"
+        {
+            continue;
+        }
+        let mut cursor = inner.walk();
+        let words: Vec<_> = inner.named_children(&mut cursor).collect();
+        let word = |at: usize| words.get(at).map(|word: &Node<'_>| &s[word.byte_range()]);
+        let named = inner
+            .child_by_field_name("name")
+            .is_some_and(|name| words.first().is_some_and(|first| first.id() == name.id()));
+        let name = word(0).filter(|_| named);
+        // The braces of groups that start together are one word to the
+        // grammar: the `{ {` of `! { { curl …; }; } | sh`.
+        let braces = name.is_some_and(|name| {
+            !name.is_empty() && name.split_whitespace().all(|part| part == "{")
+        });
+        match name {
+            _ if braces => found.push(mark.start_byte()),
+            Some("if" | "for" | "while" | "until" | "case" | "select" | "function") => {
+                found.push(mark.start_byte())
+            }
+            Some("!") => {
+                found.push(mark.start_byte());
+                let more = (1..words.len()).take_while(|at| word(*at) == Some("!"));
+                found.extend(more.map(|at| words[at - 1].start_byte()));
+            }
+            _ => (),
+        }
+    }
+    found
+}
+
 /// Parse a layer. `None` when the parser gives no tree, as it does when the
 /// deadline passes.
 fn parse(s: &str, deadline: Instant) -> Option<Parsed> {
@@ -1528,11 +1600,54 @@ fn parse(s: &str, deadline: Instant) -> Option<Parsed> {
         inserted: Vec::new(),
         unpiped,
         joined: None,
+        unnegated: Vec::new(),
         len: s.len(),
         apart: Vec::new(),
         swaps: Vec::new(),
         sorted: false,
     };
+    // The same text with a space for each `!` that stands in front of a form
+    // that the grammar does not parse behind one: see `unparsed_negations`.
+    // The shell runs that form as it runs it with no `!`, and only turns its
+    // status around, so the form is read as it is written. The text stays as
+    // long as it was, so every place in it is the same place there. A form
+    // inside another one shows only once the outer one is parsed, so a later
+    // pass finds it. A pass that is not parsed before the deadline changes
+    // nothing.
+    let mut plain = None::<String>;
+    if s.contains("! ") || s.contains("!\t") {
+        for _ in 0..NEGATION_REPAIRS {
+            let text = plain.as_deref().unwrap_or(s);
+            let mut found = unparsed_negations(parsed.tree.root_node(), text, deadline);
+            if found.is_empty() {
+                break;
+            }
+            found.sort_unstable();
+            let mut bytes = text.as_bytes().to_vec();
+            // The line of each, counted in one pass over the text.
+            let (mut row, mut counted) = (1, 0);
+            let mut rows = Vec::with_capacity(found.len());
+            for &at in &found {
+                row += bytes[counted..at].iter().filter(|b| **b == b'\n').count();
+                counted = at;
+                rows.push(row);
+                bytes[at] = b' ';
+            }
+            let Ok(next) = String::from_utf8(bytes) else {
+                break;
+            };
+            let Some(tree) = tree_until(&next, deadline) else {
+                break;
+            };
+            parsed.tree = tree;
+            parsed.text = Some(next.clone());
+            parsed.unnegated.extend(rows);
+            plain = Some(next);
+        }
+        parsed.unnegated.sort_unstable();
+        parsed.unnegated.dedup();
+    }
+    let s = plain.as_deref().unwrap_or(s);
     // A here-document with no closing line runs to the end of the text. The
     // grammar reads its body when the text ends in a line break. Without
     // one it reads the last line as words and gives an error, so the text is
@@ -5571,6 +5686,13 @@ impl Scan {
             self.report.partial(origin.unwrap_or(row));
             self.report.evidence.position.row = 1;
         }
+        // The tree holds no `!` on these lines, and a `!` keeps the reading
+        // of its line partial.
+        for &row in &parsed.unnegated {
+            self.report.evidence.position.row = row;
+            self.report.partial(origin.unwrap_or(row));
+        }
+        self.report.evidence.position.row = 1;
         let given = s;
         let s = parsed.text.as_deref().unwrap_or(given);
         let root = parsed.tree.root_node();
