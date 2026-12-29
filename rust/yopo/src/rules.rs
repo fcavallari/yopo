@@ -919,16 +919,18 @@ fn named_file<'a>(option: &str, value: &'a str) -> Option<&'a str> {
 }
 
 /// The files that the value of an upload option names: the one that
-/// `named_file` reads, and for a form field that one without its quotes,
-/// those of the list that it takes and those that hold its headers. The first
-/// comes first and stays, so the others can only add to a reading.
+/// `named_file` reads, and for a form field those that `curl` reads: the one
+/// behind `<`, those of the list behind `@` and those that hold its headers.
+/// The first comes first and stays, so the others can only add to a reading.
 fn named_files<'a>(option: &str, value: &'a str) -> Vec<&'a str> {
     let mut files: Vec<_> = named_file(option, value).into_iter().collect();
     if is_form(option) {
+        // Behind `<` stands one name, and there is no list.
         files.extend(
-            files
-                .first()
-                .and_then(|file| file.strip_prefix('"')?.strip_suffix('"')),
+            value
+                .split_once('=')
+                .and_then(|(_, content)| content.strip_prefix('<'))
+                .map(|rest| form_word(rest, &[';']).0),
         );
         files.extend(listed_files(value));
         files.extend(header_files(value));
@@ -937,25 +939,24 @@ fn named_files<'a>(option: &str, value: &'a str) -> Vec<&'a str> {
 }
 
 /// The files whose lines a form field of `curl` sends as its headers, as in
-/// `f=@a;headers=@b` and `f=text;headers=<b`. In quotes the value of
-/// `headers` is a header as it is written, and `-` is not standard input here.
-/// A `;` or a `,` in quotes is not told apart, which can only name more.
+/// `f=@a;headers=@b` and `f=text;headers=<b`. Where the whole setting is in
+/// quotes, as in `headers="@b"`, it is a header as it is written, and `-` is
+/// not standard input here. A `;` or a `,` in quotes is not told apart, which
+/// can only name more.
 fn header_files(value: &str) -> impl Iterator<Item = &str> {
-    value.split([';', ',']).skip(1).filter_map(|part| {
-        let (setting, held) = part.trim_start().split_once('=')?;
-        let file = held.strip_prefix(['@', '<'])?.trim();
-        let file = file
-            .strip_prefix('"')
-            .and_then(|f| f.strip_suffix('"'))
-            .unwrap_or(file);
-        (setting.eq_ignore_ascii_case("headers") && file != "-").then_some(file)
+    const SETTING: &str = "headers=";
+    value.match_indices([';', ',']).filter_map(|(at, _)| {
+        let setting = value[at + 1..].trim_start();
+        let name = setting.get(..SETTING.len())?;
+        let held = setting[SETTING.len()..].strip_prefix(['@', '<'])?;
+        let file = form_word(held, &[';', ',']).0;
+        (name.eq_ignore_ascii_case(SETTING) && file != "-").then_some(file)
     })
 }
 
 /// The files of the list that a form field of `curl` names behind `@`, as in
 /// `f=@a,b;type=text/plain,c`. A `;` starts a setting of the file in front of
-/// it, and a quote holds a name together only where the name starts with it.
-/// After `<`, and in a value that is written out, there is no list.
+/// it.
 fn listed_files(value: &str) -> Vec<&str> {
     let Some(mut rest) = value
         .split_once('=')
@@ -965,23 +966,31 @@ fn listed_files(value: &str) -> Vec<&str> {
     };
     let (mut files, mut is_file) = (Vec::new(), true);
     loop {
-        // A part that starts with a quote ends at the quote that closes it.
-        let quoted = rest.trim_start().strip_prefix('"');
-        let skip = quoted
-            .and_then(|part| closing_quote(part).map(|at| rest.len() - part.len() + at))
-            .unwrap_or(0);
-        let end = rest[skip..].find([',', ';']).map(|at| at + skip);
-        let part = rest[..end.unwrap_or(rest.len())].trim();
+        let (word, left) = form_word(rest, &[',', ';']);
         if is_file {
-            let unquoted = part.strip_prefix('"').and_then(|p| p.strip_suffix('"'));
-            files.push(unquoted.unwrap_or(part));
+            files.push(word);
         }
-        let Some(end) = end else {
+        let Some(separator) = left.chars().next() else {
             return files;
         };
-        is_file = rest[end..].starts_with(',');
-        rest = &rest[end + 1..];
+        is_file = separator == ',';
+        rest = &left[1..];
     }
+}
+
+/// The word that `curl` reads at the start of a part of a form value, and what
+/// is left from the separator that ends it. Blanks in front of it are skipped.
+/// A word that a quote opens ends at the quote that closes it, and what
+/// follows that is dropped. A quote that nothing closes is part of the word.
+fn form_word<'a>(text: &'a str, separators: &[char]) -> (&'a str, &'a str) {
+    let text = text.trim_start();
+    let quoted = text
+        .strip_prefix('"')
+        .and_then(|held| closing_quote(held).map(|at| (&held[..at], &held[at + 1..])));
+    let behind = quoted.map_or(text, |(_, behind)| behind);
+    let end = behind.find(separators).unwrap_or(behind.len());
+    let word = quoted.map_or_else(|| behind[..end].trim_end(), |(word, _)| word);
+    (word, &behind[end..])
 }
 
 /// The place of the first quote that no backslash escapes.
@@ -1060,14 +1069,29 @@ fn glob(text: &str) -> Option<(Glob, usize)> {
 
 /// The items of the set in braces that starts `text`, and the length of what
 /// is written for it. Inside it a `\` leaves the character behind it as it is.
-/// `curl` refuses a set inside another and an empty one, and `{}` is what
-/// `xargs` replaces.
+/// `curl` refuses a set inside another and an empty one. The shell fills
+/// `${…}`, and `xargs` fills `{}`, before `curl` reads the set around them, so
+/// those are kept as written.
 fn set_items(text: &str) -> Option<(Glob, usize)> {
     let mut items = vec![String::new()];
     let mut chars = text.char_indices().skip(1);
     while let Some((at, c)) = chars.next() {
         match c {
             ',' => items.push(String::new()),
+            '$' if text[at + 1..].starts_with('{') => {
+                let item = items.last_mut()?;
+                item.push(c);
+                for (_, c) in chars.by_ref() {
+                    item.push(c);
+                    if c == '}' {
+                        break;
+                    }
+                }
+            }
+            '{' if text[at + 1..].starts_with('}') => {
+                items.last_mut()?.push_str("{}");
+                chars.next();
+            }
             '{' | '[' => return None,
             '}' => {
                 let holds = items.len() > 1 || !items[0].is_empty();
@@ -1145,7 +1169,9 @@ fn globbed_names(option: &str, value: &str, left: &mut usize) -> Option<Vec<Stri
             name.push_str(text);
         }
     }
-    let mut names = vec![String::new()];
+    // The globs that make more than one name, each behind what is written in
+    // front of it. The names are counted before any is made.
+    let mut globs = Vec::new();
     let mut count = 1usize;
     let mut literal = String::new();
     let mut rest = value;
@@ -1169,28 +1195,32 @@ fn globbed_names(option: &str, value: &str, left: &mut usize) -> Option<Vec<Stri
                 // gone through for it.
                 literal.extend(glob.choices());
             } else {
-                count = count
-                    .checked_mul(many)
-                    .filter(|&count| count <= SMALL_GLOB || count <= *left)?;
-                *left = left.saturating_sub(count);
-                append(&mut names, &literal);
-                literal.clear();
-                let choices = glob.choices();
-                names = names
-                    .iter()
-                    .flat_map(|name| {
-                        choices
-                            .iter()
-                            .filter(|choice| name.len() + choice.len() <= PATH_LIMIT)
-                            .map(move |choice| format!("{name}{choice}"))
-                    })
-                    .collect();
+                count = count.saturating_mul(many);
+                globs.push((std::mem::take(&mut literal), glob));
             }
             rest = &rest[length..];
         } else {
             literal.push(c);
             rest = &rest[c.len_utf8()..];
         }
+    }
+    if count > SMALL_GLOB && count > *left {
+        return None;
+    }
+    *left = left.saturating_sub(count);
+    let mut names = vec![String::new()];
+    for (before, glob) in globs {
+        append(&mut names, &before);
+        let choices = glob.choices();
+        names = names
+            .iter()
+            .flat_map(|name| {
+                choices
+                    .iter()
+                    .filter(|choice| name.len() + choice.len() <= PATH_LIMIT)
+                    .map(move |choice| format!("{name}{choice}"))
+            })
+            .collect();
     }
     append(&mut names, &literal);
     Some(names)
