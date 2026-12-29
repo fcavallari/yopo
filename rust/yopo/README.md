@@ -270,4 +270,4 @@ python3 generate-notices.py > target-notices.txt && mv target-notices.txt ../../
 git diff -- ../../THIRD_PARTY_NOTICES
 ~~~
 
-The generator selects MIT where available and groups identical texts. The Tree-sitter crate omits its repository's MIT license. When upgrading it, verify the upstream license at the revision recorded in the crate's `.cargo_vcs_info.json` and update the versioned file under `licenses/`. The release script checks the generated notices and verifies all three documents inside the signed app in the ZIP.
+The generator selects MIT where available and groups identical texts. The Tree-sitter crate, built from the changed copy in [vendor](vendor/README.md), omits its repository's MIT license. When upgrading it, verify the upstream license at the revision recorded in the crate's `.cargo_vcs_info.json` and update the versioned file under `licenses/`. The release script checks the generated notices and verifies all three documents inside the signed app in the ZIP.
