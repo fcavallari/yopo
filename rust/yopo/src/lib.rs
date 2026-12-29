@@ -2420,11 +2420,14 @@ fn hung_stage_before<'t>(n: Node<'t>, s: &str, deadline: Instant) -> Option<Node
                 let statement = redirect
                     .parent()
                     .filter(|statement| rules::keeps_output(*statement, s, deadline))?;
-                let body = statement.child_by_field_name("body")?;
-                return match body.kind() {
-                    "pipeline" => last_stage(body),
-                    _ => Some(body),
-                };
+                // The grammar hangs a here-document that follows `a && b` on
+                // the two together. A shell gives it to `b`, with the pipe
+                // after its start, and of a pipeline to the last stage.
+                let mut body = statement.child_by_field_name("body")?;
+                while matches!(body.kind(), "pipeline" | "list") {
+                    body = last_stage(body)?;
+                }
+                return Some(body);
             }
             "pipeline" | "list" => parent.named_child(0),
             "redirected_statement" => parent.child_by_field_name("body"),
@@ -5900,9 +5903,26 @@ impl Scan {
         let stage = redirected.unwrap_or(n);
         let next = stage.next_named_sibling().filter(|_| piped(stage));
         // A pipe that follows the start of a here-document hangs on that
-        // here-document, with the stage after it.
+        // here-document, with the stage after it. After `a && b` the grammar
+        // hangs the here-document on the two together, and the pipe carries
+        // what `b` prints: the last part of the list, at each list around it.
         let hung_next = match next {
-            None => around.and_then(|around| hung_stage_after(around, s, self.deadline)),
+            None => {
+                let mut around = around;
+                if around.is_some_and(|list| list.kind() == "list") {
+                    // The part of the list that prints what this command
+                    // does: the command, or the pipeline that it ends.
+                    let pipeline = n.parent().filter(|p| p.kind() == "pipeline");
+                    let mut part = pipeline.unwrap_or(n);
+                    while let Some(list) = around.filter(|list| {
+                        list.kind() == "list"
+                            && last_stage(*list).is_some_and(|last| last.id() == part.id())
+                    }) {
+                        (part, around) = (list, list.parent());
+                    }
+                }
+                around.and_then(|around| hung_stage_after(around, s, self.deadline))
+            }
             Some(_) => None,
         };
         let next = next.or(hung_next);
@@ -6350,11 +6370,14 @@ impl Scan {
                 let fed_store = self.reads_store_input(n, s, layer);
                 let decoded = |stage: Node<'_>| layer.decoded_stage == Some(stage.id());
                 // Behind `xargs`, the stage before can print what the shell
-                // takes as its code.
+                // takes as its code. The words in front of the shell are
+                // read as they are written first: taking any shell after
+                // `sudo` as the command leaves out an `xargs` that stands
+                // between the two, as in `sudo xargs sh -c`.
                 let handed = xargs
                     .then(|| stage_before(n, s, self.deadline))
                     .flatten()
-                    .zip(unwrapped_stage(n, s))
+                    .zip(staged(n, s, false).or_else(|| unwrapped_stage(n, s)))
                     .filter(|(_, stage)| {
                         stage.reads_pipe && code_target(stage, s) == Some(Target::Shell)
                     });
