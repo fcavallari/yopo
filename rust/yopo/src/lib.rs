@@ -1530,12 +1530,12 @@ fn fewer_pipes(s: &str) -> Option<(String, usize)> {
 /// the layer records that.
 ///
 /// The `!` in front of an assignment that a redirect follows is not given,
-/// though the grammar wraps the redirect around the two together and the
-/// assignment is then not asked what it runs with that input (`! x=$(bash) <
-/// <(curl …)`). With no `!` the grammar reads such an assignment with what
+/// though the grammar wraps the redirect around the two together (`! x=$(bash)
+/// < <(curl …)`). With no `!` the grammar reads such an assignment with what
 /// stands around it: it takes what follows into the assignment's command, and
 /// hangs the redirect on a pipeline or a list in front. A space for that `!`
-/// would change how those read.
+/// would change how those read. The assignment is asked what it runs with
+/// that input where the tree is walked instead: see `fed_reader`.
 fn unparsed_negations(root: Node<'_>, s: &str, deadline: Instant) -> Vec<usize> {
     let mut found = Vec::new();
     let mut nodes = vec![root];
@@ -2692,6 +2692,14 @@ impl Taken {
 /// redirect that follows `a && b` on the two together. A shell gives it to
 /// `b` alone, so the last command of such a list is its owner.
 fn redirected(n: Node<'_>) -> Option<Node<'_>> {
+    wrapped(n).filter(|part| part.kind() == "command" || holds_commands(part.kind()))
+}
+/// The part of a statement that the redirect `n` belongs to, where the
+/// grammar wraps the statement around that part for the redirect: of a
+/// pipeline or a list the last part, and of a part behind `!` what the `!`
+/// stands in front of. Whatever that part is: a command, a statement that
+/// holds commands, or an assignment.
+fn wrapped(n: Node<'_>) -> Option<Node<'_>> {
     let mut statement = n.parent()?;
     if statement.kind() == "heredoc_redirect" {
         statement = statement.parent()?;
@@ -2702,14 +2710,20 @@ fn redirected(n: Node<'_>) -> Option<Node<'_>> {
     let mut stage = statement.child_by_field_name("body")?;
     loop {
         stage = match stage.kind() {
-            "command" => return Some(stage),
-            kind if holds_commands(kind) => return Some(stage),
             "redirected_statement" => stage.child_by_field_name("body")?,
             "pipeline" | "list" => last_stage(stage)?,
             "negated_command" => stage.named_child(0)?,
-            _ => return None,
+            _ => return Some(stage),
         };
     }
+}
+/// Whether `n` is an assignment, or assignments, with no command: `x=1`, and
+/// `x=1 y=2`. The grammar reads one such assignment with a redirect as a
+/// command with no name, which holds the redirect. It wraps the redirect
+/// around two or more of them, and around one that stands behind `!` or at
+/// the end of a list behind `!`.
+fn assigns(n: Node<'_>) -> bool {
+    matches!(n.kind(), "variable_assignment" | "variable_assignments")
 }
 /// The first stage of `statement`, which reads what a pipe in front of the
 /// statement carries: the `bash` of `bash | tee log.txt`, of `bash 2>/dev/null`
@@ -4374,7 +4388,8 @@ fn sets_own_input(n: Node<'_>, s: &str, copies: &[&str]) -> bool {
         .any(|part| sets_input(part, s, &all))
 }
 /// The command or the group whose standard input the redirect `n` sets to the
-/// process substitution `target`.
+/// process substitution `target`, or the assignment that the grammar wraps
+/// the redirect around: the `x=$(bash)` of `! x=$(bash) < <(…)`.
 fn fed_reader<'t>(n: Node<'t>, target: Node<'_>, s: &str) -> Option<Node<'t>> {
     if !sets_standard_input(n, target, s) {
         return None;
@@ -4382,7 +4397,9 @@ fn fed_reader<'t>(n: Node<'t>, target: Node<'_>, s: &str) -> Option<Node<'t>> {
     // A redirect written before the command's name is part of the command.
     match n.parent() {
         Some(command) if command.kind() == "command" => Some(command),
-        _ => redirected(n),
+        _ => wrapped(n).filter(|part| {
+            part.kind() == "command" || holds_commands(part.kind()) || assigns(*part)
+        }),
     }
 }
 /// The kind of sink that runs what the process substitution `target` prints,
@@ -4464,12 +4481,14 @@ fn reader_target(
     let alone = reader.kind() == "command"
         && matches!(behind_wrappers(reader, s, true), Some(Behind::Streams));
     // The grammar reads an assignment with a redirect as a command with no
-    // name. Shells differ on whether its substitutions read what the redirect
-    // sets, so they are asked.
-    let unnamed = reader.kind() == "command"
-        && reader
-            .child_by_field_name("name")
-            .is_none_or(|name| name.byte_range().is_empty());
+    // name, and wraps the redirect around one that stands behind `!`, or
+    // around two of them. Shells differ on whether its substitutions read
+    // what the redirect sets, so they are asked.
+    let unnamed = assigns(reader)
+        || reader.kind() == "command"
+            && reader
+                .child_by_field_name("name")
+                .is_none_or(|name| name.byte_range().is_empty());
     if alone {
         following_targets(reader, s, deadline, fed);
     } else if unnamed {

