@@ -3304,7 +3304,7 @@ fn substitution_stage(substitution: Node<'_>) -> Option<Node<'_>> {
 /// The process substitutions that redirects set as the standard input of `n`:
 /// a command, or a statement that holds commands, such as a group.
 pub(crate) fn input_substitutions<'t>(n: Node<'t>, s: &str) -> Vec<Node<'t>> {
-    input_targets(n, &|redirect, target| {
+    input_targets(n, s, &|redirect, target| {
         sets_standard_input(redirect, target, s)
     })
 }
@@ -3312,7 +3312,7 @@ pub(crate) fn input_substitutions<'t>(n: Node<'t>, s: &str) -> Vec<Node<'t>> {
 /// in `< file` or `0< file`. A word that the grammar hung on the redirect is
 /// not among them: the shell hands it to the command.
 pub(crate) fn input_files<'t>(n: Node<'t>, s: &str) -> Vec<Node<'t>> {
-    input_targets(n, &|redirect, target| {
+    input_targets(n, s, &|redirect, target| {
         let mut cursor = redirect.walk();
         target.kind() != "process_substitution"
             && redirect
@@ -3325,7 +3325,11 @@ pub(crate) fn input_files<'t>(n: Node<'t>, s: &str) -> Vec<Node<'t>> {
 }
 /// The targets of the redirects of the command `n` for which `sets` holds.
 /// `sets` is given a redirect and its target.
-fn input_targets<'t>(n: Node<'t>, sets: &dyn Fn(Node<'t>, Node<'t>) -> bool) -> Vec<Node<'t>> {
+fn input_targets<'t>(
+    n: Node<'t>,
+    s: &str,
+    sets: &dyn Fn(Node<'t>, Node<'t>) -> bool,
+) -> Vec<Node<'t>> {
     let linked = |redirect: Node<'t>| {
         redirect
             .child_by_field_name("destination")
@@ -3338,7 +3342,13 @@ fn input_targets<'t>(n: Node<'t>, sets: &dyn Fn(Node<'t>, Node<'t>) -> bool) -> 
         .filter(|part| part.kind() == "file_redirect")
         .filter_map(linked)
         .collect();
-    // One written after it hangs on a statement around the command.
+    // One written after it hangs on a statement around the command. Finding
+    // a node's parent walks down to it from the root, which is slow when done
+    // for every stage of pipelines that lie deep, so the text is asked first:
+    // no redirect is written after a command that a pipe follows.
+    if n.kind() == "command" && piped_on(n, s) {
+        return found;
+    }
     let mut stage = n;
     while let Some(parent) = stage.parent() {
         match parent.kind() {

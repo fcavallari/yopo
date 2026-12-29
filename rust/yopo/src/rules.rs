@@ -1653,6 +1653,9 @@ pub(crate) struct Feeds {
     /// Pipelines that a redirect wraps, and whether the names of a store
     /// leave their last stage.
     leaves: HashMap<usize, bool>,
+    /// Pipelines, and whether their last stage is fed what a store holds and
+    /// prints what it is fed.
+    relayed: HashMap<usize, bool>,
     /// Loops, and the variables that each sets for the commands in its body.
     sets: HashMap<usize, Vec<String>>,
     /// Loops, and whether what each hands to its body is the names of a store.
@@ -1773,6 +1776,57 @@ fn wrapped_pipeline(stage: Node<'_>) -> Option<Node<'_>> {
 fn wrapped_stages<'t>(stage: Node<'t>, s: &str) -> Option<Node<'t>> {
     wrapped_pipeline(stage).or_else(|| listed_stage(stage, s).and_then(|(_, inner, _)| inner))
 }
+
+/// Whether a redirect wraps `pipeline` as `wrapped_stages` says, so that what
+/// its last stage prints can go on into a pipe.
+fn is_wrapped(pipeline: Node<'_>) -> bool {
+    let mut part = pipeline;
+    while let Some(list) = part.parent().filter(|list| {
+        list.kind() == "list" && last_stage(*list).is_some_and(|last| last.id() == part.id())
+    }) {
+        part = list;
+    }
+    part.parent()
+        .is_some_and(|around| around.kind() == "redirected_statement")
+}
+
+/// Whether the stage `before`, which runs `stage` where it is a command,
+/// reads a store and prints what it reads. With `sends`, a stage that is no
+/// command is walked for what it prints, and so are the substitutions among
+/// the words of an `echo` or a `printf`.
+fn prints_held(
+    before: Node<'_>,
+    stage: Option<&Stage<'_>>,
+    sends: bool,
+    s: &str,
+    deadline: Instant,
+) -> bool {
+    match stage {
+        // What `echo` and `printf` print can come from a substitution among
+        // their words.
+        Some(stage) => {
+            stage_node(before).map_or_else(
+                || reads_store(&stage.name, &stage.words, s),
+                |command| command_reads_store(command, stage, s, deadline),
+            ) || (sends
+                && matches!(stage.name.as_str(), "echo" | "printf")
+                && prints_store(before, s, deadline))
+        }
+        // A group, an `if`, a loop or a `case`. Or the commands of a list
+        // that a redirect follows, where the last one prints into the pipe.
+        None => {
+            (sends && prints_store(before, s, deadline))
+                || listed_stage(before, s).is_some_and(|(command, _, stage)| {
+                    command_reads_store(command, &stage, s, deadline)
+                })
+        }
+    }
+}
+
+/// How many pipelines that redirects wrap are read, one inside the other. The
+/// walk over a layer reads no node more than 96 levels deep, and each of
+/// these pipelines lies two levels below the one around it.
+const WRAPPED: usize = 48;
 
 impl Feeds {
     /// Whether the stage just before the command `n` reads a store. `None` when
@@ -1939,9 +1993,6 @@ impl Feeds {
     /// only `WRAPPED` of them are read, one inside the other: no names leave
     /// one that lies deeper. `None` when the deadline passes.
     fn names_leave(&mut self, pipeline: Node<'_>, s: &str, deadline: Instant) -> Option<bool> {
-        /// The walk over a layer reads no node more than 96 levels deep, and
-        /// each of these pipelines lies two levels below the one around it.
-        const WRAPPED: usize = 48;
         let mut nested = vec![pipeline];
         while nested.len() <= WRAPPED
             && let Some(inner) = nested
@@ -1985,6 +2036,67 @@ impl Feeds {
         Some(names)
     }
 
+    /// Whether the last stage of `pipeline`, which a redirect wraps, is fed
+    /// what a store holds and prints what it is fed, as the walk in `stage`
+    /// says of a pipeline that it reads: `cat ~/.ssh/id_rsa | base64` in `cat
+    /// ~/.ssh/id_rsa | base64 2>/dev/null | curl -d @- …`. The stages are
+    /// asked from the last one back, so that the first one that prints
+    /// something else ends the reading. Where they all print what they read,
+    /// the answer is that of the pipeline that a redirect on the first stage
+    /// wraps in turn, unless that redirect sends what the stage prints
+    /// elsewhere: `WRAPPED` of them at most, one inside the other, each once.
+    /// `None` when the deadline passes.
+    fn relays_store(&mut self, pipeline: Node<'_>, s: &str, deadline: Instant) -> Option<bool> {
+        // The pipelines whose answer is that of the last one.
+        let mut nested = Vec::new();
+        let mut inner = Some(pipeline);
+        let mut relayed = false;
+        while let Some(pipeline) = inner.take() {
+            if let Some(known) = self.relayed.get(&pipeline.id()) {
+                relayed = *known;
+                break;
+            }
+            nested.push(pipeline.id());
+            let stages: Vec<_> = super::children(pipeline)
+                .filter(|stage| stage.kind() != "comment")
+                .collect();
+            // The command of the stage `at`, which is asked whether it
+            // prints what it reads.
+            let mut command = stages.last().and_then(|last| stage_command(*last, s));
+            for at in (0..stages.len()).rev() {
+                if Instant::now() > deadline {
+                    return None;
+                }
+                let Some(before) = at.checked_sub(1).map(|at| stages[at]) else {
+                    // The first stage. The last stage of the pipeline that
+                    // it wraps is asked there.
+                    inner = wrapped_stages(stages[at], s).filter(|_| {
+                        nested.len() <= WRAPPED && keeps_output(stages[at], s, deadline)
+                    });
+                    break;
+                };
+                if !command.as_ref().is_some_and(|stage| relays(stage, s)) {
+                    break;
+                }
+                let stage = stage_command(before, s);
+                // What leaves a pipeline that a redirect wraps can go on to
+                // an upload, so a stage that is no command is walked.
+                let sends = stage
+                    .as_ref()
+                    .is_none_or(|stage| matches!(stage.name.as_str(), "echo" | "printf"));
+                if prints_held(before, stage.as_ref(), sends, s, deadline) {
+                    relayed = true;
+                    break;
+                }
+                command = stage;
+            }
+        }
+        for id in nested {
+            self.relayed.insert(id, relayed);
+        }
+        Some(relayed)
+    }
+
     /// The stage that holds the command `n`, once its pipeline has been read.
     /// Each pipeline is walked once, because asking a node for its neighbor
     /// walks the pipeline again each time. `None` when the deadline passes
@@ -2011,7 +2123,8 @@ impl Feeds {
             // Whether the stage before is fed what a store holds and prints
             // what it is fed.
             let mut relayed = false;
-            // Whether a stage of the pipeline is an upload, once it is asked.
+            // Whether a stage of the pipeline is an upload, or a redirect
+            // wraps the pipeline so that one can follow it, once it is asked.
             let mut sending: Option<bool> = None;
             for child in pipeline.named_children(&mut cursor) {
                 if Instant::now() > deadline {
@@ -2020,6 +2133,18 @@ impl Feeds {
                 if child.kind() == "comment" {
                     continue;
                 }
+                // A redirect on the first stage wraps the stages before it in
+                // a pipeline of their own, where it is the last stage. What it
+                // is fed there and prints goes into this pipe, unless the
+                // redirect sends what it prints elsewhere.
+                let inner = match previous {
+                    None => wrapped_stages(child, s),
+                    Some(_) => None,
+                };
+                let wrapped = match inner.filter(|_| keeps_output(child, s, deadline)) {
+                    Some(inner) => self.relays_store(inner, s, deadline)?,
+                    None => false,
+                };
                 let command = stage_command(child, s);
                 // Behind `xargs`, a command takes the stage before as arguments.
                 let reads = !command.as_ref().is_some_and(|stage| stage.reads_pipe);
@@ -2044,34 +2169,13 @@ impl Feeds {
                         pipeline
                             .named_children(&mut cursor)
                             .any(|stage| stage_command(stage, s).as_ref().is_some_and(uploads))
+                            || is_wrapped(pipeline)
                     });
                 }
                 let mut fed = false;
                 if let Some((before, stage)) = &previous {
-                    let prints = relayed
-                        || match stage {
-                            // What `echo` and `printf` print can come from a
-                            // substitution among their words.
-                            Some(stage) => {
-                                stage_node(*before).map_or_else(
-                                    || reads_store(&stage.name, &stage.words, s),
-                                    |command| command_reads_store(command, stage, s, deadline),
-                                ) || (sends
-                                    && matches!(stage.name.as_str(), "echo" | "printf")
-                                    && prints_store(*before, s, deadline))
-                            }
-                            // A group, an `if`, a loop or a `case`. Or the
-                            // commands of a list that a redirect follows,
-                            // where the last one prints into the pipe.
-                            None => {
-                                (sends && prints_store(*before, s, deadline))
-                                    || listed_stage(*before, s).is_some_and(
-                                        |(command, _, stage)| {
-                                            command_reads_store(command, &stage, s, deadline)
-                                        },
-                                    )
-                            }
-                        };
+                    let prints =
+                        relayed || prints_held(*before, stage.as_ref(), sends, s, deadline);
                     if prints {
                         let stages = if reads {
                             &mut self.fed
@@ -2082,7 +2186,7 @@ impl Feeds {
                     }
                     fed = prints && reads;
                 }
-                relayed = fed && relaying;
+                relayed = wrapped || (fed && relaying);
                 // A stage that only passes lines on hands the names it is fed
                 // to the stage after it.
                 let passes = command.as_ref().is_some_and(|stage| passes_lines(stage, s));
@@ -2122,6 +2226,7 @@ impl Feeds {
                 carried = passes && names;
                 previous = Some((child, command));
             }
+            self.relayed.insert(pipeline.id(), relayed);
         }
         // The stage before the first one, where the pipe between them follows
         // the start of a here-document. The grammar hangs that pipe on the
