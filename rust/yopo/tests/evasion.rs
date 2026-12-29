@@ -5298,11 +5298,44 @@ fn the_words_of_a_statement_behind_a_negation_read_the_input_around_it() {
             "echo 'security dump-keychain' | { %x=$(bash) < /dev/null; }".to_owned(),
             11,
         ),
+        // A redirect is written after the shell in the words. The statement
+        // that the grammar wraps around the shell for it holds the copy of
+        // the input that the shell reads, or the word that hangs on the
+        // redirect, and the walk that asks the shell hands it that statement.
+        (
+            format!("{download} | {{ %echo $(bash /dev/fd/3 3<&0) < /dev/null; }}"),
+            11,
+        ),
+        (
+            format!("{download} | {{ %x=$(bash /dev/fd/3 3<&0) < /dev/null; }}"),
+            11,
+        ),
+        (
+            format!("{download} | {{ %echo $(true && bash /dev/fd/3 3<&0) < /dev/null; }}"),
+            11,
+        ),
+        (
+            format!("{download} | {{ %echo $(sudo bash 2>/dev/null -s) < /dev/null; }}"),
+            11,
+        ),
+        (
+            format!("{download} | {{ %echo $(bash 2>/dev/null) < /dev/null; }}"),
+            11,
+        ),
         // The shell is the command, which reads the input that it sets, and
         // words that run no shell.
         (format!("{download} | {{ %bash < /dev/null; }}"), 10),
         (format!("{download} | {{ %x=$(date) < /dev/null; }}"), 10),
         (format!("{download} | {{ %echo $(date) < /dev/null; }}"), 10),
+        (
+            format!("{download} | {{ %echo $(date 2>/dev/null) < /dev/null; }}"),
+            10,
+        ),
+        // A shell that is given a script reads the input as data.
+        (
+            format!("{download} | {{ %echo $(bash tool.sh 2>/dev/null) < /dev/null; }}"),
+            10,
+        ),
         // An installer on the list.
         (format!("{installer} | {{ %x=$(bash) < /dev/null; }}"), 10),
         (
