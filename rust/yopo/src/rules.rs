@@ -280,8 +280,9 @@ pub(crate) fn takes_identity(name: &str, option: &str) -> bool {
 }
 
 /// Whether the option of `scp` or `rsync` takes the next word as its value,
-/// where that value can be taken for a file to copy: the key or the remote
-/// shell, an option of `ssh`, or a pattern or a path of `rsync`.
+/// where that value can be taken for a file to copy or for a place on another
+/// host: the key or the remote shell, an option of `ssh`, or a pattern, a
+/// path, a format or a pair of names of `rsync`.
 fn takes_path_or_pattern(name: &str, option: &str) -> bool {
     // The letters before the one that takes a value, where it ends the word.
     let ends = |takes_value: &str| {
@@ -313,6 +314,11 @@ fn takes_path_or_pattern(name: &str, option: &str) -> bool {
                         | "--temp-dir"
                         | "--rsync-path"
                         | "--suffix"
+                        | "--out-format"
+                        | "--log-file-format"
+                        | "--chown"
+                        | "--usermap"
+                        | "--groupmap"
                 ) || (!option.starts_with("--") && ends("BefMT@").is_some())
             }
             _ => false,
@@ -320,7 +326,9 @@ fn takes_path_or_pattern(name: &str, option: &str) -> bool {
 }
 
 /// Whether `scp` or `rsync` copies a file or a folder of a store from this
-/// machine to another host. The last operand is where the copy goes.
+/// machine to another host. The place to copy to is not always the last word,
+/// for the value of an option can follow it, so any place on another host
+/// behind the store is one.
 fn copies_a_store(name: &str, words: &[String]) -> bool {
     let mut operands = Vec::new();
     let (mut options, mut value) = (true, false);
@@ -330,18 +338,16 @@ fn copies_a_store(name: &str, words: &[String]) -> bool {
             options = false;
         } else if options && word.starts_with('-') {
             value = takes_path_or_pattern(name, word);
-        } else if !word.bytes().all(|byte| byte.is_ascii_digit()) {
-            // A number is the value of another option.
+        } else {
             operands.push(word);
         }
     }
-    operands.split_last().is_some_and(|(destination, sources)| {
-        remote_place(destination)
-            && sources.iter().any(|file| {
-                !remote_place(file)
-                    && (store_file(file) || store_folder(file.trim_end_matches("/.")))
-            })
-    })
+    operands
+        .iter()
+        .position(|file| {
+            !remote_place(file) && (store_file(file) || store_folder(file.trim_end_matches("/.")))
+        })
+        .is_some_and(|at| operands[at..].iter().any(|place| remote_place(place)))
 }
 
 /// Whether `scp` and `rsync` read the operand as a place on another host: a

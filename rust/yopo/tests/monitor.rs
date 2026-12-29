@@ -27,6 +27,19 @@ fn matches_manual_shell_corpus() {
 }
 
 #[test]
+fn a_copy_command_selects_the_shell_only_where_no_line_decides() {
+    assert_eq!(monitor_classify(b"scp ~/.ssh/id_rsa host.invalid:"), 2);
+    assert_eq!(
+        monitor_classify(b"rsync -a ~/.aws/ host.invalid:backup/"),
+        2
+    );
+    // A later line that is clearly AppleScript decides, as before.
+    assert!(selection_is_applescript(
+        "scp notes.txt host.invalid:\ndisplay dialog \"example\""
+    ));
+}
+
+#[test]
 fn route_once_by_outer_syntax() {
     for (input, expected) in [
         ("do shell script \"echo hello\"", 4),
