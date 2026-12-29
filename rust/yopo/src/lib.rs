@@ -2430,36 +2430,73 @@ fn redirect_follows(n: Node<'_>, s: &str) -> bool {
     rest.starts_with(['<', '>']) || rest.starts_with("&>")
 }
 /// The words of the command `n` that the grammar hangs on the redirects after
-/// it, in the order they are written. A redirect around a pipeline hands its
-/// words to the last stage. The grammar hangs a redirect that follows `a &&
-/// b` on the two together, and a shell gives it to `b`, so one around a list
-/// hands its words to the last part.
-fn hung_words<'t>(n: Node<'t>, s: &str) -> Vec<Node<'t>> {
+/// it, in the order they are written. `around` is as for `statements_around`.
+fn hung_words<'t>(n: Node<'t>, around: Option<Node<'t>>, s: &str) -> Vec<Node<'t>> {
     let mut words = Vec::new();
-    // Finding a node's parent or sibling walks the tree from its root: the
-    // stages before it in a long pipeline, and each statement around it in a
-    // long chain of `&&`. That is slow when done for every command, so the
-    // text is asked first. A word hangs on a redirect that follows the
-    // command, so with none there no statement around it is looked up.
+    // A word hangs on a redirect that follows the command, so with none
+    // there no statement around it is looked up.
     if piped_on(n, s) || !redirect_follows(n, s) {
         return words;
     }
+    for statement in statements_around(n, around, s) {
+        let mut cursor = statement.walk();
+        for redirect in statement.children_by_field_name("redirect", &mut cursor) {
+            words.extend(hung(redirect, s));
+        }
+    }
+    words
+}
+/// The statements that the grammar wraps around the command `n` for the
+/// redirects that are written after it, the nearest first. A redirect around
+/// a pipeline belongs to its last stage. The grammar hangs a redirect that
+/// follows `a && b` on the two together, and a shell gives it to `b`, so one
+/// around a list belongs to its last part. One around `! a` belongs to `a`.
+///
+/// Finding a node's parent or sibling walks the tree from its root: the
+/// stages before it in a long pipeline, and each statement around it in a
+/// long chain of `&&`. That is slow when done for every command, so a caller
+/// asks the text first, with `redirect_follows`. A walk that came down to the
+/// command through such a statement names the outermost one that it came
+/// through as `around`, and the statements are then read from there down to
+/// the command, with no lookup. A statement further out holds redirects that
+/// are written after that one, and is looked up only where the text has one.
+fn statements_around<'t>(n: Node<'t>, around: Option<Node<'t>>, s: &str) -> Vec<Node<'t>> {
+    let mut found = Vec::new();
     let mut stage = n;
+    if let Some(top) = around {
+        let mut part = Some(top);
+        while let Some(inner) = part.filter(|inner| inner.id() != n.id()) {
+            part = match inner.kind() {
+                "redirected_statement" => {
+                    found.push(inner);
+                    inner.child_by_field_name("body")
+                }
+                "pipeline" | "list" => last_stage(inner),
+                "negated_command" => inner.named_child(0),
+                _ => None,
+            };
+        }
+        if part.is_none() {
+            // The redirects of `around` do not belong to the command.
+            found.clear();
+        } else {
+            found.reverse();
+            if !redirect_follows(top, s) {
+                return found;
+            }
+            stage = top;
+        }
+    }
     while let Some(parent) = stage.parent() {
         match parent.kind() {
-            "redirected_statement" => {
-                let mut cursor = parent.walk();
-                for redirect in parent.children_by_field_name("redirect", &mut cursor) {
-                    words.extend(hung(redirect, s));
-                }
-            }
+            "redirected_statement" => found.push(parent),
             "pipeline" | "list" if stage.next_named_sibling().is_none() => (),
             "negated_command" => (),
             _ => break,
         }
         stage = parent;
     }
-    words
+    found
 }
 /// The last stage of a pipeline, which prints what the pipeline prints.
 fn last_stage(pipeline: Node<'_>) -> Option<Node<'_>> {
@@ -2647,7 +2684,7 @@ impl Taken {
         let mut taken = Self::default();
         let own = |next| {
             if copying {
-                own_copies(next, s)
+                own_copies(next, None, s)
             } else {
                 Vec::new()
             }
@@ -2706,6 +2743,13 @@ fn wrapped(n: Node<'_>) -> Option<Node<'_>> {
     if statement.kind() != "redirected_statement" {
         return None;
     }
+    trailing(statement)
+}
+/// The part of the statement `statement`, which the grammar wraps around its
+/// body for the redirects that are written after it, that those redirects
+/// belong to: of a pipeline or a list the last part, and of a part behind `!`
+/// what the `!` stands in front of.
+fn trailing(statement: Node<'_>) -> Option<Node<'_>> {
     let mut stage = statement.child_by_field_name("body")?;
     loop {
         stage = match stage.kind() {
@@ -3074,7 +3118,7 @@ fn runs_word(n: Node<'_>, s: &str, holds: &dyn Fn(&Node<'_>) -> bool) -> bool {
         .child_by_field_name("name")
         .into_iter()
         .chain(arguments.filter(|word| !descriptor(word, s)))
-        .chain(hung_words(n, s))
+        .chain(hung_words(n, None, s))
         .collect();
     let mut at = 0;
     // The command behind the wrappers in front of it.
@@ -4260,32 +4304,23 @@ fn copied<'a>(n: Node<'_>, s: &'a str) -> Option<&'a str> {
 /// its standard input, as the `3` in `bash /dev/fd/3 3<&0`. The order of the
 /// redirects is not read. With `3<&0 < file`, descriptor 3 holds the input
 /// from before the second redirect, and Yopo does not tell the two apart.
-fn own_copies<'a>(command: Node<'_>, s: &'a str) -> Vec<&'a str> {
+/// `around` is as for `statements_around`.
+fn own_copies<'a, 't>(command: Node<'t>, around: Option<Node<'t>>, s: &'a str) -> Vec<&'a str> {
     // A redirect written before the name is part of the command.
     let mut cursor = command.walk();
     let mut found: Vec<_> = command
         .children_by_field_name("redirect", &mut cursor)
         .filter_map(|redirect| copied(redirect, s))
         .collect();
-    // One written after it hangs on a statement around the command. Finding
-    // a node's parent walks the tree from its root, which is slow when done
-    // for every command of a long chain of `&&`, so the text is asked first.
+    // One written after it hangs on a statement around the command, so with
+    // none there no statement around it is looked up.
     if !redirect_follows(command, s) {
         return found;
     }
-    let mut stage = command;
-    while let Some(parent) = stage.parent() {
-        match parent.kind() {
-            "redirected_statement" => {
-                let mut cursor = parent.walk();
-                let redirects = parent.children_by_field_name("redirect", &mut cursor);
-                found.extend(redirects.filter_map(|redirect| copied(redirect, s)));
-            }
-            "pipeline" | "list" if stage.next_named_sibling().is_none() => (),
-            "negated_command" => (),
-            _ => break,
-        }
-        stage = parent;
+    for statement in statements_around(command, around, s) {
+        let mut cursor = statement.walk();
+        let redirects = statement.children_by_field_name("redirect", &mut cursor);
+        found.extend(redirects.filter_map(|redirect| copied(redirect, s)));
     }
     found
 }
@@ -4504,7 +4539,8 @@ fn reader_target(
         fed.insert(reader.id(), found);
     } else {
         let copies = exec_copies(reader, s, deadline);
-        let mut ask = |command| command_target(command, s, deadline, 0, &copies);
+        let mut ask =
+            |command, around| command_target_under(command, around, s, deadline, 0, &copies);
         let found = among_readers(reader, s, deadline, false, &copies, &mut ask);
         fed.insert(reader.id(), found);
     }
@@ -4524,7 +4560,22 @@ fn command_target(
     depth: usize,
     copies: &[&str],
 ) -> Option<Target> {
-    let mut own = own_copies(command, s);
+    command_target_under(command, None, s, deadline, depth, copies)
+}
+/// As `command_target`, for a command that a walk over the readers of an
+/// input came down to. `around` is the outermost statement that the walk came
+/// through whose redirects are written after the command, where there is
+/// one. It saves looking up what is around the command: see
+/// `statements_around`.
+fn command_target_under<'t>(
+    command: Node<'t>,
+    around: Option<Node<'t>>,
+    s: &str,
+    deadline: Instant,
+    depth: usize,
+    copies: &[&str],
+) -> Option<Target> {
+    let mut own = own_copies(command, around, s);
     let copies = if own.is_empty() {
         copies
     } else {
@@ -4535,7 +4586,8 @@ fn command_target(
     // among the arguments of another command is not the command: the `bash`
     // in `sudo grep bash`. Where an option that Yopo does not know leaves the
     // command open, any shell after the wrapper counts.
-    match behind_wrappers(command, s, false).or_else(|| behind_wrappers(command, s, true))? {
+    let behind = |any_shell| behind_wrappers_under(command, around, s, any_shell);
+    match behind(false).or_else(|| behind(true))? {
         // The commands that `find` runs read its input.
         Behind::Command(stage) if stage.name == "find" && !stage.reads_pipe => {
             find_target(&stage, s, deadline, depth, None, copies)
@@ -4623,8 +4675,9 @@ fn read_target(
     let copies = exec_copies(root, text, deadline);
     // The commands that read the input and run none of it.
     let mut takers = Vec::new();
-    let mut ask = |command| {
-        let found = coded_command(command, text, deadline, depth + 1, &functions, &copies);
+    let mut ask = |command, around| {
+        let depth = depth + 1;
+        let found = coded_command(command, around, text, deadline, depth, &functions, &copies);
         if found.is_none() {
             takers.push(command);
         }
@@ -4784,9 +4837,11 @@ fn find_target(
 /// its name, the command behind its wrappers, a word of `eval`, the file of
 /// `source` or the code of a shell or an interpreter exists only at run time,
 /// or it calls one of `functions`, which the code defines. The words of an
-/// `eval` that are written out are read as code.
-fn coded_command(
-    command: Node<'_>,
+/// `eval` that are written out are read as code. `around` is as for
+/// `command_target_under`.
+fn coded_command<'t>(
+    command: Node<'t>,
+    around: Option<Node<'t>>,
     s: &str,
     deadline: Instant,
     depth: usize,
@@ -4808,13 +4863,13 @@ fn coded_command(
     if !wrapper(base) && sinks::sink(base).is_none() && !matches!(base, "trap" | "find" | "su") {
         return None;
     }
-    if let Some(found) = command_target(command, s, deadline, depth, copies) {
+    if let Some(found) = command_target_under(command, around, s, deadline, depth, copies) {
         return Some(found);
     }
     if runs_word(command, s, &unseen) {
         return Some(Target::Shell);
     }
-    let Some(Behind::Command(stage)) = behind_wrappers(command, s, false) else {
+    let Some(Behind::Command(stage)) = behind_wrappers_under(command, around, s, false) else {
         return None;
     };
     // The code that `trap` keeps runs later in the same shell, with its input.
@@ -4979,7 +5034,7 @@ fn poured_target(command: Node<'_>, s: &str, deadline: Instant) -> Option<Target
         around = around.parent()?;
         inner.extend(poured(around, s));
     }
-    let mut ask = |command| command_target(command, s, deadline, 0, &[]);
+    let mut ask = |command, around| command_target_under(command, around, s, deadline, 0, &[]);
     inner.into_iter().find_map(|inner| {
         let mut cursor = inner.walk();
         inner
@@ -5101,13 +5156,16 @@ fn unwritten_input(n: Node<'_>, s: &str) -> bool {
 /// on. Without, it is not asked. `None` also when the deadline passes.
 /// `copies` names the descriptors that hold a copy of the input `n` is given:
 /// a command that takes its input from one of them still reads that input.
+/// `ask` is given the command, and the outermost statement that this walk
+/// came through whose redirects are written after the command, where there
+/// is one: `statements_around` says what that saves.
 fn among_readers<'t, T>(
     n: Node<'t>,
     s: &str,
     deadline: Instant,
     through: bool,
     copies: &[&str],
-    ask: &mut dyn FnMut(Node<'t>) -> Option<T>,
+    ask: &mut dyn FnMut(Node<'t>, Option<Node<'t>>) -> Option<T>,
 ) -> Option<T> {
     // The words of a command are read only where one may hold a substitution,
     // which keeps long code fast.
@@ -5115,6 +5173,10 @@ fn among_readers<'t, T>(
     // In code, what a command writes into `>(…)` may be its input, as what
     // it prints to the next stage of a pipeline may be.
     let pours = through && s[n.byte_range()].contains(">(");
+    // By the command that the redirects of a statement belong to, the
+    // statement. A statement is walked before the commands inside it, so the
+    // outermost one is kept.
+    let mut around: HashMap<usize, Node<'t>> = HashMap::new();
     let mut nodes = vec![n];
     while let Some(n) = nodes.pop() {
         if Instant::now() > deadline {
@@ -5128,7 +5190,7 @@ fn among_readers<'t, T>(
         match n.kind() {
             "command" => {
                 let own = own_input(n, s, through, copies);
-                if !own && let Some(found) = ask(n) {
+                if !own && let Some(found) = ask(n, around.get(&n.id()).copied()) {
                     return Some(found);
                 }
                 if deep {
@@ -5143,6 +5205,9 @@ fn among_readers<'t, T>(
             "pipeline" => nodes.extend(reading_stages(n, s, through, false)),
             "redirected_statement" => {
                 let body = n.child_by_field_name("body");
+                if let Some(last) = trailing(n).filter(|last| last.kind() == "command") {
+                    around.entry(last.id()).or_insert(n);
+                }
                 let own = own_input(n, s, through, copies);
                 if pours && !own && hands_on(n, s) {
                     for inner in poured(n, s) {
@@ -5236,7 +5301,7 @@ fn worded_target(stage: Node<'_>, s: &str, deadline: Instant) -> Option<Target> 
     if !may_substitute(&s[stage.byte_range()]) {
         return None;
     }
-    let mut ask = |command| command_target(command, s, deadline, 0, &[]);
+    let mut ask = |command, around| command_target_under(command, around, s, deadline, 0, &[]);
     let mut cursor = stage.walk();
     stage
         .named_children(&mut cursor)
@@ -5351,7 +5416,8 @@ fn following_targets(
         // The commands of a list in front of its `exec` read the input that
         // was set before the list.
         if !open.is_empty() && exec.is_none_or(|(_, keeps)| keeps) {
-            let mut ask = |command| command_target(command, s, deadline, 0, &[]);
+            let mut ask =
+                |command, around| command_target_under(command, around, s, deadline, 0, &[]);
             if let Some(target) = among_readers(next, s, deadline, false, &[], &mut ask) {
                 for earlier in open.drain(..) {
                     fed.insert(earlier, Some(target));
@@ -5415,11 +5481,21 @@ enum Behind<'t> {
 }
 /// As `staged`, and also says when `xargs` runs what it reads as the command.
 fn behind_wrappers<'t>(command: Node<'t>, source: &str, any_shell: bool) -> Option<Behind<'t>> {
+    behind_wrappers_under(command, None, source, any_shell)
+}
+/// As `behind_wrappers`, for a command that a walk came down to. `around` is
+/// as for `statements_around`.
+fn behind_wrappers_under<'t>(
+    command: Node<'t>,
+    around: Option<Node<'t>>,
+    source: &str,
+    any_shell: bool,
+) -> Option<Behind<'t>> {
     let mut cursor = command.walk();
     let arguments = command.children_by_field_name("argument", &mut cursor);
     let words: Vec<_> = std::iter::once(command.child_by_field_name("name")?)
         .chain(arguments.filter(|word| !descriptor(word, source)))
-        .chain(hung_words(command, source))
+        .chain(hung_words(command, around, source))
         .collect();
     let name = |word: &Node| normalized_name(&source[word.byte_range()]);
     // The command is the word `at`. The words that the grammar hung on a
@@ -5841,7 +5917,7 @@ impl Scan {
                     self.commands += 1;
                     // `security 2>/dev/null dump-keychain`: the grammar hangs
                     // the argument on the redirect. The evidence runs to it.
-                    let hung = hung_words(n, s);
+                    let hung = hung_words(n, None, s);
                     if depth == 0
                         && let Some(last) = hung.last()
                     {
