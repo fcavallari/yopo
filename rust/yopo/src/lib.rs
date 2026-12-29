@@ -438,6 +438,12 @@ struct Layer {
     /// input, by the redirect. Every command inside the substitution asks, and
     /// the answer is worked out once.
     fed: HashMap<usize, Option<Target>>,
+    /// What the stage after the pipe that follows a group does with what the
+    /// group prints, by that stage. Every command of the group asks.
+    taken: HashMap<usize, Taken>,
+    /// Whether the layer's text holds a `<&` or a `>&`: only then can a
+    /// redirect make a copy of the standard input.
+    copying: bool,
     /// What each command does with its words, by the command. Every command
     /// inside a substitution among those words asks, and reading them each time
     /// would take a time that grows with the square of their number.
@@ -2524,23 +2530,35 @@ struct Onward<'t> {
 /// the first stage alone, which is then the stage that the pipe follows.
 fn onward<'t>(n: Node<'t>, s: &str, deadline: Instant) -> Onward<'t> {
     let piped = |stage: Node<'_>| stage.parent().is_some_and(|p| p.kind() == "pipeline");
-    let sender = n
-        .parent()
-        .filter(|p| p.kind() == "negated_command")
-        .unwrap_or(n);
-    let ending = sender
-        .parent()
-        .filter(|p| p.kind() == "pipeline" && sender.next_named_sibling().is_none());
+    // A step to a parent or to a sibling takes long among thousands of
+    // statements, and every command and every group asks. So each step is
+    // taken once, and only where its answer is used.
+    let above = n.parent();
+    let (sender, above) = match above {
+        Some(negation) if negation.kind() == "negated_command" => (negation, negation.parent()),
+        _ => (n, above),
+    };
+    // The pipeline that `sender` is a stage of, and the stage after it.
+    let pipeline = above.filter(|p| p.kind() == "pipeline");
+    let after = pipeline.and_then(|_| sender.next_named_sibling());
+    let ending = pipeline.filter(|_| after.is_none());
     let mut part = ending.unwrap_or(sender);
-    let mut around = part.parent();
+    let mut around = match ending {
+        Some(pipeline) => pipeline.parent(),
+        None => above,
+    };
     while let Some(list) = around.filter(|list| {
         list.kind() == "list" && last_stage(*list).is_some_and(|last| last.id() == part.id())
     }) {
         (part, around) = (list, list.parent());
     }
-    let redirected = around.filter(|p| piped(*p) && rules::keeps_output(*p, s, deadline));
-    let stage = redirected.unwrap_or(sender);
-    let next = stage.next_named_sibling().filter(|_| piped(stage));
+    let redirected = around.filter(|p| {
+        p.kind() == "redirected_statement" && piped(*p) && rules::keeps_output(*p, s, deadline)
+    });
+    let next = match redirected {
+        Some(stage) => stage.next_named_sibling(),
+        None => after,
+    };
     Onward {
         around,
         redirected,
@@ -2597,6 +2615,76 @@ fn group_senders<'t>(
             kind if holds_commands(kind) => nodes.extend(children(n)),
             _ => (),
         }
+    }
+}
+/// What the stage after a pipe does with what the command in front of that
+/// pipe prints.
+#[derive(Clone, Default)]
+struct Taken {
+    /// The stage's name and what it runs that output as, when it runs it.
+    destination: Option<(String, Target)>,
+    /// Whether the code that the stage is given could not be read whole.
+    open: bool,
+    /// What the output is run as where the stage is a group, an `if`, a loop
+    /// or a `case`, which hands what is piped to it to the commands inside
+    /// it: they are asked as they are for a redirect. So does a substitution
+    /// among the words of the stage, which runs its commands with that
+    /// stage's input, and a `>(…)` that the stage writes into.
+    grouped: Option<Target>,
+}
+
+impl Taken {
+    /// `copying` says whether the layer's text holds a `<&` or a `>&` at
+    /// all. Without one no redirect makes a copy of the standard input, and
+    /// the walk up from the stage that looks for one is left out: it takes
+    /// long among thousands of statements.
+    fn by(
+        next: Node<'_>,
+        s: &str,
+        deadline: Instant,
+        fed: &mut HashMap<usize, Option<Target>>,
+        copying: bool,
+    ) -> Self {
+        let mut taken = Self::default();
+        let own = |next| {
+            if copying {
+                own_copies(next, s)
+            } else {
+                Vec::new()
+            }
+        };
+        // Behind `xargs`, the stage takes the output as arguments.
+        match behind_wrappers(next, s, true) {
+            // The commands that `find` runs read what is piped to it.
+            Some(Behind::Command(stage)) if stage.name == "find" && !stage.reads_pipe => {
+                let copies = own(next);
+                taken.destination = find_target(&stage, s, deadline, 0, None, &copies)
+                    .map(|target| (stage.name, target));
+            }
+            Some(Behind::Command(stage)) => {
+                let copies = own(next);
+                let (target, open) = fed_target(&stage, s, false, deadline, &copies);
+                taken.open = open;
+                taken.destination = target.map(|target| (stage.name, target));
+            }
+            // What the command prints is run as a command.
+            Some(Behind::Input) => taken.destination = Some(("xargs".to_owned(), Target::Shell)),
+            // The shell that the stage starts runs it as its program.
+            Some(Behind::Shell(name)) => taken.destination = Some((name, Target::Shell)),
+            Some(Behind::Line(line, _)) => {
+                taken.destination =
+                    read_target(&line, deadline, 0, None).map(|target| ("env".to_owned(), target));
+            }
+            Some(Behind::Streams) | None => (),
+        }
+        taken.grouped = if holds_commands(next.kind()) {
+            reader_target(next, s, deadline, fed)
+        } else if taken.destination.is_none() && expands_words(next) {
+            worded_target(next, s, deadline).or_else(|| poured_target(next, s, deadline))
+        } else {
+            None
+        };
+        taken
     }
 }
 /// The command that the redirect `n` belongs to, or the statement that holds
@@ -5700,7 +5788,10 @@ impl Scan {
         if root.has_error() {
             self.unread(line);
         }
-        let mut layer = Layer::default();
+        let mut layer = Layer {
+            copying: s.contains("<&") || s.contains(">&"),
+            ..Layer::default()
+        };
         // The stage after the pipe that follows a group, by each command of
         // the group that prints into that pipe. The walk meets a group
         // before the commands that it holds.
@@ -6280,49 +6371,28 @@ impl Scan {
             Some(_) => None,
         };
         let next = next.or(group_next);
-        // The next stage's name, when it runs what this command prints.
-        let mut destination = None;
-        // Behind `xargs`, the next stage takes this output as arguments.
-        match next.and_then(|x| behind_wrappers(x, s, true)) {
-            // The commands that `find` runs read what is piped to it.
-            Some(Behind::Command(stage)) if stage.name == "find" && !stage.reads_pipe => {
-                let copies = next.map_or_else(Vec::new, |next| own_copies(next, s));
-                destination = find_target(&stage, s, self.deadline, 0, None, &copies)
-                    .map(|target| (stage.name, target));
-            }
-            Some(Behind::Command(stage)) => {
-                let copies = next.map_or_else(Vec::new, |next| own_copies(next, s));
-                let (target, open) = fed_target(&stage, s, false, self.deadline, &copies);
-                if open {
-                    self.report.partial(line);
+        let taken = match (next, group_next) {
+            (None, _) => Taken::default(),
+            // Every command of a piped group asks about the one stage after
+            // that pipe, and the answer is worked out once.
+            (Some(next), Some(_)) => match layer.taken.get(&next.id()) {
+                Some(taken) => taken.clone(),
+                None => {
+                    let taken = Taken::by(next, s, self.deadline, &mut layer.fed, layer.copying);
+                    layer.taken.insert(next.id(), taken.clone());
+                    taken
                 }
-                destination = target.map(|target| (stage.name, target));
-            }
-            // What this command prints is run as a command.
-            Some(Behind::Input) => destination = Some(("xargs".to_owned(), Target::Shell)),
-            // The shell that the next stage starts runs it as its program.
-            Some(Behind::Shell(name)) => destination = Some((name, Target::Shell)),
-            Some(Behind::Line(line, _)) => {
-                destination = read_target(&line, self.deadline, 0, None)
-                    .map(|target| ("env".to_owned(), target));
-            }
-            Some(Behind::Streams) | None => (),
-        }
-        // A group, an `if`, a loop or a `case` hands what is piped to it to
-        // the commands inside it. They are asked as they are for a redirect.
-        // So does a substitution among the words of the next stage, which
-        // runs its commands with that stage's input, and a `>(…)` that the
-        // next stage writes into.
-        let grouped = match next {
-            Some(group) if holds_commands(group.kind()) => {
-                reader_target(group, s, self.deadline, &mut layer.fed)
-            }
-            Some(stage) if destination.is_none() && expands_words(stage) => {
-                worded_target(stage, s, self.deadline)
-                    .or_else(|| poured_target(stage, s, self.deadline))
-            }
-            _ => None,
+            },
+            (Some(next), None) => Taken::by(next, s, self.deadline, &mut layer.fed, layer.copying),
         };
+        if taken.open {
+            self.report.partial(line);
+        }
+        let Taken {
+            destination,
+            grouped,
+            ..
+        } = taken;
         // The installer preview does not look through a redirect, nor out of
         // a group.
         let to_shell = redirected.is_none()

