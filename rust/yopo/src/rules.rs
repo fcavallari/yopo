@@ -1026,7 +1026,8 @@ fn glob(text: &str) -> Option<(Glob, usize)> {
     let inner = text.strip_prefix('[')?;
     // The search ends at what no range holds, the next `[` among it, so that
     // many brackets that nothing closes are each read once.
-    let end = inner.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | ':')))?;
+    let end = inner
+        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | ':' | ' ' | '\t')))?;
     if !inner[end..].starts_with(']') {
         return None;
     }
@@ -1053,6 +1054,8 @@ fn glob(text: &str) -> Option<(Glob, usize)> {
             if width > NAME_LIMIT {
                 return None;
             }
+            // `curl` skips blanks behind the `-` of a range of numbers.
+            let to = to.trim_start_matches([' ', '\t']);
             (number(from)?, number(to)?, Some(width))
         }
     };

