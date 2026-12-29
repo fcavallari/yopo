@@ -5,6 +5,7 @@ mod applescript;
 mod explain;
 mod inline;
 mod monitor;
+mod public_keys;
 pub mod reference;
 pub use monitor::{monitor_classify, selection_is_applescript};
 pub mod remote;
@@ -342,6 +343,8 @@ pub(crate) fn analyze_local(input: &str, input_kind: Input) -> Report {
         commands: 0,
         shadowed: false,
         handed_names: None,
+        public_keys_only: matches!(input_kind, Input::Shell)
+            && public_keys::sends_only_public_keys(input),
         fed_store: false,
         own_shell: true,
         unread: false,
@@ -380,6 +383,10 @@ struct Scan {
     /// being read: the placeholder of an `xargs` that is handed such names
     /// and puts each into the code of a shell, which is that layer.
     handed_names: Option<String>,
+    /// Whether the pasted text is nothing but an upload of the public keys of
+    /// `ssh`, which the names of the folder they stand in do not make one of a
+    /// store.
+    public_keys_only: bool,
     /// Whether the standard input of the layer being read is what a store
     /// holds: the layer is the code of a shell, or a command that `find`
     /// runs, and a stage before that shell or that `find` prints a store. A
@@ -1870,6 +1877,13 @@ fn wrapper_operands(name: &str) -> usize {
 /// part of macOS, and `chroot` has long options only on Linux: theirs hold what
 /// the pages of util-linux, expect and GNU document.
 fn wrapper_setting(wrapper: &str, word: &str) -> usize {
+    // The callers take the quotes off a word that is written out. One with a
+    // value that exists only at run time comes as it is, and how it starts
+    // still tells an option or a setting from a command, as in
+    // `env "PATH=$HOME/bin"`. A first word is the name of what runs.
+    let unquoted =
+        (!wrapper.is_empty() && command_name(word).is_none()).then(|| rules::path_text(word));
+    let word = unquoted.as_deref().unwrap_or(word);
     // The options of `arch` are whole words, and an architecture is one too.
     if wrapper == "arch" {
         return match word {
@@ -1953,8 +1967,10 @@ fn wrapper_setting(wrapper: &str, word: &str) -> usize {
     } else {
         false
     };
+    // `env` takes any word with a `=` as a setting; the others want a name.
     let assignment = word.split_once('=').is_some_and(|(name, _)| {
-        !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        wrapper == "env"
+            || !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
     });
     match () {
         _ if unknown && !wrapper.is_empty() => usize::MAX,
@@ -5341,6 +5357,13 @@ impl Scan {
     fn nested(&mut self, line: usize, kind: &'static str, text: &str, depth: usize) {
         self.derived(line, kind, text, depth, false);
     }
+    /// Read the command that `word` gives a later `rsync` to run, where it
+    /// sets `RSYNC_RSH`.
+    fn rsync_shell(&mut self, line: usize, word: &str, depth: usize) {
+        if let Some(run) = rules::rsync_shell(word) {
+            self.nested(line, "Text passed to the shell", &run, depth);
+        }
+    }
     /// Analyze `text` as a layer of its own. `own_shell` is the value of
     /// `Scan::own_shell` while that layer is read.
     fn derived(
@@ -5352,6 +5375,8 @@ impl Scan {
         own_shell: bool,
     ) {
         let outer = std::mem::replace(&mut self.own_shell, own_shell);
+        // Text read out of another text is not the upload that was asked about.
+        let public_keys_only = std::mem::replace(&mut self.public_keys_only, false);
         let parent = self.report.evidence.position;
         if let Some(layer) = self.report.preview(line, kind, text) {
             self.report.evidence.position = report::Position {
@@ -5365,6 +5390,7 @@ impl Scan {
             self.unshown(line, |scan| scan.layer(text, depth + 1, Some(line)));
         }
         self.own_shell = outer;
+        self.public_keys_only = public_keys_only;
     }
     /// Read a nested text at `line` that the report has no layer left to
     /// show, and the report says so. The text is still read for what it does:
@@ -5489,6 +5515,19 @@ impl Scan {
                 "file_redirect" => {
                     self.redirect(n, s, at);
                     self.report.partial(at);
+                }
+                // Set before a command, by `export` or on its own, the
+                // variable gives a later `rsync` a command to run.
+                "variable_assignment" => {
+                    self.report.partial(at);
+                    self.rsync_shell(at, &s[n.byte_range()], depth);
+                }
+                // `export "NAME=value"` sets it too, as a word.
+                "declaration_command" => {
+                    self.report.partial(at);
+                    for word in children(n).filter(|c| c.kind() != "variable_assignment") {
+                        self.rsync_shell(at, &s[word.byte_range()], depth);
+                    }
                 }
                 "function_definition" => {
                     if let Some(name) = n.child_by_field_name("name") {
@@ -5648,6 +5687,8 @@ impl Scan {
             commands: 0,
             shadowed: self.shadowed,
             handed_names: self.handed_names.clone(),
+            // A text with more than one line is more than that upload.
+            public_keys_only: false,
             fed_store: self.fed_store,
             own_shell: self.own_shell,
             unread: false,
@@ -5729,6 +5770,8 @@ impl Scan {
         let mut splits = 0;
         while let Some(word) = words.pop_front() {
             if std::mem::take(&mut value) {
+                // `arch -e` takes a variable as the value of its option.
+                self.rsync_shell(line, word, depth);
                 continue;
             }
             // The wrapper that this word stands behind, if any.
@@ -5779,6 +5822,8 @@ impl Scan {
             if setting > 0 {
                 // A setting can change what the command does.
                 self.report.partial(line);
+                // `env` and `sudo` set it for what they run.
+                self.rsync_shell(line, word, depth);
                 if setting == usize::MAX {
                     return;
                 }
@@ -6129,6 +6174,9 @@ impl Scan {
             });
         }
         self.copies_named(n, s, name, &raw, line, &mut layer.feeds);
+        for run in rules::connection_commands(name, &raw) {
+            self.nested(line, "Text passed to the shell", &run, depth);
+        }
         match name {
             "curl" | "wget" | "git" if name != "git" || has("clone") => {
                 layer.download = true;

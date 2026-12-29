@@ -278,6 +278,77 @@ pub(crate) fn takes_identity(name: &str, option: &str) -> bool {
     }
 }
 
+/// Whether the option of `scp` or `rsync` takes the next word as its value,
+/// where that value can be taken for a file to copy or for a place on another
+/// host: the key or the remote shell, an option of `ssh`, or a pattern, a
+/// path, a format or a pair of names of `rsync`.
+fn takes_path_or_pattern(name: &str, option: &str) -> bool {
+    // The letters before the one that takes a value, where it ends the word.
+    let ends = |takes_value: &str| {
+        option.strip_prefix('-').and_then(|letters| {
+            let at = letters.find(|c| takes_value.contains(c))?;
+            (at + 1 == letters.len()).then_some(&letters[..at])
+        })
+    };
+    takes_identity(name, option)
+        || match name {
+            "scp" => ends("cDFiJloPSX")
+                .is_some_and(|flags| flags.chars().all(|c| "346ABCOpqRrsTv".contains(c))),
+            "rsync" => {
+                matches!(
+                    option,
+                    "--exclude"
+                        | "--include"
+                        | "--filter"
+                        | "--exclude-from"
+                        | "--include-from"
+                        | "--files-from"
+                        | "--password-file"
+                        | "--log-file"
+                        | "--backup-dir"
+                        | "--compare-dest"
+                        | "--copy-dest"
+                        | "--link-dest"
+                        | "--partial-dir"
+                        | "--temp-dir"
+                        | "--rsync-path"
+                        | "--suffix"
+                        | "--out-format"
+                        | "--log-file-format"
+                        | "--chown"
+                        | "--usermap"
+                        | "--groupmap"
+                ) || (!option.starts_with("--") && ends("BefMT@").is_some())
+            }
+            _ => false,
+        }
+}
+
+/// Whether `scp` or `rsync` copies a file or a folder of a store from this
+/// machine to another host. The place to copy to is not always the last word,
+/// for the value of an option can follow it, so any place on another host
+/// behind the store is one.
+fn copies_a_store(name: &str, words: &[String]) -> bool {
+    let mut operands = Vec::new();
+    let (mut options, mut value) = (true, false);
+    for word in words.iter().map(String::as_str) {
+        if std::mem::take(&mut value) {
+        } else if options && word == "--" {
+            options = false;
+        } else if options && word.starts_with('-') {
+            value = takes_path_or_pattern(name, word);
+        } else {
+            operands.push(word);
+        }
+    }
+    operands
+        .iter()
+        .position(|file| {
+            !remote_place(file) && (store_file(file) || store_folder(file.trim_end_matches("/.")))
+        })
+        .is_some_and(|at| operands[at..].iter().any(|place| remote_place(place)))
+}
+
 /// Whether `scp` and `rsync` read the operand as a place on another host: a
 /// colon stands before any slash, with a name in front of it, as in `host:`,
 /// `user@host:/tmp/` and `rsync://host/module/`.
@@ -359,27 +430,412 @@ pub(crate) fn sensitive_files(name: &str, args: &[&str], raw: &[&str]) -> Vec<Na
 /// `curl`'s short options that take no value.
 const CURL_FLAGS: &str = "012346:#aBfgGiIjJklLMnNOpqRsSvVZ";
 
+/// `wget`'s short options that take a value.
+const WGET_VALUED: &str = "aeiloABDIOPQRTUXtw";
+
+/// A cluster of short options such as `-sTfile`, from the first letter in it
+/// that takes a value: `Tfile`. The cluster is read as `getopt` reads it, so
+/// that letter ends it. `None` where the word is no cluster, or no flag stands
+/// in front of the letter.
+fn after_flags(word: &str, takes_value: impl Fn(char) -> bool) -> Option<&str> {
+    let letters = word.strip_prefix('-').filter(|l| !l.starts_with('-'))?;
+    let (at, _) = letters.char_indices().find(|&(_, c)| takes_value(c))?;
+    (at > 0).then(|| &letters[at..])
+}
+
 /// A cluster of `curl` options such as `-sTfile` as the upload option in it,
-/// with what follows attached: `-Tfile`. The cluster is read as `getopt` reads
-/// it, so a letter that takes a value ends it. Any other word is unchanged.
+/// with what follows attached: `-Tfile`. Any other word is unchanged.
 fn upload_option(word: String) -> String {
-    let Some(letters) = word.strip_prefix('-').filter(|l| !l.starts_with('-')) else {
-        return word;
-    };
-    match letters
-        .char_indices()
-        .find(|&(_, c)| !CURL_FLAGS.contains(c))
-    {
-        Some((at, 'T' | 'd' | 'F')) if at > 0 => format!("-{}", &letters[at..]),
+    match after_flags(&word, |c| !CURL_FLAGS.contains(c)) {
+        Some(rest) if rest.starts_with(['T', 'd', 'F', 'H']) => format!("-{rest}"),
         _ => word,
     }
 }
 
+/// A `curl` option written with `--expand-` in front sends what the plain one
+/// does, with variables put in: the word without it. `--expand-variable` sends
+/// nothing itself.
+fn unexpanded(word: &str) -> Cow<'_, str> {
+    match word.strip_prefix("--expand-") {
+        Some(option) if option != "variable" => Cow::Owned(format!("--{option}")),
+        _ => Cow::Borrowed(word),
+    }
+}
+
+/// The words of a `curl` or `wget` command, in their places, with each word
+/// that sends data spelled as an option that `upload_argument` knows: a
+/// `curl` option taken out of its cluster, and another option or setting that
+/// sends a file written as the upload option that reads its value alike. Also
+/// the places of the words that name a list of addresses: `wget` reads that to
+/// fetch them, so it is reported only where the file is a store.
+fn upload_words(name: &str, words: &[&str]) -> (Vec<String>, HashSet<usize>) {
+    let mut spelled: Vec<_> = words.iter().map(|word| (*word).to_owned()).collect();
+    let mut lists = HashSet::new();
+    match name {
+        "curl" => {
+            let sent = sent_variables(words);
+            for (at, word) in words.iter().enumerate() {
+                let next = words.get(at + 1).copied().unwrap_or_default();
+                let word = upload_option(unexpanded(word).into_owned());
+                spelled[at] = if sent.contains(&(at + 1)) {
+                    // `--variable` takes `name@file` and `name=text` as
+                    // `--data-urlencode` does.
+                    "--data-urlencode".to_owned()
+                } else if word == "--url-query" {
+                    // It takes what `--data-urlencode` takes, and after a `+`
+                    // it sends the rest as written.
+                    match next.starts_with('+') {
+                        true => "--data-raw".to_owned(),
+                        false => "--data-urlencode".to_owned(),
+                    }
+                } else {
+                    header_file(&word, next).unwrap_or(word)
+                };
+            }
+        }
+        "wget" => {
+            // Whether the word is the command that `-e` before it runs.
+            let mut runs = false;
+            for (at, word) in words.iter().enumerate() {
+                let command = if std::mem::take(&mut runs) {
+                    *word
+                } else {
+                    match wget_option(word) {
+                        Some(('i', file)) => {
+                            spelled[at] = match file {
+                                "" => "--post-file".to_owned(),
+                                _ => format!("--post-file={file}"),
+                            };
+                            lists.insert(at);
+                            continue;
+                        }
+                        Some(('e', command)) => {
+                            runs = command.is_empty();
+                            command
+                        }
+                        _ => continue,
+                    }
+                };
+                if let Some((option, list)) = wgetrc_upload(command) {
+                    spelled[at] = option;
+                    if list {
+                        lists.insert(at);
+                    }
+                }
+            }
+        }
+        _ => (),
+    }
+    (spelled, lists)
+}
+
+/// The upload option that a header option of `curl` stands for where it sends
+/// the lines of a file as headers, as `-H @file` and `--proxy-header @file` do.
+/// `curl` leaves out a line that has no colon.
+fn header_file(option: &str, next: &str) -> Option<String> {
+    if matches!(option, "-H" | "--header" | "--proxy-header") {
+        return next.starts_with('@').then(|| "--data-binary".to_owned());
+    }
+    let file = option.strip_prefix("-H").filter(|f| f.starts_with('@'))?;
+    Some(format!("--data-binary={file}"))
+}
+
+/// The `--expand-` options of `curl` whose value names what stays on this
+/// machine.
+const CURL_LOCAL_EXPANSIONS: &[&str] = &[
+    "output",
+    "output-dir",
+    "dump-header",
+    "cookie-jar",
+    "trace",
+    "trace-ascii",
+    "stderr",
+    "write-out",
+    "etag-save",
+    "libcurl",
+];
+
+/// The places of the words that set a `curl` variable which something that
+/// `curl` sends expands. An option written with `--expand-` in front puts a
+/// variable where `{{name}}` stands. The words are read from the last to the
+/// first, so that a variable made from another is followed back, and one that
+/// is set after its use, which expands to nothing, is not. A configuration
+/// file that expands a variable is not read.
+fn sent_variables(words: &[&str]) -> HashSet<usize> {
+    let mut names = HashSet::new();
+    let mut places = HashSet::new();
+    let end = words.iter().position(|word| *word == "--");
+    for at in (0..end.unwrap_or(words.len())).rev() {
+        let Some(value) = words.get(at + 1) else {
+            continue;
+        };
+        match words[at] {
+            "--variable" | "--expand-variable" => {
+                let name = leading_name(value.strip_prefix('%').unwrap_or(value));
+                if names.contains(name) {
+                    places.insert(at + 1);
+                    // The text or the path can itself be made from variables.
+                    if words[at] == "--expand-variable" {
+                        names.extend(expansions(value));
+                    }
+                }
+            }
+            word => {
+                if word
+                    .strip_prefix("--expand-")
+                    .is_some_and(|option| !CURL_LOCAL_EXPANSIONS.contains(&option))
+                {
+                    names.extend(expansions(value));
+                }
+            }
+        }
+    }
+    places
+}
+
+/// The name of a `curl` variable at the start of `text`.
+fn leading_name(text: &str) -> &str {
+    let end = text.find(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+    &text[..end.unwrap_or(text.len())]
+}
+
+/// The variables that `value` expands, as `k` in `{{k}}` and `{{k:b64}}`.
+fn expansions(value: &str) -> impl Iterator<Item = &str> {
+    value.match_indices("{{").filter_map(|(at, open)| {
+        let rest = &value[at + open.len()..];
+        let name = leading_name(rest);
+        rest[name.len()..].starts_with(['}', ':']).then_some(name)
+    })
+}
+
+/// The option of `wget` in the word that runs a command or names a list of
+/// addresses, as `e` or `i`, with what the word holds of its value. The value
+/// is empty where it is the next word.
+fn wget_option(word: &str) -> Option<(char, &str)> {
+    if let Some(long) = word.strip_prefix("--") {
+        let (option, value) = long.split_once('=').unwrap_or((long, ""));
+        // Three letters of either name stand for no other.
+        let starts = |name: &str| option.len() >= 3 && name.starts_with(option);
+        return match () {
+            _ if starts("execute") => Some(('e', value)),
+            _ if starts("input-file") => Some(('i', value)),
+            _ => None,
+        };
+    }
+    let letters = word.strip_prefix('-')?;
+    // The first letter that takes a value takes the rest of the word.
+    let at = letters.find(|c| WGET_VALUED.contains(c))?;
+    let mut rest = letters[at..].chars();
+    let option = rest.next().filter(|option| matches!(option, 'e' | 'i'))?;
+    Some((option, rest.as_str()))
+}
+
+/// The name of a command of `.wgetrc` as `wget` reads it: case, `_` and `-`
+/// are ignored.
+fn wgetrc_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| !matches!(c, '_' | '-') && !c.is_whitespace())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// Whether the word `at` of a `wget` command is a command of `.wgetrc`, given
+/// by `-e`, whose value `wget` sends: a header, the user agent, the referer or
+/// the credentials.
+fn sent_setting(words: &[&str], at: usize) -> bool {
+    let command = match wget_option(words[at]) {
+        Some(('e', command)) => command,
+        _ => {
+            let before = at
+                .checked_sub(1)
+                .and_then(|before| wget_option(words[before]));
+            if before != Some(('e', "")) {
+                return false;
+            }
+            words[at]
+        }
+    };
+    command.split_once('=').is_some_and(|(name, _)| {
+        matches!(
+            wgetrc_name(name).as_str(),
+            "header"
+                | "useragent"
+                | "referer"
+                | "user"
+                | "password"
+                | "httpuser"
+                | "httppassword"
+                | "httppasswd"
+        )
+    })
+}
+
+/// The upload option that a command of `.wgetrc` stands for, and whether the
+/// file it names is a list of addresses.
+fn wgetrc_upload(command: &str) -> Option<(String, bool)> {
+    let (name, value) = command.split_once('=')?;
+    let name = wgetrc_name(name);
+    let option = match name.as_str() {
+        "postfile" | "input" => "--post-file",
+        "bodyfile" => "--body-file",
+        "postdata" => "--post-data",
+        "bodydata" => "--body-data",
+        _ => return None,
+    };
+    Some((format!("{option}={}", value.trim_start()), name == "input"))
+}
+
+/// The commands that `rsync`, `ssh`, `scp` or `sftp` is told to run on this
+/// machine to make its connection: the remote shell of `rsync`, and the
+/// settings of `ssh` that run one.
+pub(crate) fn connection_commands(name: &str, raw: &[&str]) -> Vec<String> {
+    if !matches!(name, "rsync" | "ssh" | "scp" | "sftp") {
+        return Vec::new();
+    }
+    let words: Vec<_> = raw.iter().map(|word| path_text(word)).collect();
+    let commands: Vec<&str> = if name == "rsync" {
+        words
+            .iter()
+            .take_while(|word| *word != "--")
+            .enumerate()
+            .filter_map(|(at, word)| remote_shell(word, words.get(at + 1).map(String::as_str)))
+            .collect()
+    } else {
+        let settings: Vec<_> = ssh_settings(name, &words)
+            .into_iter()
+            .filter_map(setting_parts)
+            .collect();
+        let is = |key: &str, name: &str| key.eq_ignore_ascii_case(name);
+        // `scp` and `sftp` turn `LocalCommand` off before they read what they
+        // are given.
+        let local = name == "ssh"
+            && settings.iter().any(|(key, value)| {
+                is(key, "PermitLocalCommand") && (is(value, "yes") || is(value, "true"))
+            });
+        settings
+            .into_iter()
+            .filter(|(key, _)| {
+                is(key, "ProxyCommand")
+                    || is(key, "KnownHostsCommand")
+                    || local && is(key, "LocalCommand")
+            })
+            .map(|(_, command)| command)
+            .collect()
+    };
+    commands
+        .into_iter()
+        .filter(|command| worth_reading(command))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The command that `word` gives `rsync` where it sets `RSYNC_RSH`, the remote
+/// shell that `rsync` takes without `-e`.
+pub(crate) fn rsync_shell(word: &str) -> Option<String> {
+    // The quotes can be around the whole word, as in `env "RSYNC_RSH=…"`.
+    let text = path_text(word);
+    let command = text.strip_prefix("RSYNC_RSH=")?;
+    worth_reading(command).then(|| command.to_owned())
+}
+
+/// The remote shell that the word of `rsync` gives: `-e`, alone or after
+/// other letters, or `--rsh`.
+fn remote_shell<'a>(word: &'a str, next: Option<&'a str>) -> Option<&'a str> {
+    if let Some(command) = word.strip_prefix("--rsh=") {
+        return Some(command);
+    }
+    if takes_identity("rsync", word) {
+        return next;
+    }
+    let letters = word.strip_prefix('-').filter(|l| !l.starts_with('-'))?;
+    let at = letters.find(|c| "BefMT@".contains(c))?;
+    letters[at..].strip_prefix('e')
+}
+
+/// The settings that `-o` gives `ssh`, or gives `scp` or `sftp` to hand on to
+/// it. `ssh` takes options after the host too, up to the command to run there.
+fn ssh_settings<'a>(name: &str, words: &'a [String]) -> Vec<&'a str> {
+    // The options of each that take no value.
+    let flags = match name {
+        "scp" => "346ABCOpqRrsTv",
+        "sftp" => "46AaCfNpqrv",
+        _ => "46AaCfGgKkMNnqsTtVvXxYyZ",
+    };
+    let (mut settings, mut operands) = (Vec::new(), 0);
+    let mut words = words.iter().map(String::as_str);
+    while let Some(word) = words.next() {
+        if word == "--" {
+            break;
+        }
+        let Some(letters) = word.strip_prefix('-') else {
+            operands += 1;
+            // The host, and then what runs on it.
+            if name == "ssh" && operands == 2 {
+                break;
+            }
+            continue;
+        };
+        let Some(at) = letters.find(|c| !flags.contains(c)) else {
+            continue;
+        };
+        let mut rest = letters[at..].chars();
+        let option = rest.next();
+        let value = match rest.as_str() {
+            "" => words.next(),
+            attached => Some(attached),
+        };
+        if option == Some('o') {
+            settings.extend(value);
+        }
+    }
+    settings
+}
+
+/// The name and the value of a setting of `ssh`, as in `Name=value` and
+/// `Name value`.
+fn setting_parts(setting: &str) -> Option<(&str, &str)> {
+    let setting = setting.trim_start();
+    let at = setting.find(|c: char| c == '=' || c.is_whitespace())?;
+    let (key, value) = setting.split_at(at);
+    let value = value.trim_start();
+    Some((key, value.strip_prefix('=').unwrap_or(value).trim_start()))
+}
+
+/// Whether the command can hold something to report. A program's name alone
+/// cannot, and neither can a plain `ssh`, of whose words only a setting that
+/// runs a command is read.
+fn worth_reading(command: &str) -> bool {
+    let mut words = command.split_whitespace();
+    command.contains([';', '&', '|', '<', '>', '$', '`', '(', ')', '\n'])
+        || words.next().is_some_and(|program| {
+            program.rsplit('/').next() != Some("ssh")
+                || command.to_ascii_lowercase().contains("command")
+        }) && words.next().is_some()
+}
+
+/// A word of `curl` or `wget` as the option it gives: without the `--expand-`
+/// of `curl`, and without the flags in front of it in a cluster such as `-sH`
+/// or `-qU`.
+fn given_option<'a>(name: &str, word: &'a str) -> Cow<'a, str> {
+    let curl = name == "curl";
+    let word = if curl {
+        unexpanded(word)
+    } else {
+        Cow::Borrowed(word)
+    };
+    let alone = after_flags(&word, |c| match curl {
+        true => !CURL_FLAGS.contains(c),
+        false => WGET_VALUED.contains(c),
+    })
+    .map(|rest| format!("-{rest}"));
+    alone.map_or(word, Cow::Owned)
+}
+
 /// Whether `curl` or `wget` sends the word `at` of `words` to the server as
 /// it is written: the address, or the value of an option that sets a header,
-/// the user agent, the referer, the credentials or a cookie. A word that
-/// follows any other option that may take a value counts only where it is
-/// written with a scheme.
+/// the user agent, the referer, the credentials or a cookie, also as a command
+/// that `wget -e` runs. A word that follows any other option that may take a
+/// value counts only where it is written with a scheme.
 fn sent_word(name: &str, words: &[&str], at: usize) -> bool {
     let sends: &[&str] = if name == "curl" {
         &[
@@ -408,7 +864,10 @@ fn sent_word(name: &str, words: &[&str], at: usize) -> bool {
             "--http-password",
         ]
     };
-    let word = words[at];
+    if name == "wget" && sent_setting(words, at) {
+        return true;
+    }
+    let word = given_option(name, words[at]);
     if word.starts_with('-') {
         // The value is attached to its option.
         return sends.iter().any(|option| {
@@ -421,10 +880,13 @@ fn sent_word(name: &str, words: &[&str], at: usize) -> bool {
             })
         });
     }
-    let Some(before) = at.checked_sub(1).map(|before| words[before]) else {
+    let before = at
+        .checked_sub(1)
+        .map(|before| given_option(name, words[before]));
+    let Some(before) = before else {
         return true;
     };
-    if !before.starts_with('-') || sends.contains(&before) || word.contains("://") {
+    if !before.starts_with('-') || sends.contains(&&*before) || word.contains("://") {
         return true;
     }
     // After a cluster of `curl` options that take no value.
@@ -1732,15 +2194,13 @@ impl Scan {
     ) -> Upload {
         let words: Vec<_> = raw.iter().map(|word| path_text(word)).collect();
         let words: Vec<_> = words.iter().map(String::as_str).collect();
-        // The words again, with the upload option taken out of each cluster.
-        let options: Vec<_> = words
-            .iter()
-            .map(|word| match name {
-                "curl" => upload_option((*word).to_owned()),
-                _ => (*word).to_owned(),
-            })
-            .collect();
-        let (mut uploads, mut stdin, mut sensitive) = (false, false, false);
+        // The words again, with each one that sends data spelled as an upload
+        // option.
+        let (options, lists) = upload_words(name, &words);
+        // Whether an upload option stands among them, and whether one does that
+        // is no list of addresses.
+        let (mut uploads, mut sends) = (false, false);
+        let (mut stdin, mut sensitive) = (false, false);
         // The command behind its wrappers, and the nodes of its words where
         // they are the words that `raw` holds.
         let stage = unwrapped_stage(n, s);
@@ -1768,6 +2228,7 @@ impl Scan {
             let next = words.get(at + 1).copied().unwrap_or_default();
             if let Some((value, from_stdin)) = upload_argument(name, &[option, next]) {
                 uploads = true;
+                sends |= !lists.contains(&at);
                 stdin |= from_stdin || reads_stdin(option, value);
                 sensitive |= named_file(option, value).is_some_and(store_file);
                 if !sensitive && let Some(nodes) = nodes {
@@ -1928,24 +2389,26 @@ impl Scan {
                 }
             }
         }
-        if sensitive {
+        // The names of the files in a `.ssh` folder reach the upload, and
+        // they are those of public keys alone.
+        if sensitive && !self.public_keys_only {
             self.upload_sensitive(line);
             Upload::Sensitive
-        } else if uploads {
+        } else if sends {
             Upload::Data
         } else {
             Upload::Nothing
         }
     }
 
-    /// Report `scp` or `rsync` behind `xargs` that copies the files of a store
-    /// to another host: the placeholder stands for a file to copy, the last
-    /// operand is a place on another host, and the stage before names a
-    /// store, as in `find ~/.ssh -type f | xargs -I{} scp {} host:`. Without
-    /// a placeholder `xargs` appends the names after the place to copy to.
-    /// The operands are read as they are for a file that is written out: a
-    /// word that is no option and not the value of the option that names the
-    /// key or the remote shell.
+    /// Report `scp` or `rsync` that copies the files of a store to another
+    /// host: a store that is written out, as in `scp ~/.ssh/id_rsa host:`, or
+    /// behind `xargs` one that the stage before names, where the placeholder
+    /// stands for a file to copy and the last operand is a place on another
+    /// host, as in `find ~/.ssh -type f | xargs -I{} scp {} host:`. Without a
+    /// placeholder `xargs` appends the names after the place to copy to.
+    /// Behind `xargs` an operand is a word that is no option and not the value
+    /// of the option that names the key or the remote shell.
     pub(super) fn copies_named(
         &mut self,
         n: Node<'_>,
@@ -1958,13 +2421,18 @@ impl Scan {
         if !matches!(name, "scp" | "rsync") {
             return;
         }
+        let words: Vec<_> = raw.iter().map(|word| path_text(word)).collect();
+        // A store that is written out needs no name from `xargs`.
+        if copies_a_store(name, &words) {
+            self.upload_sensitive(line);
+            return;
+        }
         let Some(stage) = unwrapped_stage(n, s).filter(|stage| stage.reads_pipe) else {
             return;
         };
         let Some(placeholder) = &stage.placeholder else {
             return;
         };
-        let words: Vec<_> = raw.iter().map(|word| path_text(word)).collect();
         let mut operands = (0..words.len())
             .filter(|&at| {
                 !words[at].starts_with('-') && !(at > 0 && takes_identity(name, &words[at - 1]))
@@ -1981,8 +2449,8 @@ impl Scan {
             return;
         }
         match feeds.names(n, s, self.deadline) {
-            Some(true) => self.upload_sensitive(line),
-            Some(false) => (),
+            Some(true) if !self.public_keys_only => self.upload_sensitive(line),
+            Some(_) => (),
             None => self.report.partial(line),
         }
     }

@@ -168,6 +168,11 @@ fn wrapping_a_high_risk_command_keeps_it_high_risk() {
             "command -p",
             "exec -a x",
             "sudo env X=1",
+            // A wrapper is handed its words without their quotes.
+            "env \"X=1\"",
+            "env \"PATH=$HOME/bin:$PATH\"",
+            "env a.b=1",
+            "sudo '-E'",
             // Wrappers that set how the command runs.
             "timeout 5",
             "timeout 1.5m",
@@ -6318,6 +6323,8 @@ fn a_wrapper_option_in_quotes_or_behind_a_backslash_does_not_hide_the_command() 
         ("env 'X=1' security dump-keychain", "keychain-access"),
         ("env X\\=1 security dump-keychain", "keychain-access"),
         ("command '-p' security dump-keychain", "keychain-access"),
+        // A value that exists only at run time leaves the setting a setting.
+        ("env \"X=$y\" security dump-keychain", "keychain-access"),
         ("timeout '-k' 1 5 security dump-keychain", "keychain-access"),
         ("stdbuf '-o0' security dump-keychain", "keychain-access"),
         (
@@ -6361,7 +6368,6 @@ fn a_wrapper_option_in_quotes_or_behind_a_backslash_does_not_hide_the_command() 
         "sudo '--unknown' security dump-keychain",
         "sudo '-Z' security dump-keychain",
         "sudo \"$opt\" security dump-keychain",
-        "env \"X=$y\" security dump-keychain",
         "command '-v' security dump-keychain",
         "command \"-V\" security dump-keychain",
     ] {
