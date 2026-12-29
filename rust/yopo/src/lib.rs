@@ -1291,6 +1291,8 @@ struct Parsed {
     text: Option<String>,
     /// Where each added `;` or space is in `text`, in order.
     inserted: Vec<usize>,
+    /// The first line with a `|` that was parsed as a `;`, counted from one.
+    unpiped: Option<usize>,
     /// The first line that the grammar joined to the next, counted from one.
     joined: Option<usize>,
     /// How long the text as given is. The parsed text can end in a line
@@ -1429,9 +1431,77 @@ impl Parsed {
     }
 }
 
+/// How many `|` a text can hold and still be parsed as it is written. The
+/// grammar can keep a second reading of the pipelines to the end of the text.
+/// The parser then copies all that it read once for each stage, which takes
+/// time and memory that grow with the square of the stages, and it does not
+/// ask in between whether the deadline has passed. The stages of one line add
+/// to those of the next, so all in the text are counted, wherever they are.
+/// This many plain stages take up to 0.2 seconds and 170 MB. Behind a
+/// here-document they can take two seconds and a gigabyte, and the parser
+/// helper ends at 256 MB. A lower limit would no longer follow what is piped
+/// through 4,000 stages into a shell.
+const PIPE_LIMIT: usize = 4096;
+/// How many `|` are left in a text that holds more than `PIPE_LIMIT`.
+const PIPES_KEPT: usize = 1024;
+
+/// `s` with a `;` for all but `PIPES_KEPT` of its `|`, and the first line that
+/// has one, counted from one. `None` when `s` holds no more than `PIPE_LIMIT`.
+/// Each command is still read, at the place where it is, but not what the
+/// stage before a `;` hands to the one after it. The lines with the fewest `|`
+/// keep theirs, so a short pipeline next to a long one is read as a whole.
+fn fewer_pipes(s: &str) -> Option<(String, usize)> {
+    s.match_indices('|').nth(PIPE_LIMIT)?;
+    let mut bytes = s.as_bytes().to_vec();
+    // Where the `|` of each line are. A line goes on after a `|` or a
+    // backslash at its end, but not after one that ends a comment. `last` is
+    // the last character that is not a blank or in a comment.
+    let mut lines = vec![Vec::new()];
+    let (mut at, mut last, mut comment) = (0, b'\n', false);
+    while let Some(&byte) = bytes.get(at) {
+        let next = bytes.get(at + 1);
+        comment |= byte == b'#' && (at == 0 || bytes[at - 1].is_ascii_whitespace());
+        if !comment && !byte.is_ascii_whitespace() {
+            last = byte;
+        }
+        match byte {
+            b'\n' => {
+                comment = false;
+                if last != b'|' {
+                    lines.push(Vec::new());
+                }
+            }
+            b'|' if next != Some(&b'|') => lines.last_mut()?.push(at),
+            // The second `|` of a `||`, and the character after a backslash.
+            b'|' => at += 1,
+            b'\\' if !comment => at += 1,
+            _ => (),
+        }
+        at += 1;
+    }
+    if lines.iter().map(Vec::len).sum::<usize>() <= PIPE_LIMIT {
+        return None;
+    }
+    lines.sort_by_key(Vec::len);
+    let cut = lines.concat().split_off(PIPES_KEPT);
+    for &at in &cut {
+        // `>|` is a redirect, and `|&` is a pipe of two characters.
+        let redirect = at > 0 && bytes[at - 1] == b'>';
+        bytes[at] = if redirect { b' ' } else { b';' };
+        if bytes.get(at + 1) == Some(&b'&') {
+            bytes[at + 1] = b' ';
+        }
+    }
+    let first = cut.into_iter().min()?;
+    let line = 1 + s[..first].matches('\n').count();
+    Some((String::from_utf8(bytes).ok()?, line))
+}
+
 /// Parse a layer. `None` when the parser gives no tree, as it does when the
 /// deadline passes.
 fn parse(s: &str, deadline: Instant) -> Option<Parsed> {
+    let (fewer, unpiped) = fewer_pipes(s).unzip();
+    let s = fewer.as_deref().unwrap_or(s);
     let mut parser = Parser::new();
     parser
         .set_language(&tree_sitter_bash::LANGUAGE.into())
@@ -1447,8 +1517,9 @@ fn parse(s: &str, deadline: Instant) -> Option<Parsed> {
     };
     let mut parsed = Parsed {
         tree: tree_until(s, deadline)?,
-        text: None,
+        text: fewer.clone(),
         inserted: Vec::new(),
+        unpiped,
         joined: None,
         len: s.len(),
         apart: Vec::new(),
@@ -5268,6 +5339,12 @@ impl Scan {
         // A tree that was dropped may have had nodes with the ids of this
         // one's.
         self.before.clear();
+        // What one stage hands to the next was not read here.
+        if let Some(row) = parsed.unpiped {
+            self.report.evidence.position.row = row;
+            self.unread(origin.unwrap_or(row));
+            self.report.evidence.position.row = 1;
+        }
         // The grammar misread this text, so its reading stays partial.
         if let Some(row) = parsed.joined {
             self.report.evidence.position.row = row;
