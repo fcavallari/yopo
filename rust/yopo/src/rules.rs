@@ -442,7 +442,7 @@ fn upload_option(word: String) -> String {
         .char_indices()
         .find(|&(_, c)| !CURL_FLAGS.contains(c))
     {
-        Some((at, 'T' | 'd' | 'F')) if at > 0 => format!("-{}", &letters[at..]),
+        Some((at, 'T' | 'd' | 'F' | 'H')) if at > 0 => format!("-{}", &letters[at..]),
         _ => word,
     }
 }
@@ -450,24 +450,36 @@ fn upload_option(word: String) -> String {
 /// The words of a `curl` or `wget` command, in their places, with each word
 /// that sends data spelled as an option that `upload_argument` knows: a
 /// `curl` option taken out of its cluster, and another option or setting that
-/// sends a file written as the upload option that reads its value alike.
-fn upload_words(name: &str, words: &[&str]) -> Vec<String> {
+/// sends a file written as the upload option that reads its value alike. Also
+/// the places of the words that name a list of addresses: `wget` reads that to
+/// fetch them, so it is reported only where the file is a store.
+fn upload_words(name: &str, words: &[&str]) -> (Vec<String>, HashSet<usize>) {
     let mut spelled: Vec<_> = words.iter().map(|word| (*word).to_owned()).collect();
+    let mut lists = HashSet::new();
     match name {
         "curl" => {
             let sent = sent_variables(words);
             for (at, word) in words.iter().enumerate() {
-                spelled[at] = match *word {
-                    // `--url-query` takes what `--data-urlencode` takes, and
-                    // after a `+` it sends the rest as written.
-                    "--url-query" => match words.get(at + 1) {
-                        Some(value) if value.starts_with('+') => "--data-raw".to_owned(),
-                        _ => "--data-urlencode".to_owned(),
-                    },
+                let next = words.get(at + 1).copied().unwrap_or_default();
+                // An option written with `--expand-` in front sends what the
+                // plain one does, with variables put in.
+                let word = upload_option(match word.strip_prefix("--expand-") {
+                    Some(option) if option != "variable" => format!("--{option}"),
+                    _ => (*word).to_owned(),
+                });
+                spelled[at] = if sent.contains(&(at + 1)) {
                     // `--variable` takes `name@file` and `name=text` as
                     // `--data-urlencode` does.
-                    _ if sent.contains(&(at + 1)) => "--data-urlencode".to_owned(),
-                    _ => upload_option((*word).to_owned()),
+                    "--data-urlencode".to_owned()
+                } else if word == "--url-query" {
+                    // It takes what `--data-urlencode` takes, and after a `+`
+                    // it sends the rest as written.
+                    match next.starts_with('+') {
+                        true => "--data-raw".to_owned(),
+                        false => "--data-urlencode".to_owned(),
+                    }
+                } else {
+                    header_file(&word, next).unwrap_or(word)
                 };
             }
         }
@@ -476,20 +488,46 @@ fn upload_words(name: &str, words: &[&str]) -> Vec<String> {
             let mut runs = false;
             for (at, word) in words.iter().enumerate() {
                 let command = if std::mem::take(&mut runs) {
-                    Some(*word)
+                    *word
                 } else {
-                    let command = wget_execute(word);
-                    runs = command == Some("");
-                    command
+                    match wget_option(word) {
+                        Some(('i', file)) => {
+                            spelled[at] = match file {
+                                "" => "--post-file".to_owned(),
+                                _ => format!("--post-file={file}"),
+                            };
+                            lists.insert(at);
+                            continue;
+                        }
+                        Some(('e', command)) => {
+                            runs = command.is_empty();
+                            command
+                        }
+                        _ => continue,
+                    }
                 };
-                if let Some(option) = command.and_then(wgetrc_upload) {
+                if let Some((option, list)) = wgetrc_upload(command) {
                     spelled[at] = option;
+                    if list {
+                        lists.insert(at);
+                    }
                 }
             }
         }
         _ => (),
     }
-    spelled
+    (spelled, lists)
+}
+
+/// The upload option that a header option of `curl` stands for where it sends
+/// the lines of a file as headers, as `-H @file` and `--proxy-header @file` do.
+/// `curl` leaves out a line that has no colon.
+fn header_file(option: &str, next: &str) -> Option<String> {
+    if matches!(option, "-H" | "--header" | "--proxy-header") {
+        return next.starts_with('@').then(|| "--data-binary".to_owned());
+    }
+    let file = option.strip_prefix("-H").filter(|f| f.starts_with('@'))?;
+    Some(format!("--data-binary={file}"))
 }
 
 /// The `--expand-` options of `curl` whose value names what stays on this
@@ -560,23 +598,32 @@ fn expansions(value: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// The command that the word gives `wget` to run, where it is `-e` or
-/// `--execute`. It is empty where the command is the next word.
-fn wget_execute(word: &str) -> Option<&str> {
+/// The option of `wget` in the word that runs a command or names a list of
+/// addresses, as `e` or `i`, with what the word holds of its value. The value
+/// is empty where it is the next word.
+fn wget_option(word: &str) -> Option<(char, &str)> {
     if let Some(long) = word.strip_prefix("--") {
-        let (option, command) = long.split_once('=').unwrap_or((long, ""));
-        // `--exe` is the shortest start of `execute` that no other name has.
-        return (option.len() >= 3 && "execute".starts_with(option)).then_some(command);
+        let (option, value) = long.split_once('=').unwrap_or((long, ""));
+        // Three letters of either name stand for no other.
+        let starts = |name: &str| option.len() >= 3 && name.starts_with(option);
+        return match () {
+            _ if starts("execute") => Some(('e', value)),
+            _ if starts("input-file") => Some(('i', value)),
+            _ => None,
+        };
     }
     let letters = word.strip_prefix('-')?;
     // The first letter that takes a value takes the rest of the word.
     let at = letters.find(|c| "aeiloABDIOPQRTUXtw".contains(c))?;
-    letters[at..].strip_prefix('e')
+    let mut rest = letters[at..].chars();
+    let option = rest.next().filter(|option| matches!(option, 'e' | 'i'))?;
+    Some((option, rest.as_str()))
 }
 
-/// The upload option that a command of `.wgetrc` stands for. The name of a
-/// command ignores case, `_` and `-`.
-fn wgetrc_upload(command: &str) -> Option<String> {
+/// The upload option that a command of `.wgetrc` stands for, and whether the
+/// file it names is a list of addresses. The name of a command ignores case,
+/// `_` and `-`.
+fn wgetrc_upload(command: &str) -> Option<(String, bool)> {
     let (name, value) = command.split_once('=')?;
     let name: String = name
         .chars()
@@ -584,36 +631,68 @@ fn wgetrc_upload(command: &str) -> Option<String> {
         .map(|c| c.to_ascii_lowercase())
         .collect();
     let option = match name.as_str() {
-        "postfile" => "--post-file",
+        "postfile" | "input" => "--post-file",
         "bodyfile" => "--body-file",
         "postdata" => "--post-data",
         "bodydata" => "--body-data",
         _ => return None,
     };
-    Some(format!("{option}={}", value.trim_start()))
+    Some((format!("{option}={}", value.trim_start()), name == "input"))
 }
 
-/// The commands that `rsync` or `scp` is told to run on this machine to make
-/// its connection: the remote shell of `rsync`, and the settings of `ssh`
-/// that `scp` passes on to it. `scp` turns `LocalCommand` off first.
+/// The commands that `rsync`, `ssh`, `scp` or `sftp` is told to run on this
+/// machine to make its connection: the remote shell of `rsync`, and the
+/// settings of `ssh` that run one.
 pub(crate) fn connection_commands(name: &str, raw: &[&str]) -> Vec<String> {
-    if !matches!(name, "rsync" | "scp") {
+    if !matches!(name, "rsync" | "ssh" | "scp" | "sftp") {
         return Vec::new();
     }
     let words: Vec<_> = raw.iter().map(|word| path_text(word)).collect();
-    let mut commands = Vec::new();
-    for (at, word) in words.iter().enumerate() {
-        if word == "--" {
-            break;
-        }
-        let next = words.get(at + 1).map(String::as_str);
-        let command = match name {
-            "rsync" => remote_shell(word, next),
-            _ => ssh_setting(word, next).and_then(setting_command),
-        };
-        commands.extend(command.filter(|c| worth_reading(c)).map(str::to_owned));
-    }
+    let commands: Vec<&str> = if name == "rsync" {
+        words
+            .iter()
+            .take_while(|word| *word != "--")
+            .enumerate()
+            .filter_map(|(at, word)| remote_shell(word, words.get(at + 1).map(String::as_str)))
+            .collect()
+    } else {
+        let settings: Vec<_> = ssh_settings(name, &words)
+            .into_iter()
+            .filter_map(setting_parts)
+            .collect();
+        let is = |key: &str, name: &str| key.eq_ignore_ascii_case(name);
+        // `scp` and `sftp` turn `LocalCommand` off before they read what they
+        // are given.
+        let local = name == "ssh"
+            && settings.iter().any(|(key, value)| {
+                is(key, "PermitLocalCommand") && value.eq_ignore_ascii_case("yes")
+            });
+        settings
+            .into_iter()
+            .filter(|(key, _)| {
+                is(key, "ProxyCommand")
+                    || is(key, "KnownHostsCommand")
+                    || local && is(key, "LocalCommand")
+            })
+            .map(|(_, command)| command)
+            .collect()
+    };
     commands
+        .into_iter()
+        .filter(|command| worth_reading(command))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The command that `word` gives `rsync` where it sets `RSYNC_RSH`, the remote
+/// shell that `rsync` takes without `-e`.
+pub(crate) fn rsync_shell(word: &str) -> Option<String> {
+    if !word.starts_with("RSYNC_RSH=") {
+        return None;
+    }
+    let text = path_text(word);
+    let command = text.strip_prefix("RSYNC_RSH=")?;
+    worth_reading(command).then(|| command.to_owned())
 }
 
 /// The remote shell that the word of `rsync` gives: `-e`, alone or after
@@ -630,41 +709,65 @@ fn remote_shell<'a>(word: &'a str, next: Option<&'a str>) -> Option<&'a str> {
     letters[at..].strip_prefix('e')
 }
 
-/// The setting that the word of `scp` hands to `ssh` with `-o`.
-fn ssh_setting<'a>(word: &'a str, next: Option<&'a str>) -> Option<&'a str> {
-    let letters = word.strip_prefix('-')?;
-    let at = letters.find(|c| !"346ABCOpqRrsTv".contains(c))?;
-    match letters[at..].strip_prefix('o')? {
-        "" => next,
-        setting => Some(setting),
+/// The settings that `-o` gives `ssh`, or gives `scp` or `sftp` to hand on to
+/// it. `ssh` takes options after the host too, up to the command to run there.
+fn ssh_settings<'a>(name: &str, words: &'a [String]) -> Vec<&'a str> {
+    // The options of each that take no value.
+    let flags = match name {
+        "scp" => "346ABCOpqRrsTv",
+        "sftp" => "46AaCfNpqrv",
+        _ => "46AaCfGgKkMNnqsTtVvXxYyZ",
+    };
+    let (mut settings, mut operands) = (Vec::new(), 0);
+    let mut words = words.iter().map(String::as_str);
+    while let Some(word) = words.next() {
+        if word == "--" {
+            break;
+        }
+        let Some(letters) = word.strip_prefix('-') else {
+            operands += 1;
+            // The host, and then what runs on it.
+            if name == "ssh" && operands == 2 {
+                break;
+            }
+            continue;
+        };
+        let Some(at) = letters.find(|c| !flags.contains(c)) else {
+            continue;
+        };
+        let mut rest = letters[at..].chars();
+        let option = rest.next();
+        let value = match rest.as_str() {
+            "" => words.next(),
+            attached => Some(attached),
+        };
+        if option == Some('o') {
+            settings.extend(value);
+        }
     }
+    settings
 }
 
-/// The command that a setting of `ssh` runs on this machine, as in
-/// `ProxyCommand=…` and `ProxyCommand …`.
-fn setting_command(setting: &str) -> Option<&str> {
+/// The name and the value of a setting of `ssh`, as in `Name=value` and
+/// `Name value`.
+fn setting_parts(setting: &str) -> Option<(&str, &str)> {
     let setting = setting.trim_start();
     let at = setting.find(|c: char| c == '=' || c.is_whitespace())?;
     let (key, value) = setting.split_at(at);
-    if !["ProxyCommand", "KnownHostsCommand"]
-        .iter()
-        .any(|runs| key.eq_ignore_ascii_case(runs))
-    {
-        return None;
-    }
     let value = value.trim_start();
-    Some(value.strip_prefix('=').unwrap_or(value).trim_start())
+    Some((key, value.strip_prefix('=').unwrap_or(value).trim_start()))
 }
 
 /// Whether the command can hold something to report. A program's name alone
-/// cannot, and neither can a plain `ssh`, of whose words nothing is asked.
+/// cannot, and neither can a plain `ssh`, of whose words only a setting that
+/// runs a command is read.
 fn worth_reading(command: &str) -> bool {
     let mut words = command.split_whitespace();
     command.contains([';', '&', '|', '<', '>', '$', '`', '(', ')', '\n'])
-        || (words
-            .next()
-            .is_some_and(|program| program.rsplit('/').next() != Some("ssh"))
-            && words.next().is_some())
+        || words.next().is_some_and(|program| {
+            program.rsplit('/').next() != Some("ssh")
+                || command.to_ascii_lowercase().contains("command")
+        }) && words.next().is_some()
 }
 
 fn is_form(option: &str) -> bool {
@@ -1548,8 +1651,11 @@ impl Scan {
         let words: Vec<_> = words.iter().map(String::as_str).collect();
         // The words again, with each one that sends data spelled as an upload
         // option.
-        let options = upload_words(name, &words);
-        let (mut uploads, mut stdin, mut sensitive) = (false, false, false);
+        let (options, lists) = upload_words(name, &words);
+        // Whether an upload option stands among them, and whether one does that
+        // is no list of addresses.
+        let (mut uploads, mut sends) = (false, false);
+        let (mut stdin, mut sensitive) = (false, false);
         // The command behind its wrappers, and the nodes of its words where
         // they are the words that `raw` holds.
         let stage = unwrapped_stage(n, s);
@@ -1577,6 +1683,7 @@ impl Scan {
             let next = words.get(at + 1).copied().unwrap_or_default();
             if let Some((value, from_stdin)) = upload_argument(name, &[option, next]) {
                 uploads = true;
+                sends |= !lists.contains(&at);
                 stdin |= from_stdin || reads_stdin(option, value);
                 sensitive |= named_file(option, value).is_some_and(store_file);
                 if !sensitive && let Some(nodes) = nodes {
@@ -1716,7 +1823,7 @@ impl Scan {
         if sensitive && !self.public_keys_only {
             self.upload_sensitive(line);
             Upload::Sensitive
-        } else if uploads {
+        } else if sends {
             Upload::Data
         } else {
             Upload::Nothing

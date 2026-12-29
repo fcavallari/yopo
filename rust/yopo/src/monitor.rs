@@ -114,6 +114,8 @@ fn fallback_word(name: &str) -> bool {
                 | "tee"
                 | "scp"
                 | "rsync"
+                | "ssh"
+                | "sftp"
                 | "sqlite3"
                 | "system_profiler"
                 | "ioreg"

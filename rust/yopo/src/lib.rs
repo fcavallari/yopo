@@ -3016,6 +3016,14 @@ impl Scan {
                     self.redirect(n, s, at);
                     self.report.partial(at);
                 }
+                // Set before a command, by `export` or on its own, the
+                // variable gives a later `rsync` a command to run.
+                "variable_assignment" => {
+                    self.report.partial(at);
+                    if let Some(run) = rules::rsync_shell(&s[n.byte_range()]) {
+                        self.nested(at, "Text passed to the shell", &run, depth);
+                    }
+                }
                 "function_definition" => {
                     if let Some(name) = n.child_by_field_name("name") {
                         self.defines(&rules::path_text(&s[name.byte_range()]));
@@ -3181,6 +3189,10 @@ impl Scan {
             if setting > 0 {
                 // A setting can change what the command does.
                 self.report.partial(line);
+                // `env` and `sudo` set it for what they run.
+                if let Some(run) = rules::rsync_shell(word) {
+                    self.nested(line, "Text passed to the shell", &run, depth);
+                }
                 if setting == usize::MAX {
                     return;
                 }
