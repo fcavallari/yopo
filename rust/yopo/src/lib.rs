@@ -2279,9 +2279,23 @@ fn piped_on(n: Node<'_>, s: &str) -> bool {
     let rest = s[n.end_byte()..].trim_start_matches([' ', '\t']);
     rest.starts_with('|') && !rest.starts_with("||")
 }
+/// Whether a redirect is written next after the command `n`, by the text
+/// alone: `<`, `>` or `&>`, with or without a descriptor number in front, on
+/// the same line or after a backslash that joins the next one.
+fn redirect_follows(n: Node<'_>, s: &str) -> bool {
+    let blank = [' ', '\t'];
+    let mut rest = s[n.end_byte()..].trim_start_matches(blank);
+    while let Some(joined) = rest.strip_prefix("\\\n") {
+        rest = joined.trim_start_matches(blank);
+    }
+    let rest = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+    rest.starts_with(['<', '>']) || rest.starts_with("&>")
+}
 /// The words of the command `n` that the grammar hangs on the redirects after
 /// it, in the order they are written. A redirect around a pipeline hands its
-/// words to the last stage.
+/// words to the last stage. The grammar hangs a redirect that follows `a &&
+/// b` on the two together, and a shell gives it to `b`, so one around a list
+/// hands its words to the last part.
 fn hung_words<'t>(n: Node<'t>, s: &str) -> Vec<Node<'t>> {
     let mut words = Vec::new();
     // Finding a node's parent or sibling walks the stages before it. That is
@@ -2290,6 +2304,9 @@ fn hung_words<'t>(n: Node<'t>, s: &str) -> Vec<Node<'t>> {
     if piped_on(n, s) {
         return words;
     }
+    // A list is asked for its last part only where a redirect comes next, so
+    // that a long list with none costs what it did.
+    let listed = redirect_follows(n, s);
     let mut stage = n;
     while let Some(parent) = stage.parent() {
         match parent.kind() {
@@ -2300,6 +2317,7 @@ fn hung_words<'t>(n: Node<'t>, s: &str) -> Vec<Node<'t>> {
                 }
             }
             "pipeline" if stage.next_named_sibling().is_none() => (),
+            "list" if listed && stage.next_named_sibling().is_none() => (),
             "negated_command" => (),
             _ => break,
         }
