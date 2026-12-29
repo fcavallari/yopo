@@ -335,11 +335,14 @@ pub(crate) fn analyze_local(input: &str, input_kind: Input) -> Report {
             ..Default::default()
         };
     }
+    let deadline = Instant::now() + Duration::from_secs(2);
     let mut scan = Scan {
         installer: matches!(input_kind, Input::Installer),
         report: Report::default(),
         remaining: LIMIT,
-        deadline: Instant::now() + Duration::from_secs(2),
+        deadline,
+        stop: deadline,
+        apart_left: APART_BUDGET,
         commands: 0,
         shadowed: false,
         handed_names: None,
@@ -374,6 +377,14 @@ struct Scan {
     report: Report,
     remaining: usize,
     deadline: Instant,
+    /// When the walk of a layer ends: the deadline, or sooner while a stretch
+    /// is read as a line of its own for the command after an assignment and
+    /// its redirect, which has what is left of `apart_left`.
+    stop: Instant,
+    /// The time that is left for reading such stretches, of `APART_BUDGET`
+    /// for the scan. They are read on top of the grammar's reading, so a scan
+    /// takes at most this much longer than it does without them.
+    apart_left: Duration,
     commands: usize,
     /// Whether the text read so far defines a function or an alias with the
     /// name of a command that a port check may use. Kept for every layer,
@@ -587,6 +598,12 @@ const REPAIR_BUDGET: usize = LIMIT;
 /// than the text did as written, and many layers can each need one. What is
 /// left is for reading the rest of the text, as the grammar reads it.
 const REPAIR_RESERVE: Duration = Duration::from_secs(1);
+/// How much of a scan's time may go into reading stretches of a layer as lines
+/// of their own, for the command after an assignment and its redirect behind
+/// `!`: all of them together, with the texts inside them. A walk that is not
+/// done by the deadline leaves the rest unread, so what is added to it is a
+/// small part of that time.
+const APART_BUDGET: Duration = Duration::from_millis(500);
 
 /// Whether the space between two parts of a statement holds a line break that
 /// no backslash escapes.
@@ -2853,7 +2870,9 @@ fn assigns(n: Node<'_>) -> bool {
 /// `/dev/null`, `bash` and the words after it: no command is left in the
 /// tree. The stretch runs from the assignment to the end of the statement, or
 /// of the pipeline that the statement is a stage of, where what the command
-/// prints goes into the pipe. None where no word hangs on a redirect of the
+/// prints goes into the pipe. A redirect on a later stage wraps the stages up
+/// to it, and the pipeline goes on around that: the stretch runs to the end
+/// of the outermost of these. None where no word hangs on a redirect of the
 /// statement, as in `! x=1 > /dev/null`.
 fn after_assignment(statement: Node<'_>, s: &str) -> Option<(usize, usize)> {
     let mut cursor = statement.walk();
@@ -2861,12 +2880,17 @@ fn after_assignment(statement: Node<'_>, s: &str) -> Option<(usize, usize)> {
         .children_by_field_name("redirect", &mut cursor)
         .find(|redirect| !hung(*redirect, s).is_empty())?;
     let part = trailing(statement).filter(|part| assigns(*part))?;
-    // The parent is looked up only for the few statements that reach here.
-    let end = statement
-        .parent()
-        .filter(|parent| parent.kind() == "pipeline")
-        .map_or(statement.end_byte(), |pipeline| pipeline.end_byte());
-    Some((part.start_byte(), end))
+    // The parents are looked up only for the few statements that reach here.
+    let mut whole = statement;
+    while let Some(parent) = whole.parent() {
+        let stage = parent.kind() == "pipeline";
+        let wrapped = whole.kind() == "pipeline" && parent.kind() == "redirected_statement";
+        if !stage && !wrapped {
+            break;
+        }
+        whole = parent;
+    }
+    Some((part.start_byte(), whole.end_byte()))
 }
 /// The first stage of `statement`, which reads what a pipe in front of the
 /// statement carries: the `bash` of `bash | tee log.txt`, of `bash 2>/dev/null`
@@ -5419,7 +5443,18 @@ fn worded_target(stage: Node<'_>, s: &str, deadline: Instant) -> Option<Target> 
 /// `x=$(bash) < <(…) | cat`, the `true` of `… && true`, or the first word of
 /// the next line. The arguments of the command are not asked: a shell expands
 /// them with the input around the command, before the redirect sets its own.
+///
+/// The grammar reads the `0` of `x=$(bash) 0< <(…)` as the name of a command
+/// too. That is an assignment whose redirect has a number, and it is left as
+/// it was read before: its substitutions are not asked here.
 fn assigned_target(command: Node<'_>, s: &str, deadline: Instant) -> Option<Target> {
+    let numbered = command
+        .child_by_field_name("name")
+        .and_then(|name| name.named_child(0))
+        .is_some_and(|word| descriptor(&word, s));
+    if numbered {
+        return None;
+    }
     let mut ask = |command, around| command_target_under(command, around, s, deadline, 0, &[]);
     let mut cursor = command.walk();
     command
@@ -5443,18 +5478,7 @@ fn reading_stages<'t>(pipeline: Node<'t>, s: &str, through: bool, own_last: bool
         let stops = stages.iter().position(|stage| !hands_on(*stage, s));
         stops.map_or(all, |stops| stops + 1)
     } else {
-///
-/// The grammar reads the `0` of `x=$(bash) 0< <(…)` as the name of a command
-/// too. That is an assignment whose redirect has a number, and it is left as
-/// it was read before: its substitutions are not asked here.
         1
-    let numbered = command
-        .child_by_field_name("name")
-        .and_then(|name| name.named_child(0))
-        .is_some_and(|word| descriptor(&word, s));
-    if numbered {
-        return None;
-    }
     };
     stages.truncate(reads);
     if own_last && reads == all && all > 1 {
@@ -5921,11 +5945,24 @@ impl Scan {
         depth: usize,
         own_shell: bool,
     ) {
+        self.derived_as(line, kind, text, text, depth, own_shell);
+    }
+    /// As `derived`, where the report shows `shown` for the layer and `text`
+    /// is what is read.
+    fn derived_as(
+        &mut self,
+        line: usize,
+        kind: &'static str,
+        shown: &str,
+        text: &str,
+        depth: usize,
+        own_shell: bool,
+    ) {
         let outer = std::mem::replace(&mut self.own_shell, own_shell);
         // Text read out of another text is not the upload that was asked about.
         let public_keys_only = std::mem::replace(&mut self.public_keys_only, false);
         let parent = self.report.evidence.position;
-        if let Some(layer) = self.report.preview(line, kind, text) {
+        if let Some(layer) = self.report.preview(line, kind, shown) {
             self.report.evidence.position = report::Position {
                 layer,
                 row: 1,
@@ -5960,7 +5997,7 @@ impl Scan {
     }
     fn layer(&mut self, s: &str, depth: usize, origin: Option<usize>) {
         let line = origin.unwrap_or(1);
-        if depth > 3 || (depth > 0 && s.len() > self.remaining) || Instant::now() > self.deadline {
+        if depth > 3 || (depth > 0 && s.len() > self.remaining) || Instant::now() > self.stop {
             self.unread(line);
             return;
         }
@@ -6037,7 +6074,7 @@ impl Scan {
                     Some(parsed.span(n.start_byte(), n.end_byte()));
             }
             let at = origin.unwrap_or(n.start_position().row + 1);
-            if Instant::now() > self.deadline {
+            if Instant::now() > self.stop {
                 self.unread(at);
                 break;
             }
@@ -6121,24 +6158,52 @@ impl Scan {
                 // reading. A statement inside a stretch that was read is not
                 // read again.
                 "redirected_statement" => {
-                    if let Some((start, end)) = after_assignment(n, s)
+                    // Reading a stretch apart takes time that the grammar's
+                    // reading did not: `APART_BUDGET` for all of them, and
+                    // none once `REPAIR_RESERVE` of the scan's time is all
+                    // that is left. A stretch that is not read, or not to its
+                    // end, is left as the grammar has it, with partial
+                    // coverage.
+                    let in_time = !self.apart_left.is_zero()
+                        && self
+                            .deadline
+                            .checked_sub(REPAIR_RESERVE)
+                            .is_some_and(|by| Instant::now() <= by);
+                    if in_time
+                        && n.end_byte() > apart_until
+                        && let Some((start, end)) = after_assignment(n, s)
                         && end > apart_until
                     {
                         apart_until = end;
                         let line = s.get(start..end).unwrap_or_default().trim();
                         if !line.is_empty() {
+                            let started = Instant::now();
+                            // The grammar takes several times as long over a
+                            // long pipeline that no line ending follows, so
+                            // the stretch is read with one.
+                            let read = format!("{line}\n");
                             // The stretch is a part of this layer's own text,
                             // which the grammar's reading left out. It does
                             // not draw on the bytes that are left for nested
-                            // texts: one that comes later is read as it was.
+                            // texts: a text inside it has as many as it has
+                            // with no `!`, and one that comes later is read
+                            // as it was.
                             let left = self.remaining;
-                            self.line_apart(
+                            let stop = self.stop;
+                            let budget = self.apart_left;
+                            self.stop = stop.min(started + budget);
+                            self.remaining = left.saturating_add(read.len());
+                            self.line_apart_as(
                                 at,
                                 "Command after an assignment and a redirect",
                                 line,
+                                &read,
                                 depth,
                             );
                             self.remaining = left;
+                            self.stop = stop;
+                            // A stretch inside this one drew on the same time.
+                            self.apart_left = budget.saturating_sub(started.elapsed());
                         }
                     }
                     self.report.partial(at);
@@ -6274,12 +6339,26 @@ impl Scan {
     /// not parse is another matter: it was not read, and coverage stays
     /// partial.
     fn line_apart(&mut self, at: usize, kind: &'static str, line: &str, depth: usize) {
+        self.line_apart_as(at, kind, line, line, depth);
+    }
+    /// As `line_apart`, where the report shows `shown` for the line and `line`
+    /// is what is read.
+    fn line_apart_as(
+        &mut self,
+        at: usize,
+        kind: &'static str,
+        shown: &str,
+        line: &str,
+        depth: usize,
+    ) {
         // Read apart first, to learn whether the line has a finding.
         let mut apart = Scan {
             installer: self.installer,
             report: Report::default(),
             remaining: self.remaining,
             deadline: self.deadline,
+            stop: self.stop,
+            apart_left: self.apart_left,
             commands: 0,
             shadowed: self.shadowed,
             handed_names: self.handed_names.clone(),
@@ -6300,7 +6379,7 @@ impl Scan {
             return;
         }
         let own_shell = self.own_shell;
-        self.derived(at, kind, line, depth, own_shell);
+        self.derived_as(at, kind, shown, line, depth, own_shell);
     }
 
     /// Read the words that follow a `;`, a `&` or a `|` on the line where the
