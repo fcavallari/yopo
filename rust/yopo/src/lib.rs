@@ -6350,11 +6350,14 @@ impl Scan {
                 let fed_store = self.reads_store_input(n, s, layer);
                 let decoded = |stage: Node<'_>| layer.decoded_stage == Some(stage.id());
                 // Behind `xargs`, the stage before can print what the shell
-                // takes as its code.
+                // takes as its code. The words in front of the shell are
+                // read as they are written first: taking any shell after
+                // `sudo` as the command leaves out an `xargs` that stands
+                // between the two, as in `sudo xargs sh -c`.
                 let handed = xargs
                     .then(|| stage_before(n, s, self.deadline))
                     .flatten()
-                    .zip(unwrapped_stage(n, s))
+                    .zip(staged(n, s, false).or_else(|| unwrapped_stage(n, s)))
                     .filter(|(_, stage)| {
                         stage.reads_pipe && code_target(stage, s) == Some(Target::Shell)
                     });
