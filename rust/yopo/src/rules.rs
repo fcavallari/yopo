@@ -430,18 +430,24 @@ pub(crate) fn sensitive_files(name: &str, args: &[&str], raw: &[&str]) -> Vec<Na
 /// `curl`'s short options that take no value.
 const CURL_FLAGS: &str = "012346:#aBfgGiIjJklLMnNOpqRsSvVZ";
 
+/// `wget`'s short options that take a value.
+const WGET_VALUED: &str = "aeiloABDIOPQRTUXtw";
+
+/// A cluster of short options such as `-sTfile`, from the first letter in it
+/// that takes a value: `Tfile`. The cluster is read as `getopt` reads it, so
+/// that letter ends it. `None` where the word is no cluster, or no flag stands
+/// in front of the letter.
+fn after_flags(word: &str, takes_value: impl Fn(char) -> bool) -> Option<&str> {
+    let letters = word.strip_prefix('-').filter(|l| !l.starts_with('-'))?;
+    let (at, _) = letters.char_indices().find(|&(_, c)| takes_value(c))?;
+    (at > 0).then(|| &letters[at..])
+}
+
 /// A cluster of `curl` options such as `-sTfile` as the upload option in it,
-/// with what follows attached: `-Tfile`. The cluster is read as `getopt` reads
-/// it, so a letter that takes a value ends it. Any other word is unchanged.
+/// with what follows attached: `-Tfile`. Any other word is unchanged.
 fn upload_option(word: String) -> String {
-    let Some(letters) = word.strip_prefix('-').filter(|l| !l.starts_with('-')) else {
-        return word;
-    };
-    match letters
-        .char_indices()
-        .find(|&(_, c)| !CURL_FLAGS.contains(c))
-    {
-        Some((at, 'T' | 'd' | 'F' | 'H')) if at > 0 => format!("-{}", &letters[at..]),
+    match after_flags(&word, |c| !CURL_FLAGS.contains(c)) {
+        Some(rest) if rest.starts_with(['T', 'd', 'F', 'H']) => format!("-{rest}"),
         _ => word,
     }
 }
@@ -618,7 +624,7 @@ fn wget_option(word: &str) -> Option<(char, &str)> {
     }
     let letters = word.strip_prefix('-')?;
     // The first letter that takes a value takes the rest of the word.
-    let at = letters.find(|c| "aeiloABDIOPQRTUXtw".contains(c))?;
+    let at = letters.find(|c| WGET_VALUED.contains(c))?;
     let mut rest = letters[at..].chars();
     let option = rest.next().filter(|option| matches!(option, 'e' | 'i'))?;
     Some((option, rest.as_str()))
@@ -807,6 +813,24 @@ fn worth_reading(command: &str) -> bool {
         }) && words.next().is_some()
 }
 
+/// A word of `curl` or `wget` as the option it gives: without the `--expand-`
+/// of `curl`, and without the flags in front of it in a cluster such as `-sH`
+/// or `-qU`.
+fn given_option<'a>(name: &str, word: &'a str) -> Cow<'a, str> {
+    let curl = name == "curl";
+    let word = if curl {
+        unexpanded(word)
+    } else {
+        Cow::Borrowed(word)
+    };
+    let alone = after_flags(&word, |c| match curl {
+        true => !CURL_FLAGS.contains(c),
+        false => WGET_VALUED.contains(c),
+    })
+    .map(|rest| format!("-{rest}"));
+    alone.map_or(word, Cow::Owned)
+}
+
 /// Whether `curl` or `wget` sends the word `at` of `words` to the server as
 /// it is written: the address, or the value of an option that sets a header,
 /// the user agent, the referer, the credentials or a cookie, also as a command
@@ -843,12 +867,7 @@ fn sent_word(name: &str, words: &[&str], at: usize) -> bool {
     if name == "wget" && sent_setting(words, at) {
         return true;
     }
-    // The options of `curl` are asked about as they read without `--expand-`.
-    let plain = |word| match name {
-        "curl" => unexpanded(word),
-        _ => Cow::Borrowed(word),
-    };
-    let word = plain(words[at]);
+    let word = given_option(name, words[at]);
     if word.starts_with('-') {
         // The value is attached to its option.
         return sends.iter().any(|option| {
@@ -861,7 +880,10 @@ fn sent_word(name: &str, words: &[&str], at: usize) -> bool {
             })
         });
     }
-    let Some(before) = at.checked_sub(1).map(|before| plain(words[before])) else {
+    let before = at
+        .checked_sub(1)
+        .map(|before| given_option(name, words[before]));
+    let Some(before) = before else {
         return true;
     };
     if !before.starts_with('-') || sends.contains(&&*before) || word.contains("://") {
