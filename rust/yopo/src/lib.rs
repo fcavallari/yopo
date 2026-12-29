@@ -4599,11 +4599,17 @@ fn poured<'t>(n: Node<'t>, s: &str) -> Vec<Node<'t>> {
 /// none of its input hands none on.
 fn poured_target(command: Node<'_>, s: &str, deadline: Instant) -> Option<Target> {
     // The statements around the command whose redirects are its own. One
-    // around a pipeline belongs to the last stage.
+    // around a pipeline belongs to the last stage. The grammar hangs a
+    // redirect that follows `a && b` on the two together, and a shell gives
+    // it to `b`: a list is asked for its last part only where a redirect
+    // comes next, so that a long list with none costs what it did. One that
+    // follows `! b` belongs to `b`.
+    let listed = redirect_follows(command, s);
     let mut statement = command;
     while let Some(parent) = statement.parent().filter(|parent| match parent.kind() {
-        "redirected_statement" => true,
+        "redirected_statement" | "negated_command" => true,
         "pipeline" => statement.next_named_sibling().is_none(),
+        "list" => listed && statement.next_named_sibling().is_none(),
         _ => false,
     }) {
         statement = parent;
