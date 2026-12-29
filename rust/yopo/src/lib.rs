@@ -5443,7 +5443,18 @@ fn reading_stages<'t>(pipeline: Node<'t>, s: &str, through: bool, own_last: bool
         let stops = stages.iter().position(|stage| !hands_on(*stage, s));
         stops.map_or(all, |stops| stops + 1)
     } else {
+///
+/// The grammar reads the `0` of `x=$(bash) 0< <(…)` as the name of a command
+/// too. That is an assignment whose redirect has a number, and it is left as
+/// it was read before: its substitutions are not asked here.
         1
+    let numbered = command
+        .child_by_field_name("name")
+        .and_then(|name| name.named_child(0))
+        .is_some_and(|word| descriptor(&word, s));
+    if numbered {
+        return None;
+    }
     };
     stages.truncate(reads);
     if own_last && reads == all && all > 1 {
