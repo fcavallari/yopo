@@ -2329,17 +2329,27 @@ fn hung_words<'t>(n: Node<'t>, s: &str) -> Vec<Node<'t>> {
 fn last_stage(pipeline: Node<'_>) -> Option<Node<'_>> {
     pipeline.named_child(pipeline.named_child_count().checked_sub(1)?)
 }
+/// The command that `!` stands in front of, where `stage` is a command with
+/// one, and otherwise the stage. `!` turns the status of a whole pipeline
+/// around, and the grammar reads it with the first stage alone: the pipe after
+/// that stage still carries what its command prints.
+fn positive(stage: Node<'_>) -> Node<'_> {
+    match stage.kind() {
+        "negated_command" => stage.named_child(0).unwrap_or(stage),
+        _ => stage,
+    }
+}
 /// The part of `body`, which the grammar wraps a redirect around, that the
 /// redirect belongs to, and that prints what the whole prints: of a pipeline
 /// the last stage. The grammar wraps a redirect that follows `a && b` around
 /// the two together, and a shell gives it to `b`, so of a list it is the last
-/// part.
+/// part. Of a command behind `!` it is the command.
 fn redirected_part(body: Node<'_>) -> Option<Node<'_>> {
     let mut part = body;
     while matches!(part.kind(), "pipeline" | "list") {
         part = last_stage(part)?;
     }
-    Some(part)
+    Some(positive(part))
 }
 /// The command that the redirect `n` belongs to. A redirect around a pipeline
 /// belongs to the last stage.
@@ -2465,10 +2475,12 @@ fn hung_stage_before<'t>(n: Node<'t>, s: &str, deadline: Instant) -> Option<Node
         stage = parent;
     }
 }
-/// The stage whose output the command `n` reads through a pipe.
+/// The stage whose output the command `n` reads through a pipe. Of a stage
+/// behind `!` it is the command.
 fn stage_before<'t>(n: Node<'t>, s: &str, deadline: Instant) -> Option<Node<'t>> {
     n.prev_named_sibling()
         .filter(|_| n.parent().is_some_and(|p| p.kind() == "pipeline"))
+        .map(positive)
         .or_else(|| hung_stage_before(n, s, deadline))
 }
 /// The commands of the list `list` in the order they are written, where
@@ -3256,7 +3268,10 @@ fn printing_stage_before<'t>(
         }
         stages
     });
-    stages.get(&n.id()).and_then(|at| pipeline.named_child(*at))
+    stages
+        .get(&n.id())
+        .and_then(|at| pipeline.named_child(*at))
+        .map(positive)
 }
 /// The stage that prints what the substitution `substitution` stands for:
 /// its one statement, or the last stage of its one pipeline. Several
@@ -5922,10 +5937,17 @@ impl Scan {
         // together, and hangs a here-document on them. A shell gives either
         // to `b`, so the statement around a list is asked for its last part,
         // at each list around it: the command, or the pipeline that it ends.
-        let ending = n
+        // `!` turns the status of a whole pipeline around, and the grammar
+        // reads it with the first stage alone, which is then the stage that
+        // the pipe follows.
+        let sender = n
             .parent()
-            .filter(|p| p.kind() == "pipeline" && n.next_named_sibling().is_none());
-        let mut part = ending.unwrap_or(n);
+            .filter(|p| p.kind() == "negated_command")
+            .unwrap_or(n);
+        let ending = sender
+            .parent()
+            .filter(|p| p.kind() == "pipeline" && sender.next_named_sibling().is_none());
+        let mut part = ending.unwrap_or(sender);
         let mut around = part.parent();
         while let Some(list) = around.filter(|list| {
             list.kind() == "list" && last_stage(*list).is_some_and(|last| last.id() == part.id())
@@ -5933,7 +5955,7 @@ impl Scan {
             (part, around) = (list, list.parent());
         }
         let redirected = around.filter(|p| piped(*p) && rules::keeps_output(*p, s, self.deadline));
-        let stage = redirected.unwrap_or(n);
+        let stage = redirected.unwrap_or(sender);
         let next = stage.next_named_sibling().filter(|_| piped(stage));
         // A pipe that follows the start of a here-document hangs on that
         // here-document, with the stage after it.
