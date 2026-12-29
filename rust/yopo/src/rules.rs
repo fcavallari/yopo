@@ -279,6 +279,71 @@ pub(crate) fn takes_identity(name: &str, option: &str) -> bool {
     }
 }
 
+/// Whether the option of `scp` or `rsync` takes the next word as its value,
+/// where that value can be taken for a file to copy: the key or the remote
+/// shell, an option of `ssh`, or a pattern or a path of `rsync`.
+fn takes_path_or_pattern(name: &str, option: &str) -> bool {
+    // The letters before the one that takes a value, where it ends the word.
+    let ends = |takes_value: &str| {
+        option.strip_prefix('-').and_then(|letters| {
+            let at = letters.find(|c| takes_value.contains(c))?;
+            (at + 1 == letters.len()).then_some(&letters[..at])
+        })
+    };
+    takes_identity(name, option)
+        || match name {
+            "scp" => ends("cDFiJloPSX")
+                .is_some_and(|flags| flags.chars().all(|c| "346ABCOpqRrsTv".contains(c))),
+            "rsync" => {
+                matches!(
+                    option,
+                    "--exclude"
+                        | "--include"
+                        | "--filter"
+                        | "--exclude-from"
+                        | "--include-from"
+                        | "--files-from"
+                        | "--password-file"
+                        | "--log-file"
+                        | "--backup-dir"
+                        | "--compare-dest"
+                        | "--copy-dest"
+                        | "--link-dest"
+                        | "--partial-dir"
+                        | "--temp-dir"
+                        | "--rsync-path"
+                        | "--suffix"
+                ) || (!option.starts_with("--") && ends("BefMT@").is_some())
+            }
+            _ => false,
+        }
+}
+
+/// Whether `scp` or `rsync` copies a file or a folder of a store from this
+/// machine to another host. The last operand is where the copy goes.
+fn copies_a_store(name: &str, words: &[String]) -> bool {
+    let mut operands = Vec::new();
+    let (mut options, mut value) = (true, false);
+    for word in words.iter().map(String::as_str) {
+        if std::mem::take(&mut value) {
+        } else if options && word == "--" {
+            options = false;
+        } else if options && word.starts_with('-') {
+            value = takes_path_or_pattern(name, word);
+        } else if !word.bytes().all(|byte| byte.is_ascii_digit()) {
+            // A number is the value of another option.
+            operands.push(word);
+        }
+    }
+    operands.split_last().is_some_and(|(destination, sources)| {
+        remote_place(destination)
+            && sources.iter().any(|file| {
+                !remote_place(file)
+                    && (store_file(file) || store_folder(file.trim_end_matches("/.")))
+            })
+    })
+}
+
 /// Whether `scp` and `rsync` read the operand as a place on another host: a
 /// colon stands before any slash, with a name in front of it, as in `host:`,
 /// `user@host:/tmp/` and `rsync://host/module/`.
@@ -1961,14 +2026,14 @@ impl Scan {
         }
     }
 
-    /// Report `scp` or `rsync` behind `xargs` that copies the files of a store
-    /// to another host: the placeholder stands for a file to copy, the last
-    /// operand is a place on another host, and the stage before names a
-    /// store, as in `find ~/.ssh -type f | xargs -I{} scp {} host:`. Without
-    /// a placeholder `xargs` appends the names after the place to copy to.
-    /// The operands are read as they are for a file that is written out: a
-    /// word that is no option and not the value of the option that names the
-    /// key or the remote shell.
+    /// Report `scp` or `rsync` that copies the files of a store to another
+    /// host: a store that is written out, as in `scp ~/.ssh/id_rsa host:`, or
+    /// behind `xargs` one that the stage before names, where the placeholder
+    /// stands for a file to copy and the last operand is a place on another
+    /// host, as in `find ~/.ssh -type f | xargs -I{} scp {} host:`. Without a
+    /// placeholder `xargs` appends the names after the place to copy to.
+    /// Behind `xargs` an operand is a word that is no option and not the value
+    /// of the option that names the key or the remote shell.
     pub(super) fn copies_named(
         &mut self,
         n: Node<'_>,
@@ -1981,13 +2046,18 @@ impl Scan {
         if !matches!(name, "scp" | "rsync") {
             return;
         }
+        let words: Vec<_> = raw.iter().map(|word| path_text(word)).collect();
+        // A store that is written out needs no name from `xargs`.
+        if copies_a_store(name, &words) {
+            self.upload_sensitive(line);
+            return;
+        }
         let Some(stage) = unwrapped_stage(n, s).filter(|stage| stage.reads_pipe) else {
             return;
         };
         let Some(placeholder) = &stage.placeholder else {
             return;
         };
-        let words: Vec<_> = raw.iter().map(|word| path_text(word)).collect();
         let mut operands = (0..words.len())
             .filter(|&at| {
                 !words[at].starts_with('-') && !(at > 0 && takes_identity(name, &words[at - 1]))

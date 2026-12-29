@@ -66,6 +66,8 @@ fn language(input: &str) -> Option<Language> {
                     | "launchctl"
                     | "cp"
                     | "mv"
+                    | "scp"
+                    | "rsync"
                     | "install"
                     | "chmod"
                     | "pbpaste"
