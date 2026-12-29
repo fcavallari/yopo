@@ -919,12 +919,17 @@ fn named_file<'a>(option: &str, value: &'a str) -> Option<&'a str> {
 }
 
 /// The files that the value of an upload option names: the one that
-/// `named_file` reads, and for a form field those of the list that it takes
-/// and those that hold its headers. The first comes first and stays, so the
-/// others can only add to a reading.
+/// `named_file` reads, and for a form field that one without its quotes,
+/// those of the list that it takes and those that hold its headers. The first
+/// comes first and stays, so the others can only add to a reading.
 fn named_files<'a>(option: &str, value: &'a str) -> Vec<&'a str> {
     let mut files: Vec<_> = named_file(option, value).into_iter().collect();
     if is_form(option) {
+        files.extend(
+            files
+                .first()
+                .and_then(|file| file.strip_prefix('"')?.strip_suffix('"')),
+        );
         files.extend(listed_files(value));
         files.extend(header_files(value));
     }
