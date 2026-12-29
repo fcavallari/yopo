@@ -94,7 +94,9 @@ fn compared(text: &str, any_case: bool) -> Cow<'_, str> {
     if !any_case {
         Cow::Borrowed(text)
     } else if text.is_ascii() {
-        Cow::Owned(text.to_ascii_lowercase())
+        // Not `to_ascii_lowercase`, which is inlined and so slow without
+        // optimization, on every name of a long list.
+        Cow::Owned(text.to_lowercase())
     } else {
         // Down first, as `ẞ` has no other upper case, and up and down again
         // for the letters that have no other lower case.
