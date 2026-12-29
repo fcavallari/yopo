@@ -719,6 +719,10 @@ fn wrapper_operands(name: &str) -> usize {
 /// (`sudo -u root`), none when the word is the command to run. The tables hold
 /// what the manual pages on macOS document.
 fn wrapper_setting(wrapper: &str, word: &str) -> usize {
+    // A wrapper is handed its words without their quotes, as in `sudo '-E'`
+    // and `env "PATH=$HOME/bin"`. A first word is the name of what runs.
+    let unquoted = (!wrapper.is_empty()).then(|| rules::path_text(word));
+    let word = unquoted.as_deref().unwrap_or(word);
     // The options of `arch` are whole words, and an architecture is one too.
     if wrapper == "arch" {
         return match word {
@@ -828,8 +832,10 @@ fn wrapper_setting(wrapper: &str, word: &str) -> usize {
     } else {
         false
     };
+    // `env` takes any word with a `=` as a setting; the others want a name.
     let assignment = word.split_once('=').is_some_and(|(name, _)| {
-        !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        wrapper == "env"
+            || !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
     });
     match () {
         _ if unknown && !wrapper.is_empty() => usize::MAX,
@@ -3214,11 +3220,6 @@ impl Scan {
             if operands > 0 {
                 operands -= 1;
                 continue;
-            }
-            // `env` and `sudo` take a quoted `"NAME=value"` as a setting too,
-            // though it reads as a name here.
-            if matches!(basename(&resolved), "env" | "sudo") {
-                self.rsync_shell(line, word, depth);
             }
             let Some(v) = command_name(word) else {
                 self.report.partial(line);

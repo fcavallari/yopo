@@ -168,6 +168,11 @@ fn wrapping_a_high_risk_command_keeps_it_high_risk() {
             "command -p",
             "exec -a x",
             "sudo env X=1",
+            // A wrapper is handed its words without their quotes.
+            "env \"X=1\"",
+            "env \"PATH=$HOME/bin:$PATH\"",
+            "env a.b=1",
+            "sudo '-E'",
             // Wrappers that set how the command runs.
             "timeout 5",
             "timeout 1.5m",
