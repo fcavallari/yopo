@@ -1889,6 +1889,25 @@ fn parse(s: &str, deadline: Instant) -> Option<Parsed> {
     }
     // Where the grammar joined lines, as places in the text as given.
     let mut breaks = Vec::new();
+    // The same text with a space for each `!` that only a tree with the lines
+    // parted shows, and how many passes found one. Where the grammar joins a
+    // line that starts with `!` to the line before, the `!` is a word of that
+    // line's command, and the form behind it is words too: `x=1 < /dev/null`
+    // and then `! { … }`. The pass over the first tree, above, has no `!` to
+    // find there. With a `;` between the lines the `!` stands in front of a
+    // form that the grammar does not parse behind one, and is taken as a
+    // space, as it is in a text that the grammar parted itself.
+    let mut unmarked = None::<String>;
+    let mut negation_passes = 0;
+    let negations = s.contains("! ") || s.contains("!\t");
+    // Each of these passes parses the whole text once more, which takes time
+    // that the walk of the layer then lacks. So together they parse no more
+    // than `REPAIR_BUDGET` bytes, which is one pass over a long text and
+    // `NEGATION_REPAIRS` of them over a short one, and none starts or ends
+    // after `REPAIR_RESERVE` of the scan's time is all that is left. A `!`
+    // that they leave is read as the grammar reads it.
+    let until = deadline.checked_sub(REPAIR_RESERVE);
+    let mut budget = REPAIR_BUDGET;
     for pass in 0..=LINE_REPAIRS {
         let text = parsed.text.as_deref().unwrap_or(s);
         // Past the deadline, the walk of the layer records partial coverage.
@@ -1909,10 +1928,64 @@ fn parse(s: &str, deadline: Instant) -> Option<Parsed> {
         if pass == LINE_REPAIRS || breaks.len() == known {
             break;
         }
-        let (repaired, inserted) = with_added(s, &spaces, &breaks);
+        let (repaired, inserted) = with_added(unmarked.as_deref().unwrap_or(s), &spaces, &breaks);
         parsed.inserted = inserted;
         parsed.tree = tree_until(&repaired, deadline)?;
         parsed.text = Some(repaired);
+        // A form inside another one shows only once the outer one is parsed,
+        // so this many are followed in all, as they are above. A pass that is
+        // not parsed in time changes nothing.
+        while let Some(until) = until
+            && negations
+            && negation_passes < NEGATION_REPAIRS
+            && Instant::now() <= until
+        {
+            let text = parsed.text.as_deref().unwrap_or(s);
+            if budget < text.len() {
+                break;
+            }
+            let found = unparsed_negations(parsed.tree.root_node(), text, until);
+            let base = unmarked.as_deref().unwrap_or(s);
+            let mut bytes = base.as_bytes().to_vec();
+            // Each as a place in the text that the `;` were added to.
+            let mut places: Vec<_> = found
+                .into_iter()
+                .map(|at| parsed.place(at))
+                .filter(|&at| bytes.get(at) == Some(&b'!'))
+                .collect();
+            if places.is_empty() {
+                break;
+            }
+            negation_passes += 1;
+            budget -= text.len();
+            places.sort_unstable();
+            places.dedup();
+            // The line of each, counted in one pass over the text.
+            let (mut row, mut counted) = (1, 0);
+            let mut rows = Vec::with_capacity(places.len());
+            for &at in &places {
+                row += bytes[counted..at].iter().filter(|b| **b == b'\n').count();
+                counted = at;
+                rows.push(row);
+                bytes[at] = b' ';
+            }
+            let Ok(next) = String::from_utf8(bytes) else {
+                break;
+            };
+            let (repaired, inserted) = with_added(&next, &spaces, &breaks);
+            let Some(tree) = tree_until(&repaired, until) else {
+                break;
+            };
+            parsed.tree = tree;
+            parsed.inserted = inserted;
+            parsed.text = Some(repaired);
+            parsed.unnegated.extend(rows);
+            unmarked = Some(next);
+        }
+    }
+    if negation_passes > 0 {
+        parsed.unnegated.sort_unstable();
+        parsed.unnegated.dedup();
     }
     Some(parsed)
 }
