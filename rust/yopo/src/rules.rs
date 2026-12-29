@@ -446,6 +446,16 @@ fn upload_option(word: String) -> String {
     }
 }
 
+/// A `curl` option written with `--expand-` in front sends what the plain one
+/// does, with variables put in: the word without it. `--expand-variable` sends
+/// nothing itself.
+fn unexpanded(word: &str) -> Cow<'_, str> {
+    match word.strip_prefix("--expand-") {
+        Some(option) if option != "variable" => Cow::Owned(format!("--{option}")),
+        _ => Cow::Borrowed(word),
+    }
+}
+
 /// The words of a `curl` or `wget` command, in their places, with each word
 /// that sends data spelled as an option that `upload_argument` knows: a
 /// `curl` option taken out of its cluster, and another option or setting that
@@ -460,12 +470,7 @@ fn upload_words(name: &str, words: &[&str]) -> (Vec<String>, HashSet<usize>) {
             let sent = sent_variables(words);
             for (at, word) in words.iter().enumerate() {
                 let next = words.get(at + 1).copied().unwrap_or_default();
-                // An option written with `--expand-` in front sends what the
-                // plain one does, with variables put in.
-                let word = upload_option(match word.strip_prefix("--expand-") {
-                    Some(option) if option != "variable" => format!("--{option}"),
-                    _ => (*word).to_owned(),
-                });
+                let word = upload_option(unexpanded(word).into_owned());
                 spelled[at] = if sent.contains(&(at + 1)) {
                     // `--variable` takes `name@file` and `name=text` as
                     // `--data-urlencode` does.
@@ -619,16 +624,51 @@ fn wget_option(word: &str) -> Option<(char, &str)> {
     Some((option, rest.as_str()))
 }
 
-/// The upload option that a command of `.wgetrc` stands for, and whether the
-/// file it names is a list of addresses. The name of a command ignores case,
-/// `_` and `-`.
-fn wgetrc_upload(command: &str) -> Option<(String, bool)> {
-    let (name, value) = command.split_once('=')?;
-    let name: String = name
-        .chars()
+/// The name of a command of `.wgetrc` as `wget` reads it: case, `_` and `-`
+/// are ignored.
+fn wgetrc_name(name: &str) -> String {
+    name.chars()
         .filter(|c| !matches!(c, '_' | '-') && !c.is_whitespace())
         .map(|c| c.to_ascii_lowercase())
-        .collect();
+        .collect()
+}
+
+/// Whether the word `at` of a `wget` command is a command of `.wgetrc`, given
+/// by `-e`, whose value `wget` sends: a header, the user agent, the referer or
+/// the credentials.
+fn sent_setting(words: &[&str], at: usize) -> bool {
+    let command = match wget_option(words[at]) {
+        Some(('e', command)) => command,
+        _ => {
+            let before = at
+                .checked_sub(1)
+                .and_then(|before| wget_option(words[before]));
+            if before != Some(('e', "")) {
+                return false;
+            }
+            words[at]
+        }
+    };
+    command.split_once('=').is_some_and(|(name, _)| {
+        matches!(
+            wgetrc_name(name).as_str(),
+            "header"
+                | "useragent"
+                | "referer"
+                | "user"
+                | "password"
+                | "httpuser"
+                | "httppassword"
+                | "httppasswd"
+        )
+    })
+}
+
+/// The upload option that a command of `.wgetrc` stands for, and whether the
+/// file it names is a list of addresses.
+fn wgetrc_upload(command: &str) -> Option<(String, bool)> {
+    let (name, value) = command.split_once('=')?;
+    let name = wgetrc_name(name);
     let option = match name.as_str() {
         "postfile" | "input" => "--post-file",
         "bodyfile" => "--body-file",
@@ -769,9 +809,9 @@ fn worth_reading(command: &str) -> bool {
 
 /// Whether `curl` or `wget` sends the word `at` of `words` to the server as
 /// it is written: the address, or the value of an option that sets a header,
-/// the user agent, the referer, the credentials or a cookie. A word that
-/// follows any other option that may take a value counts only where it is
-/// written with a scheme.
+/// the user agent, the referer, the credentials or a cookie, also as a command
+/// that `wget -e` runs. A word that follows any other option that may take a
+/// value counts only where it is written with a scheme.
 fn sent_word(name: &str, words: &[&str], at: usize) -> bool {
     let sends: &[&str] = if name == "curl" {
         &[
@@ -800,7 +840,15 @@ fn sent_word(name: &str, words: &[&str], at: usize) -> bool {
             "--http-password",
         ]
     };
-    let word = words[at];
+    if name == "wget" && sent_setting(words, at) {
+        return true;
+    }
+    // The options of `curl` are asked about as they read without `--expand-`.
+    let plain = |word| match name {
+        "curl" => unexpanded(word),
+        _ => Cow::Borrowed(word),
+    };
+    let word = plain(words[at]);
     if word.starts_with('-') {
         // The value is attached to its option.
         return sends.iter().any(|option| {
@@ -813,10 +861,10 @@ fn sent_word(name: &str, words: &[&str], at: usize) -> bool {
             })
         });
     }
-    let Some(before) = at.checked_sub(1).map(|before| words[before]) else {
+    let Some(before) = at.checked_sub(1).map(|before| plain(words[before])) else {
         return true;
     };
-    if !before.starts_with('-') || sends.contains(&before) || word.contains("://") {
+    if !before.starts_with('-') || sends.contains(&&*before) || word.contains("://") {
         return true;
     }
     // After a cluster of `curl` options that take no value.
