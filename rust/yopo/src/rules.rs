@@ -992,28 +992,31 @@ fn closing_quote(text: &str) -> Option<usize> {
 }
 
 /// The most names that are made of the globs of files to upload, over one
-/// text.
+/// text, beside those of the small ones.
 pub(crate) const GLOBBED_NAMES: usize = 10_000;
 
-/// No system opens a longer path.
+/// A glob that makes no more names than this is made however many were made
+/// before it, so that large ones in front of it do not hide it.
+const SMALL_GLOB: usize = 16;
+
+/// No system opens a longer path, or a file with a longer name.
 const PATH_LIMIT: usize = 4096;
+const NAME_LIMIT: usize = 255;
 
 /// What a set in braces or a range in brackets at the start of `text` stands
 /// for, and the length of what is written for it.
-fn glob(text: &str) -> Option<(Glob<'_>, usize)> {
-    let close = match text.chars().next()? {
-        '{' => '}',
-        '[' => ']',
-        _ => return None,
-    };
-    let end = text.find(close)?;
-    let inner = &text[1..end];
-    if close == '}' {
-        // `curl` refuses an empty set and one inside another, and `{}` is what
-        // `xargs` replaces.
-        return (!inner.is_empty() && !inner.contains(['{', '[']))
-            .then(|| (Glob::Set(inner), end + 1));
+fn glob(text: &str) -> Option<(Glob, usize)> {
+    if text.starts_with('{') {
+        return set_items(text);
     }
+    let inner = text.strip_prefix('[')?;
+    // The search ends at what no range holds, the next `[` among it, so that
+    // many brackets that nothing closes are each read once.
+    let end = inner.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | ':')))?;
+    if !inner[end..].starts_with(']') {
+        return None;
+    }
+    let inner = &inner[..end];
     let (ends, step) = match inner.split_once(':') {
         Some((ends, step)) => (ends, step.parse().ok().filter(|&step| step > 0)?),
         None => (inner, 1u64),
@@ -1030,8 +1033,12 @@ fn glob(text: &str) -> Option<(Glob<'_>, usize)> {
     let (first, last, width) = match (letter(from), letter(to)) {
         (Some(first), Some(last)) => (first, last, None),
         _ => {
-            // A number that is written with a zero keeps its width.
+            // A number that is written with a zero keeps its width. One
+            // that is padded further than a name can be long names no file.
             let width = if from.starts_with('0') { from.len() } else { 0 };
+            if width > NAME_LIMIT {
+                return None;
+            }
             (number(from)?, number(to)?, Some(width))
         }
     };
@@ -1042,13 +1049,37 @@ fn glob(text: &str) -> Option<(Glob<'_>, usize)> {
             step,
             width,
         },
-        end + 1,
+        end + 2,
     ))
 }
 
-enum Glob<'a> {
-    /// The items between braces, with the `,` between them.
-    Set(&'a str),
+/// The items of the set in braces that starts `text`, and the length of what
+/// is written for it. Inside it a `\` leaves the character behind it as it is.
+/// `curl` refuses a set inside another and an empty one, and `{}` is what
+/// `xargs` replaces.
+fn set_items(text: &str) -> Option<(Glob, usize)> {
+    let mut items = vec![String::new()];
+    let mut chars = text.char_indices().skip(1);
+    while let Some((at, c)) = chars.next() {
+        match c {
+            ',' => items.push(String::new()),
+            '{' | '[' => return None,
+            '}' => {
+                let holds = items.len() > 1 || !items[0].is_empty();
+                return holds.then_some((Glob::Set(items), at + 1));
+            }
+            _ => {
+                let c = if c == '\\' { chars.next()?.1 } else { c };
+                items.last_mut()?.push(c);
+            }
+        }
+    }
+    None
+}
+
+enum Glob {
+    /// The items between braces.
+    Set(Vec<String>),
     /// The numbers or, where there is no width, the letters of a range.
     Range {
         first: u64,
@@ -1058,10 +1089,10 @@ enum Glob<'a> {
     },
 }
 
-impl Glob<'_> {
+impl Glob {
     fn count(&self) -> usize {
         match self {
-            Glob::Set(items) => items.split(',').count(),
+            Glob::Set(items) => items.len(),
             Glob::Range {
                 first, last, step, ..
             } => usize::try_from((last - first) / step)
@@ -1069,16 +1100,17 @@ impl Glob<'_> {
         }
     }
 
-    /// Ask it only of a glob whose count is within the budget.
-    fn choices(&self) -> Vec<String> {
-        match *self {
-            Glob::Set(items) => items.split(',').map(str::to_owned).collect(),
+    /// Ask it only of a glob whose count is within the limits.
+    fn choices(self) -> Vec<String> {
+        let count = self.count() as u64;
+        match self {
+            Glob::Set(items) => items,
             Glob::Range {
                 first,
                 last,
                 step,
                 width,
-            } => (0..self.count() as u64)
+            } => (0..count)
                 .map(|at| first + at * step)
                 .filter(|&value| value <= last)
                 .map(|value| match width {
@@ -1092,10 +1124,10 @@ impl Glob<'_> {
 
 /// The names that `curl -T` makes of one that holds sets or ranges, as
 /// `{a,b}` and `report[1-3].pdf` do: none where the option is another or the
-/// name holds neither. `None` where they are more than `left`, which is what
-/// remains for the whole text. A `\` keeps a brace or a bracket as written,
-/// and `${…}` is a variable of the shell. `-g`, which turns this off, is not
-/// asked.
+/// name holds neither. `None` where they are more than `SMALL_GLOB` and more
+/// than `left`, which is what remains for the whole text. Outside braces a `\`
+/// keeps a brace or a bracket as written, and `${…}` is a variable of the
+/// shell. `-g`, which turns this off, is not asked.
 fn globbed_names(option: &str, value: &str, left: &mut usize) -> Option<Vec<String>> {
     if !(option.starts_with("-T") || option.starts_with("--upload-file"))
         || !value.contains(['{', '['])
@@ -1126,21 +1158,29 @@ fn globbed_names(option: &str, value: &str, left: &mut usize) -> Option<Vec<Stri
             literal.push_str(&rest[..end]);
             rest = &rest[end..];
         } else if let Some((glob, length)) = glob(rest) {
-            count = count
-                .checked_mul(glob.count())
-                .filter(|&count| count <= *left)?;
-            append(&mut names, &literal);
-            literal.clear();
-            let choices = glob.choices();
-            names = names
-                .iter()
-                .flat_map(|name| {
-                    choices
-                        .iter()
-                        .filter(|choice| name.len() + choice.len() <= PATH_LIMIT)
-                        .map(move |choice| format!("{name}{choice}"))
-                })
-                .collect();
+            let many = glob.count();
+            if many == 1 {
+                // One choice is as good as written, and the names are not
+                // gone through for it.
+                literal.extend(glob.choices());
+            } else {
+                count = count
+                    .checked_mul(many)
+                    .filter(|&count| count <= SMALL_GLOB || count <= *left)?;
+                *left = left.saturating_sub(count);
+                append(&mut names, &literal);
+                literal.clear();
+                let choices = glob.choices();
+                names = names
+                    .iter()
+                    .flat_map(|name| {
+                        choices
+                            .iter()
+                            .filter(|choice| name.len() + choice.len() <= PATH_LIMIT)
+                            .map(move |choice| format!("{name}{choice}"))
+                    })
+                    .collect();
+            }
             rest = &rest[length..];
         } else {
             literal.push(c);
@@ -1148,7 +1188,6 @@ fn globbed_names(option: &str, value: &str, left: &mut usize) -> Option<Vec<Stri
         }
     }
     append(&mut names, &literal);
-    *left -= count;
     Some(names)
 }
 
