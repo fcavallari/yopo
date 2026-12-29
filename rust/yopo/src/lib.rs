@@ -2436,15 +2436,14 @@ fn redirect_follows(n: Node<'_>, s: &str) -> bool {
 /// hands its words to the last part.
 fn hung_words<'t>(n: Node<'t>, s: &str) -> Vec<Node<'t>> {
     let mut words = Vec::new();
-    // Finding a node's parent or sibling walks the stages before it. That is
-    // slow when done for every stage of a long pipeline, so the text is asked
-    // first.
-    if piped_on(n, s) {
+    // Finding a node's parent or sibling walks the tree from its root: the
+    // stages before it in a long pipeline, and each statement around it in a
+    // long chain of `&&`. That is slow when done for every command, so the
+    // text is asked first. A word hangs on a redirect that follows the
+    // command, so with none there no statement around it is looked up.
+    if piped_on(n, s) || !redirect_follows(n, s) {
         return words;
     }
-    // A list is asked for its last part only where a redirect comes next, so
-    // that a long list with none costs what it did.
-    let listed = redirect_follows(n, s);
     let mut stage = n;
     while let Some(parent) = stage.parent() {
         match parent.kind() {
@@ -2454,8 +2453,7 @@ fn hung_words<'t>(n: Node<'t>, s: &str) -> Vec<Node<'t>> {
                     words.extend(hung(redirect, s));
                 }
             }
-            "pipeline" if stage.next_named_sibling().is_none() => (),
-            "list" if listed && stage.next_named_sibling().is_none() => (),
+            "pipeline" | "list" if stage.next_named_sibling().is_none() => (),
             "negated_command" => (),
             _ => break,
         }
@@ -4269,7 +4267,12 @@ fn own_copies<'a>(command: Node<'_>, s: &'a str) -> Vec<&'a str> {
         .children_by_field_name("redirect", &mut cursor)
         .filter_map(|redirect| copied(redirect, s))
         .collect();
-    // One written after it hangs on a statement around the command.
+    // One written after it hangs on a statement around the command. Finding
+    // a node's parent walks the tree from its root, which is slow when done
+    // for every command of a long chain of `&&`, so the text is asked first.
+    if !redirect_follows(command, s) {
+        return found;
+    }
     let mut stage = command;
     while let Some(parent) = stage.parent() {
         match parent.kind() {
