@@ -1503,14 +1503,24 @@ fn listed_stage<'t>(stage: Node<'t>, s: &str) -> Option<(Node<'t>, Option<Node<'
     unwrapped_stage(command, s).map(|stage| (command, inner, stage))
 }
 
-/// Whether the options of `grep` ask for a count, as `getopt` reads them: a
-/// cluster ends at the first letter that takes a value, which is the rest of
-/// the word or the word after it. The options end at `--` or at the first
-/// word that is none, which is the pattern. A word that is not read, such
-/// as a long option that may take the next word, ends them too.
-fn grep_counts<'a>(mut words: impl Iterator<Item = &'a str>) -> bool {
+/// Whether the options of `grep` ask for a count.
+fn grep_counts<'a>(words: impl Iterator<Item = &'a str>) -> bool {
+    grep_asks(words, &['c'], &["--count"])
+}
+
+/// Whether the options of `grep` include one of the letters `asked` or of the
+/// long options `long`, as `getopt` reads them: a cluster ends at the first
+/// letter that takes a value, which is the rest of the word or the word after
+/// it. The options end at `--` or at the first word that is none, which is the
+/// pattern. A word that is not read, such as a long option that may take the
+/// next word, ends them too.
+fn grep_asks<'a>(
+    mut words: impl Iterator<Item = &'a str>,
+    asked: &[char],
+    long_asked: &[&str],
+) -> bool {
     while let Some(word) = words.next() {
-        if word == "--count" {
+        if long_asked.contains(&word) {
             return true;
         }
         if let Some(long) = word.strip_prefix("--") {
@@ -1530,7 +1540,7 @@ fn grep_counts<'a>(mut words: impl Iterator<Item = &'a str>) -> bool {
         };
         for (at, letter) in letters.char_indices() {
             match letter {
-                'c' => return true,
+                _ if asked.contains(&letter) => return true,
                 'e' | 'f' | 'm' | 'A' | 'B' | 'C' | 'd' | 'D' => {
                     if at + 1 == letters.len() {
                         words.next();
@@ -1545,7 +1555,110 @@ fn grep_counts<'a>(mut words: impl Iterator<Item = &'a str>) -> bool {
     false
 }
 
-/// Whether a stage prints what it reads, as it is or in another form: it
+/// Whether a stage prints what it is fed. Behind `xargs` a command is given
+/// that as words, and is fed none of it.
+fn relays(stage: &Stage<'_>, s: &str) -> bool {
+    !stage.reads_pipe && prints_content(stage, s)
+}
+
+/// Whether `xargs` hands the command of `stage` names of files that it prints
+/// what they hold: appended behind its words, or where its placeholder stands
+/// for a file that is read. A file behind `-o` is written, what stands where
+/// `grep` takes the pattern is searched for, and `grep` that lists or is
+/// quiet prints names or nothing.
+fn prints_handed(stage: &Stage<'_>, s: &str) -> bool {
+    if !stage.reads_pipe || matches!(stage.name.as_str(), "tee" | "tr") || !prints_content(stage, s)
+    {
+        return false;
+    }
+    let searches = matches!(stage.name.as_str(), "grep" | "egrep" | "fgrep");
+    let listed = [
+        "--files-with-matches",
+        "--files-without-match",
+        "--quiet",
+        "--silent",
+    ];
+    let options = stage.words.iter().map(|word| &s[word.byte_range()]);
+    if searches && grep_asks(options, &['l', 'L', 'q'], &listed) {
+        return false;
+    }
+    let Some(placeholder) = &stage.placeholder else {
+        return true;
+    };
+    let (mut before, mut pattern) = ("", searches);
+    stage.words.iter().any(|word| {
+        let written = &s[word.byte_range()];
+        let text = literal(written).unwrap_or(written);
+        let option = text.starts_with('-');
+        let sought = searches && (matches!(before, "-e" | "--regexp") || pattern && !option);
+        let output = matches!(before, "-o" | "--output" | "-out");
+        pattern &= option;
+        before = text;
+        let held = if placeholder.whole {
+            text == placeholder.text
+        } else {
+            text.contains(&placeholder.text)
+        };
+        held && !sought && !output
+    })
+}
+
+/// Whether the names of a store reach the command of the last of the stages
+/// `stages`. A redirect wraps the stages in front of it in the grammar, so
+/// the stages before that command can lie inside that last stage.
+fn names_reach(stages: &[Node<'_>], s: &str) -> bool {
+    let Some((&last, before)) = stages.split_last() else {
+        return false;
+    };
+    match wrapped_stages(last, s) {
+        Some(inner) => {
+            let inner = pipeline_stages(inner);
+            inner
+                .split_last()
+                .is_some_and(|(_, before)| names_before(before, s, 0))
+        }
+        None => names_before(before, s, 0),
+    }
+}
+
+/// Whether the last of the stages `stages` prints the names of a store, or
+/// passes on the lines of one before it that does. The pipelines that
+/// redirects wrap are followed `depth` deep.
+fn names_before(stages: &[Node<'_>], s: &str, depth: usize) -> bool {
+    /// The walk over a layer reads no node more than 96 levels deep, and
+    /// each of these pipelines lies two levels below the one around it.
+    const WRAPPED: usize = 48;
+    for &stage in stages.iter().rev() {
+        let Some(command) = stage_command(stage, s) else {
+            return false;
+        };
+        if names_store(&command.name, &command.words, s) {
+            return true;
+        }
+        if !passes_lines(&command, s) {
+            return false;
+        }
+        // The stages that feed this one are inside it, and it is the first of
+        // its own pipeline.
+        if let Some(inner) = wrapped_stages(stage, s) {
+            let inner = pipeline_stages(inner);
+            return depth < WRAPPED
+                && inner
+                    .split_last()
+                    .is_some_and(|(_, before)| names_before(before, s, depth + 1));
+        }
+    }
+    false
+}
+
+/// The stages of the pipeline `pipeline`.
+fn pipeline_stages(pipeline: Node<'_>) -> Vec<Node<'_>> {
+    super::children(pipeline)
+        .filter(|stage| stage.kind() != "comment")
+        .collect()
+}
+
+/// Whether a command prints what it reads, as it is or in another form: it
 /// passes it on, puts it in order, takes a part of it, encodes it or
 /// compresses it. What a store holds is then still what leaves it, as in `cat
 /// ~/.ssh/id_rsa | base64 | curl -d @- …`. Which options it is given is not
@@ -1553,7 +1666,7 @@ fn grep_counts<'a>(mut words: impl Iterator<Item = &'a str>) -> bool {
 /// two exceptions: `openssl` that makes a digest and `grep` that counts print
 /// something else. The digest is the subcommand, which is the first word,
 /// and the count is an option that is written before the pattern.
-fn relays(stage: &Stage<'_>, s: &str) -> bool {
+fn prints_content(stage: &Stage<'_>, s: &str) -> bool {
     let mut words = stage.words.iter().map(|word| &s[word.byte_range()]);
     let other = match stage.name.as_str() {
         "openssl" => words.next().is_some_and(|word| {
@@ -1565,8 +1678,7 @@ fn relays(stage: &Stage<'_>, s: &str) -> bool {
         "grep" | "egrep" | "fgrep" => grep_counts(words),
         _ => false,
     };
-    !stage.reads_pipe
-        && !other
+    !other
         && matches!(
             stage.name.as_str(),
             "cat"
@@ -1654,7 +1766,8 @@ fn command_reads_store(command: Node<'_>, stage: &Stage<'_>, s: &str, deadline: 
                 }) && run.iter().any(|word| text(word) == "{}")
             });
     }
-    if !relays(stage, s) {
+    // Behind `xargs` too, a command reads the files that its words name.
+    if !prints_content(stage, s) {
         return false;
     }
     // The words of an encoder, a compressor, `head`, `sort` and the like are
@@ -1672,10 +1785,12 @@ fn command_reads_store(command: Node<'_>, stage: &Stage<'_>, s: &str, deadline: 
     if !matches!(stage.name.as_str(), "tee" | "tr") && stage.words.iter().any(reads_word) {
         return true;
     }
-    // A redirect names a file, however the name is written.
-    super::input_files(command, s)
-        .iter()
-        .any(|file| store_file(&path_text(&s[file.byte_range()])))
+    // A redirect names a file, however the name is written. What is redirected
+    // to `xargs` holds the names it hands over, and none of it is printed.
+    !stage.reads_pipe
+        && super::input_files(command, s)
+            .iter()
+            .any(|file| store_file(&path_text(&s[file.byte_range()])))
 }
 
 /// The statements of the command substitutions among the parts of `word`,
@@ -1780,14 +1895,18 @@ fn any_prints_store(mut nodes: Vec<Node<'_>>, s: &str, deadline: Instant) -> boo
             // The last stage prints what the pipeline prints, and so does
             // the stage before one that prints what it reads.
             "pipeline" => {
-                let stages: Vec<_> = super::children(n)
-                    .filter(|stage| stage.kind() != "comment")
-                    .collect();
-                for stage in stages.into_iter().rev() {
-                    nodes.push(stage);
-                    if relayed >= RELAYS
-                        || !stage_command(stage, s).is_some_and(|stage| relays(&stage, s))
+                let stages = pipeline_stages(n);
+                for (at, &stage) in stages.iter().enumerate().rev() {
+                    let command = stage_command(stage, s);
+                    if command
+                        .as_ref()
+                        .is_some_and(|command| prints_handed(command, s))
+                        && names_reach(&stages[..=at], s)
                     {
+                        return true;
+                    }
+                    nodes.push(stage);
+                    if relayed >= RELAYS || !command.is_some_and(|command| relays(&command, s)) {
                         break;
                     }
                     relayed += 1;
@@ -2543,6 +2662,13 @@ impl Feeds {
                 let mut fed = false;
                 if let Some((before, stage)) = &previous {
                     let prints = relayed
+                        // `xargs` handed the stage before the names of a
+                        // store, and it prints what the files hold. Where a
+                        // further `xargs` takes that as words, it is not
+                        // followed: they can be names, as for `-T {}`.
+                        || reads
+                            && stage.as_ref().is_some_and(|stage| prints_handed(stage, s))
+                            && (self.named.contains(&before.id()) || names_reach(&[*before], s))
                         || match stage {
                             // What `echo` and `printf` print can come from a
                             // substitution among their words.
