@@ -665,7 +665,7 @@ pub(crate) fn connection_commands(name: &str, raw: &[&str]) -> Vec<String> {
         // are given.
         let local = name == "ssh"
             && settings.iter().any(|(key, value)| {
-                is(key, "PermitLocalCommand") && value.eq_ignore_ascii_case("yes")
+                is(key, "PermitLocalCommand") && (is(value, "yes") || is(value, "true"))
             });
         settings
             .into_iter()
@@ -687,9 +687,7 @@ pub(crate) fn connection_commands(name: &str, raw: &[&str]) -> Vec<String> {
 /// The command that `word` gives `rsync` where it sets `RSYNC_RSH`, the remote
 /// shell that `rsync` takes without `-e`.
 pub(crate) fn rsync_shell(word: &str) -> Option<String> {
-    if !word.starts_with("RSYNC_RSH=") {
-        return None;
-    }
+    // The quotes can be around the whole word, as in `env "RSYNC_RSH=…"`.
     let text = path_text(word);
     let command = text.strip_prefix("RSYNC_RSH=")?;
     worth_reading(command).then(|| command.to_owned())

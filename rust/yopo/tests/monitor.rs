@@ -52,6 +52,8 @@ fn an_ssh_command_selects_the_shell_where_no_line_decides() {
         "ssh user@host.invalid 'sudo systemctl restart nginx'",
         "ssh -i ~/.ssh/id_rsa -N -L 8080:localhost:80 user@host.invalid",
         "sftp user@host.invalid",
+        // A sentence can start with the name.
+        "ssh keys live in ~/.ssh and should never be shared.\nRun security dump-keychain to see them.",
     ] {
         assert_eq!(monitor_classify(input.as_bytes()), 0, "{input}");
     }

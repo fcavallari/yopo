@@ -2891,6 +2891,13 @@ impl Scan {
     fn nested(&mut self, line: usize, kind: &'static str, text: &str, depth: usize) {
         self.derived(line, kind, text, depth, false);
     }
+    /// Read the command that `word` gives a later `rsync` to run, where it
+    /// sets `RSYNC_RSH`.
+    fn rsync_shell(&mut self, line: usize, word: &str, depth: usize) {
+        if let Some(run) = rules::rsync_shell(word) {
+            self.nested(line, "Text passed to the shell", &run, depth);
+        }
+    }
     /// Analyze `text` as a layer of its own. `own_shell` is the value of
     /// `Scan::own_shell` while that layer is read.
     fn derived(
@@ -3020,8 +3027,13 @@ impl Scan {
                 // variable gives a later `rsync` a command to run.
                 "variable_assignment" => {
                     self.report.partial(at);
-                    if let Some(run) = rules::rsync_shell(&s[n.byte_range()]) {
-                        self.nested(at, "Text passed to the shell", &run, depth);
+                    self.rsync_shell(at, &s[n.byte_range()], depth);
+                }
+                // `export "NAME=value"` sets it too, as a word.
+                "declaration_command" => {
+                    self.report.partial(at);
+                    for word in children(n).filter(|c| c.kind() != "variable_assignment") {
+                        self.rsync_shell(at, &s[word.byte_range()], depth);
                     }
                 }
                 "function_definition" => {
@@ -3183,6 +3195,8 @@ impl Scan {
         let mut operands = 0;
         for word in words.by_ref() {
             if std::mem::take(&mut value) {
+                // `arch -e` takes a variable as the value of its option.
+                self.rsync_shell(line, word, depth);
                 continue;
             }
             let setting = wrapper_setting(basename(&resolved), word);
@@ -3190,9 +3204,7 @@ impl Scan {
                 // A setting can change what the command does.
                 self.report.partial(line);
                 // `env` and `sudo` set it for what they run.
-                if let Some(run) = rules::rsync_shell(word) {
-                    self.nested(line, "Text passed to the shell", &run, depth);
-                }
+                self.rsync_shell(line, word, depth);
                 if setting == usize::MAX {
                     return;
                 }
@@ -3202,6 +3214,11 @@ impl Scan {
             if operands > 0 {
                 operands -= 1;
                 continue;
+            }
+            // `env` and `sudo` take a quoted `"NAME=value"` as a setting too,
+            // though it reads as a name here.
+            if matches!(basename(&resolved), "env" | "sudo") {
+                self.rsync_shell(line, word, depth);
             }
             let Some(v) = command_name(word) else {
                 self.report.partial(line);
