@@ -1536,7 +1536,12 @@ fn fewer_pipes(s: &str) -> Option<(String, usize)> {
 /// hangs the redirect on a pipeline or a list in front. A space for that `!`
 /// would change how those read. The assignment is asked what it runs with
 /// that input where the tree is walked instead: see `fed_reader` and
-/// `worded`.
+/// `worded`. A command that follows the redirect is read as a line of its
+/// own: see `after_assignment`.
+///
+/// The grammar joins a line that starts with `!` to an assignment with a
+/// redirect on the line before, so such a `!` shows only in the tree that
+/// `parse` makes once the two lines are parted.
 fn unparsed_negations(root: Node<'_>, s: &str, deadline: Instant) -> Vec<usize> {
     let mut found = Vec::new();
     let mut nodes = vec![root];
@@ -2840,6 +2845,28 @@ fn trailing(statement: Node<'_>) -> Option<Node<'_>> {
 /// the end of a list behind `!`.
 fn assigns(n: Node<'_>) -> bool {
     matches!(n.kind(), "variable_assignment" | "variable_assignments")
+}
+/// The stretch of text that a shell reads as one command, where the grammar
+/// wraps `statement` around an assignment for the redirect after it and hangs
+/// the command that follows on that redirect. Behind `!`, `! VAR=1 2>/dev/null
+/// bash …` is a `!`, an assignment and a redirect whose targets are
+/// `/dev/null`, `bash` and the words after it: no command is left in the
+/// tree. The stretch runs from the assignment to the end of the statement, or
+/// of the pipeline that the statement is a stage of, where what the command
+/// prints goes into the pipe. None where no word hangs on a redirect of the
+/// statement, as in `! x=1 > /dev/null`.
+fn after_assignment(statement: Node<'_>, s: &str) -> Option<(usize, usize)> {
+    let mut cursor = statement.walk();
+    statement
+        .children_by_field_name("redirect", &mut cursor)
+        .find(|redirect| !hung(*redirect, s).is_empty())?;
+    let part = trailing(statement).filter(|part| assigns(*part))?;
+    // The parent is looked up only for the few statements that reach here.
+    let end = statement
+        .parent()
+        .filter(|parent| parent.kind() == "pipeline")
+        .map_or(statement.end_byte(), |pipeline| pipeline.end_byte());
+    Some((part.start_byte(), end))
 }
 /// The first stage of `statement`, which reads what a pipe in front of the
 /// statement carries: the `bash` of `bash | tee log.txt`, of `bash 2>/dev/null`
@@ -5988,6 +6015,9 @@ impl Scan {
         // the group that prints into that pipe. The walk meets a group
         // before the commands that it holds.
         let mut readers = HashMap::new();
+        // Where the last stretch ends that was read as a line of its own for
+        // the command after an assignment and its redirect.
+        let mut apart_until = 0;
         let mut stack = vec![(root, 0)];
         while let Some((n, d)) = stack.pop() {
             self.report.evidence.position.row = n.start_position().row + 1;
@@ -6072,6 +6102,34 @@ impl Scan {
                 // here-document starts is read where the grammar lost it.
                 "heredoc_redirect" => {
                     self.after_here_start(n, s, at, depth);
+                    self.report.partial(at);
+                }
+                // The command after the redirect that follows an assignment
+                // behind `!` is read where the grammar lost it: as a line of
+                // its own, from the assignment on. This adds to the grammar's
+                // reading. A statement inside a stretch that was read is not
+                // read again.
+                "redirected_statement" => {
+                    if let Some((start, end)) = after_assignment(n, s)
+                        && end > apart_until
+                    {
+                        apart_until = end;
+                        let line = s.get(start..end).unwrap_or_default().trim();
+                        if !line.is_empty() {
+                            // The stretch is a part of this layer's own text,
+                            // which the grammar's reading left out. It does
+                            // not draw on the bytes that are left for nested
+                            // texts: one that comes later is read as it was.
+                            let left = self.remaining;
+                            self.line_apart(
+                                at,
+                                "Command after an assignment and a redirect",
+                                line,
+                                depth,
+                            );
+                            self.remaining = left;
+                        }
+                    }
                     self.report.partial(at);
                 }
                 _ => self.report.partial(at),
