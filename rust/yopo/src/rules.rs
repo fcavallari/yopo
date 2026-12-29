@@ -759,12 +759,6 @@ fn here_text_holds_store(n: Node<'_>, s: &str, deadline: Instant) -> bool {
 /// Whether the path is a folder that holds credentials or wallets, or every
 /// file in one, as in `~/.ssh` and `~/.ssh/*`.
 fn store_folder(path: &str) -> bool {
-    held_folder(path).is_some()
-}
-
-/// The folder that holds credentials or wallets, when the path is one, or
-/// every file in one.
-fn held_folder(path: &str) -> Option<&'static str> {
     let path = path.trim_end_matches('*').trim_end_matches('/');
     [
         ".ssh",
@@ -776,8 +770,8 @@ fn held_folder(path: &str) -> Option<&'static str> {
         "Electrum/wallets",
         "Exodus/exodus.wallet",
     ]
-    .into_iter()
-    .find(|folder| {
+    .iter()
+    .any(|folder| {
         path.strip_suffix(folder)
             .is_some_and(|before| before.is_empty() || before.ends_with('/'))
     })
@@ -814,469 +808,28 @@ fn store_name(name: &str, fold: bool) -> bool {
                     .any(|file| file.eq_ignore_ascii_case(name))))
 }
 
-/// What the names are that a command prints. Where several kinds reach one
-/// place, the one that is listed further down counts.
-#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Names {
-    /// The names of no store.
-    #[default]
-    Plain,
-    /// The names of the public keys in a folder of `ssh`, selected from the
-    /// names of its files. An upload of them is that of no store, where each
-    /// name reaches it as it was selected.
-    Public,
-    /// The names of the files in a folder of `ssh`, one to a line, as `find`
-    /// and `ls` print them. The lines that end in `.pub` name public keys. In
-    /// another store the end of a name says nothing.
-    Listed,
-    /// What a command prints that names a folder of `ssh`, and is not read
-    /// well enough to say that each line holds one name.
-    Keys,
-    /// The names of a store.
-    Store,
-}
-
-/// What a command names by its words. It names a store when a word is a
-/// credential, browser or wallet file, or a folder that holds credentials or
-/// wallets. What the command prints is then taken as the names of such files,
-/// as for `find ~/.ssh -type f`, `ls ~/.ssh/id_rsa` and `echo ~/.ssh/id_rsa`.
-/// So is what `find` prints when it looks for a store by the name of its file,
-/// as in `find ~ -name id_rsa`, unless `!` or `-not` in front of the test
-/// leaves those files out.
-fn names_store(name: &str, words: &[Node<'_>], s: &str) -> Names {
+/// Whether a word of a command names a store: a credential, browser or wallet
+/// file, or a folder that holds credentials or wallets. What the command
+/// prints is then taken as the names of such files, as for `find ~/.ssh -type
+/// f`, `ls ~/.ssh/id_rsa` and `echo ~/.ssh/id_rsa`. So is what `find` prints
+/// when it looks for a store by the name of its file, as in `find ~ -name
+/// id_rsa`, unless `!` or `-not` in front of the test leaves those files out.
+fn names_store(name: &str, words: &[Node<'_>], s: &str) -> bool {
     let mut before = String::new();
     let mut test = String::new();
-    let mut names = Names::Plain;
-    for word in words {
+    words.iter().any(|word| {
         let path = path_text(&s[word.byte_range()]);
-        let looked_for = name == "find"
-            && matches!(test.as_str(), "-name" | "-iname")
-            && !matches!(before.as_str(), "!" | "-not")
-            && store_name(&path, test == "-iname");
-        if looked_for || store_file(&path) {
-            return Names::Store;
-        }
-        match held_folder(&path) {
-            Some(".ssh") => names = Names::Keys,
-            Some(_) => return Names::Store,
-            None => (),
-        }
+        let named = credential_file(&path)
+            || browser_file(&path)
+            || wallet_file(&path)
+            || store_folder(&path)
+            || (name == "find"
+                && matches!(test.as_str(), "-name" | "-iname")
+                && !matches!(before.as_str(), "!" | "-not")
+                && store_name(&path, test == "-iname"));
         before = std::mem::replace(&mut test, path);
-    }
-    names
-}
-
-/// As `names_store`, for the command of a stage or a statement, which can
-/// select the public keys among the files of a folder of `ssh`, or list its
-/// files one to a line.
-fn stage_names(stage: &Stage<'_>, s: &str) -> Names {
-    match names_store(&stage.name, &stage.words, s) {
-        Names::Keys if finds_public_keys(stage, s) => Names::Public,
-        Names::Keys if lists_names(stage, s) => Names::Listed,
-        names => names,
-    }
-}
-
-/// The text of a word that is written out, with nothing in it for the shell
-/// to expand: a bare word, or one between quotes.
-fn written(word: &str) -> Option<&str> {
-    if let Some(text) = word.strip_prefix('\'').and_then(|w| w.strip_suffix('\'')) {
-        return (!text.contains('\'')).then_some(text);
-    }
-    if let Some(text) = word.strip_prefix('"').and_then(|w| w.strip_suffix('"')) {
-        return (!text.contains(['$', '`', '\\', '"'])).then_some(text);
-    }
-    (!word.contains([
-        '$', '`', '\\', '"', '\'', '*', '?', '[', ']', '{', '}', '(', ')', '<', '>',
-    ]))
-    .then_some(word)
-}
-
-/// The words of a stage, when every one is written out.
-fn written_words<'s>(stage: &Stage<'_>, s: &'s str) -> Option<Vec<&'s str>> {
-    stage
-        .words
-        .iter()
-        .map(|word| written(&s[word.byte_range()]))
-        .collect()
-}
-
-/// What the words of a `find` that Yopo reads in full say of the names that it
-/// prints: every word is written out, the words after the places to look in
-/// are tests that Yopo reads and that all have to hold, and nothing but a
-/// `-print` or `-print0` written last says how they are printed. A test that
-/// is turned around, one of several of which any may hold, a group, another
-/// action and a test that is not listed here are not read. Behind `xargs` more
-/// words follow. `None` for a `find` that is not read.
-fn finds<'s>(stage: &Stage<'_>, s: &'s str) -> Option<Found<'s>> {
-    if stage.name != "find" || !stage.system || stage.reads_pipe {
-        return None;
-    }
-    let words = written_words(stage, s)?;
-    if words
-        .iter()
-        .any(|word| matches!(*word, "!" | "(" | ")" | ","))
-    {
-        return None;
-    }
-    let mut at = words.iter().take_while(|w| !w.starts_with('-')).count();
-    let mut found = Found::default();
-    while let Some(test) = words.get(at) {
-        let value = words.get(at + 1);
-        at += match *test {
-            "-name" if value.is_some() => {
-                found.pattern = value
-                    .copied()
-                    .filter(|name| name.ends_with(".pub"))
-                    .or(found.pattern);
-                2
-            }
-            "-iname" | "-path" | "-ipath" | "-regex" | "-iregex" | "-type" | "-maxdepth"
-            | "-mindepth" | "-size" | "-mtime" | "-mmin" | "-newer" | "-user" | "-group"
-            | "-perm"
-                if value.is_some() =>
-            {
-                2
-            }
-            "-a" | "-and" => 1,
-            "-print" if value.is_none() => 1,
-            "-print0" if value.is_none() => {
-                found.zeros = true;
-                1
-            }
-            _ => return None,
-        };
-    }
-    Some(found)
-}
-
-#[derive(Default)]
-struct Found<'s> {
-    /// The pattern of a `-name` that ends in `.pub`.
-    pattern: Option<&'s str>,
-    /// Whether a zero byte ends each name, in place of a line break.
-    zeros: bool,
-}
-
-/// Whether `find` prints only names that end in `.pub`.
-fn finds_public_keys(stage: &Stage<'_>, s: &str) -> bool {
-    finds(stage, s).is_some_and(|found| found.pattern.is_some())
-}
-
-/// Whether a command prints the names of files one to a line: a `find` that is
-/// read in full, or `ls` with no option but `-1`, `-a` and `-A`, which writes
-/// that way into a pipe. A word that starts with a pattern or that holds a
-/// variable can turn into another option.
-fn lists_names(stage: &Stage<'_>, s: &str) -> bool {
-    if stage.name != "ls" {
-        return finds(stage, s).is_some_and(|found| !found.zeros);
-    }
-    stage.system
-        && stage.words.iter().all(|word| {
-            let word = &s[word.byte_range()];
-            match word.strip_prefix('-') {
-                Some(flags) => !flags.is_empty() && flags.chars().all(|c| "1aA".contains(c)),
-                None => {
-                    !word.starts_with(['*', '?', '['])
-                        && !word.contains(['$', '`', '\\', '"', '\'', '{', '}', '(', ')', '<', '>'])
-                }
-            }
-        })
-}
-
-/// Whether a stage is a `grep` for `\.pub$` and for nothing else, which passes
-/// on only lines that name a public key.
-fn selects_public_keys(stage: &Stage<'_>, s: &str) -> bool {
-    stage.system
-        && matches!(stage.name.as_str(), "grep" | "egrep")
-        && written_words(stage, s).is_some_and(|words| {
-            matches!(
-                words.as_slice(),
-                ["\\.pub$" | "[.]pub$"] | ["-E", "\\.pub$" | "[.]pub$"]
-            )
-        })
-}
-
-/// Whether a stage that passes lines on keeps every line whole and adds none
-/// of its own: it is given no file to read and no option that cuts or marks a
-/// line. What `tee` is given are files that it writes to.
-fn keeps_lines(stage: &Stage<'_>, s: &str) -> bool {
-    let Some(words) = written_words(stage, s).filter(|_| stage.system) else {
-        return false;
-    };
-    let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
-    let count = |text: &str| digits(text.strip_prefix('+').unwrap_or(text));
-    match stage.name.as_str() {
-        "sort" => words.iter().all(|word| {
-            word.strip_prefix('-').is_some_and(|flags| {
-                !flags.is_empty() && flags.chars().all(|flag| "urnfVz".contains(flag))
-            })
-        }),
-        "uniq" => words.is_empty(),
-        "head" | "tail" => match words.as_slice() {
-            [] => true,
-            [short] => short
-                .strip_prefix("-n")
-                .or_else(|| short.strip_prefix('-'))
-                .is_some_and(count),
-            ["-n", lines] => count(lines),
-            _ => false,
-        },
-        "tee" => true,
-        _ => false,
-    }
-}
-
-/// What leaves a stage that only passes lines on, given what reaches it. With
-/// `elsewhere`, its input is set to something other than the stage before. A
-/// selection of public keys, and a list with one name to a line, stay what
-/// they are only as long as every stage behind them keeps the names whole and
-/// adds none. A `grep` for `\.pub$` selects the public keys from such a list.
-fn passed_on(stage: &Stage<'_>, names: Names, elsewhere: bool, s: &str) -> Names {
-    match names {
-        Names::Public | Names::Listed if elsewhere => Names::Keys,
-        Names::Public | Names::Listed if selects_public_keys(stage, s) => Names::Public,
-        Names::Public | Names::Listed if !keeps_lines(stage, s) => Names::Keys,
-        names => names,
-    }
-}
-
-/// Whether the redirect `n`, or the here-string or here-document that it is,
-/// sets an input.
-fn sets_any_input(n: Node<'_>) -> bool {
-    let mut cursor = n.walk();
-    match n.kind() {
-        "herestring_redirect" | "heredoc_redirect" => true,
-        "file_redirect" => n
-            .children(&mut cursor)
-            .any(|part| !part.is_named() && part.kind().starts_with('<')),
-        _ => false,
-    }
-}
-
-/// How many redirects and here-texts written in `n`, or on the statement that
-/// `n` is, set an input.
-fn inputs_in(n: Node<'_>) -> usize {
-    let mut cursor = n.walk();
-    n.children(&mut cursor)
-        .filter(|part| sets_any_input(*part))
-        .count()
-}
-
-/// Whether a redirect or a here-text in the pipeline stage `stage` sets the
-/// input of the command that reads the stage before.
-fn reads_elsewhere(mut stage: Node<'_>) -> bool {
-    loop {
-        if inputs_in(stage) > 0 {
-            return true;
-        }
-        let inner = match stage.kind() {
-            "redirected_statement" => stage.child_by_field_name("body"),
-            "pipeline" => last_stage(stage),
-            _ => None,
-        };
-        let Some(inner) = inner else {
-            return false;
-        };
-        stage = inner;
-    }
-}
-
-/// Whether a redirect on a statement around the whole of `pipeline` sets the
-/// input of its last stage.
-fn last_reads_elsewhere(pipeline: Node<'_>) -> bool {
-    let mut inner = pipeline;
-    while let Some(around) = inner.parent().filter(|around| {
-        matches!(
-            around.kind(),
-            "redirected_statement" | "negated_command" | "list"
-        )
-    }) {
-        if around.kind() == "redirected_statement" && inputs_in(around) > 0 {
-            return true;
-        }
-        inner = around;
-    }
-    false
-}
-
-/// Whether the word is a command substitution and nothing else, with or
-/// without double quotes.
-fn only_substitution(word: Node<'_>) -> bool {
-    match word.kind() {
-        "command_substitution" => true,
-        "string" => {
-            word.named_child_count() == 1
-                && word.named_child(0).is_some_and(|inner| {
-                    inner.kind() == "command_substitution"
-                        && inner.start_byte() == word.start_byte() + 1
-                        && inner.end_byte() + 1 == word.end_byte()
-                })
-        }
-        _ => false,
-    }
-}
-
-/// Whether the condition of the `while` loop `looped` is one plain `read` of a
-/// whole line into one variable, so that the variable holds a line of the
-/// input as it is.
-fn reads_whole_lines(looped: Node<'_>, s: &str) -> bool {
-    if looped.child(0).is_none_or(|word| word.kind() != "while") {
-        return false;
-    }
-    let mut cursor = looped.walk();
-    let mut conditions = looped
-        .children_by_field_name("condition", &mut cursor)
-        .filter(Node::is_named);
-    let (Some(read), None) = (conditions.next(), conditions.next()) else {
-        return false;
-    };
-    if read.kind() != "command" {
-        return false;
-    }
-    let mut words = Vec::new();
-    let mut cursor = read.walk();
-    for part in read.named_children(&mut cursor) {
-        let text = &s[part.byte_range()];
-        match part.kind() {
-            "command_name" if text == "read" => (),
-            "variable_assignment" if matches!(text, "IFS=" | "IFS=''" | "IFS=\"\"") => (),
-            "command_name" | "variable_assignment" | "file_redirect" | "herestring_redirect" => {
-                return false;
-            }
-            _ if words.len() < 4 => words.push(text),
-            _ => return false,
-        }
-    }
-    let mut words = words.as_slice();
-    loop {
-        match words {
-            ["-r", rest @ ..] => words = rest,
-            ["-d" | "-rd", "''" | "\"\"" | "$'\\0'", rest @ ..] => words = rest,
-            [] => return true,
-            [name] => {
-                return !name.starts_with('-')
-                    && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-            }
-            _ => return false,
-        }
-    }
-}
-
-/// Whether the body of a loop is the command `n` and nothing else, with or
-/// without redirects, so that no other command there can change a variable or
-/// what is sent.
-fn alone_in(body: Node<'_>, n: Node<'_>) -> bool {
-    body.named_child_count() == 1
-        && body.named_child(0).is_some_and(|only| {
-            only.id() == n.id()
-                || (only.kind() == "redirected_statement"
-                    && only
-                        .child_by_field_name("body")
-                        .is_some_and(|inner| inner.id() == n.id()))
-        })
-}
-
-/// Whether the text holds a substitution of a command or of a process, which
-/// runs more than the command that it stands in.
-fn substitutes(code: &str) -> bool {
-    code.contains('`') || ["$(", "<(", ">("].iter().any(|mark| code.contains(mark))
-}
-
-/// Whether the text holds an expansion that can turn one name into another:
-/// `${…}` with more than a name in it, as `${f%.pub}`, or a name that `zsh`
-/// changes by what follows it, as `$f:r`, `$f[1,-5]` and `$f(:r)` do.
-fn rewrites(code: &str) -> bool {
-    code.match_indices('$').any(|(at, _)| {
-        let rest = &code[at + 1..];
-        let (rest, braced) = match rest.strip_prefix('{') {
-            Some(inside) => (inside, true),
-            None => (rest, false),
-        };
-        let mut after = rest.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
-        if braced {
-            match after.strip_prefix('}') {
-                Some(left) => after = left,
-                None => return true,
-            }
-        }
-        after.starts_with(['[', '('])
-            || after.strip_prefix(':').is_some_and(|modifier| {
-                modifier.starts_with(|c: char| c.is_ascii_alphabetic() || c == '&')
-            })
+        named
     })
-}
-
-/// Whether the code of a shell is one command and nothing else, with or
-/// without redirects, and reads no parameter: no other command there can send
-/// more, and no other word of this one can take the name from where `xargs`
-/// put it and change it.
-pub(crate) fn is_one_command(root: Node<'_>, code: &str) -> bool {
-    let only = root
-        .named_child(0)
-        .filter(|_| root.named_child_count() == 1);
-    let command = only.and_then(|only| match only.kind() {
-        "redirected_statement" => only.child_by_field_name("body"),
-        _ => Some(only),
-    });
-    command.is_some_and(|command| command.kind() == "command")
-        && !code.contains('$')
-        && !substitutes(code)
-}
-
-/// Whether the path is the variable `name` and nothing else, as `$f` and
-/// `${f}` are.
-fn is_variable(path: &str, name: &str) -> bool {
-    path.strip_prefix('$').is_some_and(|rest| {
-        rest == name
-            || rest
-                .strip_prefix('{')
-                .and_then(|rest| rest.strip_suffix('}'))
-                == Some(name)
-    })
-}
-
-/// Whether the text changes what a selection is read from: it sets
-/// `GREP_OPTIONS`, which `grep` obeys, or `PATH` or `FPATH`, or a file that a
-/// shell reads as it starts, a function that it takes from its environment or
-/// a command that it runs before a prompt, or `IFS` to something, which splits
-/// what a substitution prints, or it writes into the tables of functions and
-/// aliases of a shell. Quotes and backslashes are taken out first. A name that
-/// is put together as the text runs is not seen, and the list is one of the
-/// ways that are known: it cannot hold all of them.
-pub(crate) fn changes_selections(text: &str) -> bool {
-    let plain: String = text
-        .chars()
-        .filter(|c| !matches!(c, '\'' | '"' | '\\'))
-        .collect();
-    [
-        "GREP_OPTIONS",
-        "PATH=",
-        "PATH+=",
-        "path=(",
-        "path+=(",
-        "functions[",
-        "aliases[",
-        "IFS+=",
-        "BASH_ENV",
-        "BASH_FUNC_",
-        "ZDOTDIR",
-        "BASH_ALIASES",
-        "BASH_CMDS",
-        "PROMPT_COMMAND",
-    ]
-    .iter()
-    .any(|mark| plain.contains(mark))
-        // `ENV`, not a name that ends in it, such as `NODE_ENV`.
-        || plain.match_indices("ENV=").any(|(at, _)| {
-            !plain[..at].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
-        })
-        || plain.match_indices("IFS=").any(|(at, mark)| {
-            plain[at + mark.len()..]
-                .chars()
-                .next()
-                .is_some_and(|next| !next.is_whitespace() && next != ';')
-        })
 }
 
 /// Whether a stage prints lines that it is fed and nothing else: it puts them
@@ -1326,20 +879,19 @@ pub(crate) struct Feeds {
     /// Stages behind `xargs` that follow a command reading a store. `xargs`
     /// hands them what that command prints as arguments.
     handed: HashSet<usize>,
-    /// Stages behind `xargs` that follow a command naming a store or its
-    /// public keys, and which of the two. `xargs` hands them the names that
-    /// the command prints. A loop that such a command is piped into is among
-    /// them: it can read the names.
-    named: HashMap<usize, Names>,
+    /// Stages behind `xargs` that follow a command naming a store. `xargs`
+    /// hands them the names that the command prints. A loop that such a
+    /// command is piped into is among them: it can read the names.
+    named: HashSet<usize>,
     /// Stages fed by a command that prints one word, and where that word is.
     printed: HashMap<usize, Range<usize>>,
-    /// Pipelines that a redirect wraps, and the names that leave their last
-    /// stage.
-    leaves: HashMap<usize, Names>,
+    /// Pipelines that a redirect wraps, and whether the names of a store
+    /// leave their last stage.
+    leaves: HashMap<usize, bool>,
     /// Loops, and the variables that each sets for the commands in its body.
     sets: HashMap<usize, Vec<String>>,
-    /// Loops, and what the names are that each hands to its body.
-    loops: HashMap<usize, Names>,
+    /// Loops, and whether what each hands to its body is the names of a store.
+    loops: HashMap<usize, bool>,
 }
 
 /// Whether the path names the file that the text `named` stands for: `named`
@@ -1464,21 +1016,18 @@ impl Feeds {
         Some(self.handed.contains(&stage))
     }
 
-    /// What the stage just before the command `n` names, where `xargs` in
-    /// front of `n` reads what it prints. `None` when the deadline passes.
-    fn names(&mut self, n: Node<'_>, s: &str, deadline: Instant) -> Option<Names> {
+    /// Whether the stage just before the command `n` names a store and `xargs`
+    /// in front of `n` reads what it prints. `None` when the deadline passes.
+    fn names(&mut self, n: Node<'_>, s: &str, deadline: Instant) -> Option<bool> {
         let stage = self.stage(n, s, deadline)?;
-        Some(self.named.get(&stage).copied().unwrap_or_default())
+        Some(self.named.contains(&stage))
     }
 
-    /// The names that the statements `nodes` print: those of a command that
-    /// names a store, or of a pipeline whose last stage such names leave, each
-    /// with or without a redirect around it. The statements of a list or a
-    /// group are not asked, so a selection of public keys is one only where it
-    /// is the one statement. `None` when the deadline passes.
-    fn print_names(&mut self, nodes: Vec<Node<'_>>, s: &str, deadline: Instant) -> Option<Names> {
-        let alone = nodes.len() == 1;
-        let mut found = Names::Plain;
+    /// Whether one of the statements `nodes` prints the names of a store: a
+    /// command that names one, or a pipeline whose last stage such names
+    /// leave, each with or without a redirect around it. The statements of a
+    /// list or a group are not asked. `None` when the deadline passes.
+    fn print_names(&mut self, nodes: Vec<Node<'_>>, s: &str, deadline: Instant) -> Option<bool> {
         for mut node in nodes {
             if Instant::now() > deadline {
                 return None;
@@ -1490,33 +1039,27 @@ impl Feeds {
             }
             let names = match node.kind() {
                 "pipeline" => self.names_leave(node, s, deadline)?,
-                "command" => {
-                    unwrapped_stage(node, s).map_or(Names::Plain, |stage| stage_names(&stage, s))
-                }
-                _ => Names::Plain,
+                "command" => unwrapped_stage(node, s)
+                    .is_some_and(|stage| names_store(&stage.name, &stage.words, s)),
+                _ => false,
             };
-            found = found.max(names);
-            if found == Names::Store {
-                break;
+            if names {
+                return Some(true);
             }
         }
-        Some(match found {
-            Names::Public | Names::Listed if !alone => Names::Keys,
-            found => found,
-        })
+        Some(false)
     }
 
-    /// What the names are that the loop `looped` hands to the commands in its
-    /// body, in the variables it sets. A `for` hands on its words: one of them
-    /// names a store, as in `for f in ~/.ssh/id_*`, or is a command
-    /// substitution that prints such names, as in `for f in $(find ~/.ssh
-    /// -type f)`. A `while` hands on what its `read` is given: the names that
-    /// are piped into the loop, as in `find ~/.ssh -type f | while read -r f`,
-    /// or that a process substitution prints as its input, as in `done <
-    /// <(find ~/.ssh -type f)`. A selection of public keys is one only where
-    /// the loop reads it and nothing else, whole name by whole name. Each loop
-    /// is read once. `None` when the deadline passes.
-    fn loop_names(&mut self, looped: Node<'_>, s: &str, deadline: Instant) -> Option<Names> {
+    /// Whether what the loop `looped` hands to the commands in its body, in
+    /// the variables it sets, is the names of a store. A `for` hands on its
+    /// words: one of them names a store, as in `for f in ~/.ssh/id_*`, or is
+    /// a command substitution that prints such names, as in `for f in $(find
+    /// ~/.ssh -type f)`. A `while` hands on what its `read` is given: the
+    /// names that are piped into the loop, as in `find ~/.ssh -type f | while
+    /// read -r f`, or that a process substitution prints as its input, as in
+    /// `done < <(find ~/.ssh -type f)`. Each loop is read once. `None` when
+    /// the deadline passes.
+    fn loop_names(&mut self, looped: Node<'_>, s: &str, deadline: Instant) -> Option<bool> {
         if let Some(known) = self.loops.get(&looped.id()) {
             return Some(*known);
         }
@@ -1533,12 +1076,7 @@ impl Feeds {
                 // What `$(< file)` prints is no name.
                 printed_substitutions(*word, s, &mut printed);
             }
-            let whole = matches!(words.as_slice(), [only] if only_substitution(*only));
-            let mut substituted = self.print_names(printed, s, deadline)?;
-            if substituted == Names::Public && !whole {
-                substituted = Names::Keys;
-            }
-            names_store("", &words, s).max(substituted)
+            names_store("", &words, s) || self.print_names(printed, s, deadline)?
         } else {
             // A redirect after `done` hangs on a statement around the loop.
             let around = looped.parent().filter(|around| {
@@ -1565,47 +1103,24 @@ impl Feeds {
                     }
                 }
             }
-            let piped = self.names(looped, s, deadline)?;
-            let substituted = self.print_names(printed, s, deadline)?;
-            let mut names = piped.max(substituted);
-            if names == Names::Public {
-                // Piped into the loop, it has no other input. Else the one
-                // input is the process substitution.
-                let inputs = around.map_or(0, inputs_in);
-                let own = if piped == Names::Plain { 1 } else { 0 };
-                if inputs != own || !reads_whole_lines(looped, s) {
-                    names = Names::Keys;
-                }
-            }
-            names
-        };
-        // A substitution in the body can send more than the upload that the
-        // variable stands in, and an expansion can change the name it holds.
-        let runs_more = |body: Node<'_>| {
-            let body = &s[body.byte_range()];
-            substitutes(body) || rewrites(body)
-        };
-        let names = match looped.child_by_field_name("body") {
-            Some(body) if names == Names::Public && runs_more(body) => Names::Keys,
-            _ => names,
+            self.names(looped, s, deadline)? || self.print_names(printed, s, deadline)?
         };
         self.loops.insert(looped.id(), names);
         Some(names)
     }
 
-    /// What the names are that the variable `name` holds where the command `n`
-    /// stands: those that the nearest loop around `n` that sets the variable
-    /// hands on. A selection of public keys is one only where `n` is the whole
-    /// body of that loop. Any other way a variable gets its value is not
-    /// followed, nor is a variable once its loop has ended. `None` when the
-    /// deadline passes.
+    /// Whether the variable `name` holds the name of a file of a store where
+    /// the command `n` stands: the nearest loop around `n` that sets the
+    /// variable hands on such names. Any other way a variable gets its value
+    /// is not followed, nor is a variable once its loop has ended. `None`
+    /// when the deadline passes.
     fn names_in_loop(
         &mut self,
         n: Node<'_>,
         name: &str,
         s: &str,
         deadline: Instant,
-    ) -> Option<Names> {
+    ) -> Option<bool> {
         /// The walk over a layer reads no node that lies deeper than this.
         const DEPTH: usize = 96;
         let mut inner = n;
@@ -1624,15 +1139,12 @@ impl Feeds {
                     .entry(outer.id())
                     .or_insert_with(|| loop_variables(outer, s));
                 if sets.iter().any(|variable| variable == name) {
-                    return Some(match self.loop_names(outer, s, deadline)? {
-                        Names::Public if !alone_in(inner, n) => Names::Keys,
-                        names => names,
-                    });
+                    return self.loop_names(outer, s, deadline);
                 }
             }
             inner = outer;
         }
-        Some(Names::Plain)
+        Some(false)
     }
 
     /// The only argument of the `echo` or `printf` just before the command `n`,
@@ -1647,15 +1159,14 @@ impl Feeds {
         Some(self.printed.get(&stage).cloned())
     }
 
-    /// The names that leave the last stage of `pipeline`: those of a store
-    /// when it names one, or when it only passes lines on and such names
-    /// reach it. A redirect on a stage wraps the stages before it in a
-    /// pipeline of their own, so the pipelines are read from the innermost
-    /// out, each once. Finding the words that hang on a redirect walks down
-    /// from the root, so only `WRAPPED` of them are read, one inside the
-    /// other: no names leave one that lies deeper. `None` when the deadline
-    /// passes.
-    fn names_leave(&mut self, pipeline: Node<'_>, s: &str, deadline: Instant) -> Option<Names> {
+    /// Whether the names of a store leave the last stage of `pipeline`: it
+    /// names one, or it only passes lines on and such names reach it. A
+    /// redirect on a stage wraps the stages before it in a pipeline of their
+    /// own, so the pipelines are read from the innermost out, each once.
+    /// Finding the words that hang on a redirect walks down from the root, so
+    /// only `WRAPPED` of them are read, one inside the other: no names leave
+    /// one that lies deeper. `None` when the deadline passes.
+    fn names_leave(&mut self, pipeline: Node<'_>, s: &str, deadline: Instant) -> Option<bool> {
         /// The walk over a layer reads no node more than 96 levels deep, and
         /// each of these pipelines lies two levels below the one around it.
         const WRAPPED: usize = 48;
@@ -1669,16 +1180,13 @@ impl Feeds {
         {
             nested.push(inner);
         }
-        let mut names = Names::Plain;
+        let mut names = false;
         while let Some(pipeline) = nested.pop() {
             if let Some(known) = self.leaves.get(&pipeline.id()) {
                 names = *known;
                 continue;
             }
-            names = Names::Plain;
-            // A redirect around the pipeline belongs to its last stage.
-            let last = last_stage(pipeline).map(|stage| stage.id());
-            let last_elsewhere = last_reads_elsewhere(pipeline);
+            names = false;
             let mut cursor = pipeline.walk();
             for child in pipeline.named_children(&mut cursor) {
                 if Instant::now() > deadline {
@@ -1692,14 +1200,8 @@ impl Feeds {
                     Some(inner) => self.leaves.get(&inner.id()).copied().unwrap_or_default(),
                     None => names,
                 };
-                let elsewhere =
-                    reads_elsewhere(child) || (last_elsewhere && last == Some(child.id()));
-                names = command.map_or(Names::Plain, |stage| {
-                    let passed = match passes_lines(&stage) {
-                        true => passed_on(&stage, carried, elsewhere, s),
-                        false => Names::Plain,
-                    };
-                    passed.max(stage_names(&stage, s))
+                names = command.is_some_and(|stage| {
+                    names_store(&stage.name, &stage.words, s) || (carried && passes_lines(&stage))
                 });
             }
             self.leaves.insert(pipeline.id(), names);
@@ -1726,12 +1228,10 @@ impl Feeds {
             let mut cursor = pipeline.walk();
             // The stage before, and the command that it runs, if it is one.
             let mut previous: Option<(Node<'_>, Option<Stage<'_>>)> = None;
-            // The names that the stage before passes on, of those it is fed.
-            // Asked only where the stage before only passes lines on, so
-            // that every other pipeline costs what it did.
-            let mut carried = Names::Plain;
-            let last = last_stage(pipeline).map(|stage| stage.id());
-            let last_elsewhere = last_reads_elsewhere(pipeline);
+            // Whether the stage before passes on the names of a store that
+            // it is fed. Asked only where the stage before only passes lines
+            // on, so that every other pipeline costs what it did.
+            let mut carried = false;
             for child in pipeline.named_children(&mut cursor) {
                 if Instant::now() > deadline {
                     return None;
@@ -1775,31 +1275,21 @@ impl Feeds {
                 let passes = command.as_ref().is_some_and(passes_lines);
                 // A loop can read the names that it is fed, one by one.
                 let loops = child.kind() == "while_statement";
-                // Whether the input of this stage is set to something other
-                // than the stage before. A selection of public keys that the
-                // stage is fed is then not what it reads.
-                let elsewhere =
-                    reads_elsewhere(child) || (last_elsewhere && last == Some(child.id()));
-                let mut names = Names::Plain;
+                let mut names = false;
                 if let Some((before, Some(stage))) = previous {
                     if !reads || passes || loops {
-                        names = carried.max(stage_names(&stage, s));
+                        names = carried || names_store(&stage.name, &stage.words, s);
                         // A redirect on the stage before wraps the stages
                         // that feed it.
-                        if names != Names::Store
+                        if !names
                             && passes_lines(&stage)
                             && let Some(inner) = wrapped_pipeline(before)
                         {
-                            let inner = self.names_leave(inner, s, deadline)?;
-                            names = names.max(passed_on(&stage, inner, reads_elsewhere(before), s));
+                            names = self.names_leave(inner, s, deadline)?;
                         }
                     }
-                    if (!reads || loops) && names != Names::Plain {
-                        let kept = match names {
-                            Names::Public if elsewhere => Names::Keys,
-                            names => names,
-                        };
-                        self.named.insert(child.id(), kept);
+                    if (!reads || loops) && names {
+                        self.named.insert(child.id());
                     }
                     let Stage {
                         name, words, own, ..
@@ -1813,10 +1303,7 @@ impl Feeds {
                         self.printed.insert(child.id(), only.byte_range());
                     }
                 }
-                carried = match &command {
-                    Some(stage) if passes => passed_on(stage, names, elsewhere, s),
-                    _ => Names::Plain,
-                };
+                carried = passes && names;
                 previous = Some((child, command));
             }
         }
@@ -1908,21 +1395,21 @@ impl Scan {
                 || here_text_holds_store(n, s, self.deadline);
             // The file can be one that a loop or `xargs` names, as below for
             // the file that an upload option names.
-            sensitive = sensitive || self.sends_handed(files.iter().map(String::as_str), line);
-            let asked = files
+            sensitive = sensitive
+                || self
+                    .handed_names
+                    .as_ref()
+                    .is_some_and(|named| files.iter().any(|file| stands_for_file(file, named)));
+            for variable in files
                 .iter()
                 .filter(|file| !file.ends_with(".pub"))
-                .flat_map(|file| {
-                    variables(file)
-                        .into_iter()
-                        .map(move |variable| (variable, is_variable(file, variable)))
-                });
-            for (variable, whole) in asked {
+                .flat_map(|file| variables(file))
+            {
                 if sensitive {
                     break;
                 }
                 match feeds.names_in_loop(n, variable, s, self.deadline) {
-                    Some(names) => sensitive = self.sends_store(names, whole, line),
+                    Some(named) => sensitive = named,
                     None => {
                         self.report.partial(line);
                         break;
@@ -1939,9 +1426,7 @@ impl Scan {
             && !sensitive
             && let Some(stage) = stage.as_ref().filter(|stage| stage.reads_pipe)
         {
-            // The last of the three says whether each name that is sent is
-            // the one that `xargs` reads, with nothing around it.
-            let (handed, file, as_read) = match &stage.placeholder {
+            let (handed, file) = match &stage.placeholder {
                 Some(placeholder) if placeholder.whole => {
                     let mut whole = values
                         .iter()
@@ -1949,29 +1434,20 @@ impl Scan {
                     (
                         whole.clone().next().is_some(),
                         whole.any(|(option, value, _)| named_file(option, value) == Some(*value)),
-                        true,
                     )
                 }
-                Some(placeholder) => {
-                    // A `.pub` behind the placeholder names the public key
-                    // that stands beside each file.
-                    let mut sent = values
+                Some(placeholder) => (
+                    values
                         .iter()
-                        .filter_map(|(option, value, _)| named_file(option, value))
-                        .filter(|path| stands_for_file(path, &placeholder.text))
-                        .peekable();
-                    (
-                        values
-                            .iter()
-                            .any(|(_, value, _)| value.contains(&placeholder.text)),
-                        sent.peek().is_some(),
-                        sent.all(|path| path == placeholder.text),
-                    )
-                }
+                        .any(|(_, value, _)| value.contains(&placeholder.text)),
+                    values.iter().any(|(option, value, _)| {
+                        named_file(option, value)
+                            .is_some_and(|path| path.contains(&placeholder.text))
+                    }),
+                ),
                 None => (
                     open.is_some(),
                     open.is_some_and(|option| named_file(option, "x") == Some("x")),
-                    true,
                 ),
             };
             if handed {
@@ -1982,7 +1458,7 @@ impl Scan {
             }
             if file && !sensitive {
                 match feeds.names(n, s, self.deadline) {
-                    Some(names) => sensitive = self.sends_store(names, as_read, line),
+                    Some(named) => sensitive = named,
                     None => self.report.partial(line),
                 }
             }
@@ -1996,25 +1472,23 @@ impl Scan {
                     .iter()
                     .filter_map(|(option, value, _)| named_file(option, value))
             };
-            sensitive = self.sends_handed(files(), line);
-            let mut asked: Vec<(&str, bool)> = Vec::new();
+            sensitive = self
+                .handed_names
+                .as_ref()
+                .is_some_and(|named| files().any(|path| stands_for_file(path, named)));
+            let mut asked: Vec<&str> = Vec::new();
             // A path that ends in `.pub` behind a variable is that of a
             // public key, whatever name the variable holds.
-            for (variable, whole) in
-                files()
-                    .filter(|path| !path.ends_with(".pub"))
-                    .flat_map(|path| {
-                        variables(path)
-                            .into_iter()
-                            .map(move |variable| (variable, is_variable(path, variable)))
-                    })
+            for variable in files()
+                .filter(|path| !path.ends_with(".pub"))
+                .flat_map(variables)
             {
-                if sensitive || asked.contains(&(variable, whole)) {
+                if sensitive || asked.contains(&variable) {
                     continue;
                 }
-                asked.push((variable, whole));
+                asked.push(variable);
                 match feeds.names_in_loop(n, variable, s, self.deadline) {
-                    Some(names) => sensitive = self.sends_store(names, whole, line),
+                    Some(named) => sensitive = named,
                     None => {
                         self.report.partial(line);
                         break;
@@ -2022,7 +1496,9 @@ impl Scan {
                 }
             }
         }
-        if sensitive {
+        // The names of the files in a `.ssh` folder reach the upload, and
+        // they are those of public keys alone.
+        if sensitive && !self.public_keys_only {
             self.upload_sensitive(line);
             Upload::Sensitive
         } else if uploads {
@@ -2076,99 +1552,36 @@ impl Scan {
             true => file == placeholder.text,
             false => file.contains(&placeholder.text),
         };
-        let sources: Vec<&str> = operands.filter(|file| !remote_place(file)).collect();
-        // A `.pub` behind the placeholder names a public key, as for `curl`.
-        let sends_names = sources
-            .iter()
-            .any(|file| stands(file) && stands_for_file(file, &placeholder.text));
-        if !remote_place(destination) || !sends_names {
+        if !remote_place(destination) || !operands.any(|file| stands(file) && !remote_place(file)) {
             return;
         }
-        // A selection of public keys is all that is copied only where no other
-        // file of this computer is. A number is the value of an option.
-        let as_read = sources.iter().all(|file| {
-            *file == placeholder.text || file.bytes().all(|byte| byte.is_ascii_digit())
-        });
         match feeds.names(n, s, self.deadline) {
-            Some(names) if self.sends_store(names, as_read, line) => self.upload_sensitive(line),
+            Some(true) if !self.public_keys_only => self.upload_sensitive(line),
             Some(_) => (),
             None => self.report.partial(line),
         }
     }
 
     /// The placeholder of the `xargs` in front of the shell `n`, where it
-    /// stands for the name of a file of a store in the shell's code, and what
-    /// the names are: `-I` puts a line of what the stage before prints wherever
-    /// its placeholder is written, and that stage names a store, as in `find
-    /// ~/.ssh -type f | xargs -I{} sh -c 'curl -T {} …'`.
+    /// stands for the name of a file of a store in the shell's code: `-I`
+    /// puts a line of what the stage before prints wherever its placeholder
+    /// is written, and that stage names a store, as in `find ~/.ssh -type f
+    /// | xargs -I{} sh -c 'curl -T {} …'`.
     pub(super) fn names_for_code(
         &mut self,
         n: Node<'_>,
         s: &str,
         line: usize,
         feeds: &mut Feeds,
-    ) -> Option<(String, Names)> {
+    ) -> Option<String> {
         let stage = unwrapped_stage(n, s).filter(|stage| stage.reads_pipe)?;
         let placeholder = stage.placeholder.filter(|placeholder| !placeholder.whole)?;
         match feeds.names(n, s, self.deadline) {
-            Some(Names::Plain) => None,
-            Some(names) => Some((placeholder.text, names)),
+            Some(named) => named.then_some(placeholder.text),
             None => {
                 self.report.partial(line);
                 None
             }
-        }
-    }
-
-    /// Whether one of the paths is a name of a store that `xargs` put into the
-    /// code being read.
-    fn sends_handed<'a>(&mut self, paths: impl Iterator<Item = &'a str>, line: usize) -> bool {
-        let Some((placeholder, names)) = self.handed_names.clone() else {
-            return false;
-        };
-        let mut sent = paths
-            .filter(|path| stands_for_file(path, &placeholder))
-            .peekable();
-        if sent.peek().is_none() {
-            return false;
-        }
-        let as_read = sent.all(|path| path == placeholder);
-        self.sends_store(names, as_read, line)
-    }
-
-    /// Whether the names that reach an upload are those of a store. A selection
-    /// of public keys is none, where each name is sent as it is, with `whole`,
-    /// and the text gives no command another meaning. Where the upload stands
-    /// is kept, for the text may do so further on.
-    fn sends_store(&mut self, names: Names, whole: bool, line: usize) -> bool {
-        match (names, &mut self.public_keys) {
-            (Names::Plain, _) => false,
-            (Names::Public, Some(sent)) if whole => {
-                let upload = (self.report.evidence.position, line);
-                if sent.last() != Some(&upload) {
-                    sent.push(upload);
-                }
-                false
-            }
-            _ => true,
-        }
-    }
-
-    /// Read no selection of public keys from here on, and report the uploads
-    /// that were read as ordinary ones because of one.
-    pub(super) fn distrust_selections(&mut self) {
-        for (position, line) in self.public_keys.take().unwrap_or_default() {
-            let here = std::mem::replace(&mut self.report.evidence.position, position);
-            // The report of the upload of a store takes the place of that of
-            // the ordinary upload.
-            let ordinary = self.report.findings.iter().position(|finding| {
-                finding.id == "upload" && finding.position == position && finding.line == line
-            });
-            if let Some(at) = ordinary {
-                self.report.findings.remove(at);
-            }
-            self.upload_sensitive(line);
-            self.report.evidence.position = here;
         }
     }
 
@@ -2208,13 +1621,9 @@ impl Scan {
     }
 
     /// Record that the text gives `name`, the name of a function or an alias, a
-    /// new meaning. A selection of public keys is read from the words of the
-    /// commands that select and send, so it holds only while the text gives no
-    /// name another meaning, before the upload or after it: a loop or a
-    /// function runs the upload again.
+    /// new meaning.
     pub(super) fn defines(&mut self, name: &str) {
         self.shadowed |= only_prints(name);
-        self.distrust_selections();
     }
 
     /// The grammar has no `<>`, so a connection opened both ways is read from
@@ -2312,11 +1721,6 @@ impl Scan {
                         self.defines(name);
                     }
                 }
-            }
-            // These can give a name or a variable a meaning that is not in
-            // the text, or change one while the text runs.
-            "source" | "." | "eval" | "hash" | "enable" | "autoload" | "trap" => {
-                self.distrust_selections()
             }
             "tccutil" if args.first() == Some(&"reset") => self.privacy_permissions(line),
             "tee" => {

@@ -27,6 +27,7 @@ const SOURCES: &[(&str, &str)] = &[
         include_str!("../src/monitor_session.h"),
     ),
     ("observation.h", include_str!("../src/observation.h")),
+    ("public_keys.rs", include_str!("../src/public_keys.rs")),
     ("reference.rs", include_str!("../src/reference.rs")),
     ("remote.rs", include_str!("../src/remote.rs")),
     ("report.rs", include_str!("../src/report.rs")),
