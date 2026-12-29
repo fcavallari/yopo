@@ -563,13 +563,12 @@ fn expansions(value: &str) -> impl Iterator<Item = &str> {
 /// The command that the word gives `wget` to run, where it is `-e` or
 /// `--execute`. It is empty where the command is the next word.
 fn wget_execute(word: &str) -> Option<&str> {
-    if let Some(rest) = word.strip_prefix("--execute") {
-        return match rest {
-            "" => Some(""),
-            _ => rest.strip_prefix('='),
-        };
+    if let Some(long) = word.strip_prefix("--") {
+        let (option, command) = long.split_once('=').unwrap_or((long, ""));
+        // `--exe` is the shortest start of `execute` that no other name has.
+        return (option.len() >= 3 && "execute".starts_with(option)).then_some(command);
     }
-    let letters = word.strip_prefix('-').filter(|l| !l.starts_with('-'))?;
+    let letters = word.strip_prefix('-')?;
     // The first letter that takes a value takes the rest of the word.
     let at = letters.find(|c| "aeiloABDIOPQRTUXtw".contains(c))?;
     letters[at..].strip_prefix('e')
