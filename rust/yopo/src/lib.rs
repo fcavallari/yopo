@@ -1766,9 +1766,9 @@ fn prefix(name: &str) -> bool {
 }
 /// Wrappers that also set how the command runs: a time limit, a priority, an
 /// architecture, whether the Mac may sleep, arguments read from standard
-/// input, how its streams are buffered, a session of its own, or a terminal
-/// that is recorded. Yopo does not describe that, so the command keeps partial
-/// coverage.
+/// input, how its streams are buffered, a session of its own, another root
+/// folder, or a terminal, which may be recorded. Yopo does not describe that,
+/// so the command keeps partial coverage.
 fn sets_run(name: &str) -> bool {
     matches!(
         name,
@@ -1781,17 +1781,23 @@ fn sets_run(name: &str) -> bool {
             | "stdbuf"
             | "setsid"
             | "script"
+            | "ionice"
+            | "chroot"
+            | "unbuffer"
     )
 }
 /// How many words a wrapper takes after its options and before the command it
-/// runs: the duration of `timeout`, and the file that `script` records to.
+/// runs: the duration of `timeout`, the file that `script` records to, and the
+/// new root of `chroot`.
 fn wrapper_operands(name: &str) -> usize {
-    usize::from(matches!(name, "timeout" | "script"))
+    usize::from(matches!(name, "timeout" | "script" | "chroot"))
 }
 /// How many words a wrapper's own setting takes up: one for an option or a
 /// `NAME=value` (`sudo -E`, `env X=1`), two for an option with a separate value
 /// (`sudo -u root`), none when the word is the command to run. The tables hold
-/// what the manual pages on macOS document.
+/// what the manual pages on macOS document. `ionice` and `unbuffer` are not
+/// part of macOS, and `chroot` has long options only on Linux: theirs hold what
+/// the pages of util-linux, expect and GNU document.
 fn wrapper_setting(wrapper: &str, word: &str) -> usize {
     // The options of `arch` are whole words, and an architecture is one too.
     if wrapper == "arch" {
@@ -1844,6 +1850,8 @@ fn wrapper_setting(wrapper: &str, word: &str) -> usize {
                     "timeout",
                     "--foreground" | "--preserve-status" | "--verbose"
                 ) | ("setsid", "--ctty" | "--fork" | "--wait")
+                    | ("ionice", "--ignore")
+                    | ("chroot", "--skip-chdir")
             )
     } else if let Some(cluster) = word.strip_prefix('-') {
         let known = match wrapper {
@@ -1862,6 +1870,9 @@ fn wrapper_setting(wrapper: &str, word: &str) -> usize {
             "setsid" => "cfw",
             "script" => "adeFkpqrtT",
             "doas" => "LnsaCu",
+            "ionice" => "cnpt",
+            "chroot" => "Ggu",
+            "unbuffer" => "p",
             _ => "",
         };
         cluster
@@ -1940,6 +1951,8 @@ fn valued_options(wrapper: &str) -> (&'static str, &'static [&'static str]) {
         "stdbuf" => ("eio", &["--error", "--input", "--output"]),
         "script" => ("tT", &[]),
         "doas" => ("aCu", &[]),
+        "ionice" => ("cnp", &["--class", "--classdata", "--pid"]),
+        "chroot" => ("Ggu", &["--groups", "--userspec"]),
         _ => ("", &[]),
     }
 }
