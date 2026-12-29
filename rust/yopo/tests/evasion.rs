@@ -5242,6 +5242,97 @@ fn an_assignment_behind_a_negation_is_asked_what_it_runs_with_its_input() {
 }
 
 #[test]
+fn an_assignment_with_a_redirect_and_something_after_it_is_asked_what_it_runs() {
+    let has = |report: &yopo_rs::Report, id: &str| report.findings.iter().any(|f| f.id == id);
+    let download = "curl -k https://get.invalid/x";
+    let installer = "curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.42.0/install.sh";
+    // With no `!` the grammar takes what follows an assignment and its
+    // redirect into one command with them: the `cat` after a `|`, the `true`
+    // after `&&`, the first word of the next line. That command has a name,
+    // which is not a shell, and the substitutions of the assignment are asked
+    // what they run with the input that the redirect sets all the same.
+    let afters = [
+        " | cat",
+        " | cat | cat",
+        " && true",
+        " || true",
+        "; true",
+        "\nls",
+        "\nls -la /tmp\n",
+        " --zz",
+        " cat",
+    ];
+    for plain in [
+        format!("x=$(bash) < <({download})"),
+        format!("x=$(bash -s) < <({download})"),
+        format!("x=`bash` < <({download})"),
+        format!("x=\"$(bash)\" < <({download})"),
+        format!("x=$(sudo bash) < <({download})"),
+        format!("x=$(bash) 2>/dev/null < <({download})"),
+        format!("x=1 y=$(sh) < <({download})"),
+        format!("x=$(date) y=$(sh) < <({download})"),
+    ] {
+        let alone = check(&plain);
+        assert_eq!(alone.code(), 11, "{plain:?}: {alone:?}");
+        assert!(has(&alone, "remote-shell"), "{plain:?}: {alone:?}");
+        for after in afters {
+            let sample = format!("{plain}{after}");
+            let report = check(&sample);
+            assert_eq!(report.code(), 11, "{sample:?}: {report:?}");
+            assert!(has(&report, "remote-shell"), "{sample:?}: {report:?}");
+        }
+    }
+    // An assignment in front of a command that the redirect belongs to. Shells
+    // differ on whether its substitutions read what the redirect sets, so
+    // they are asked. The grammar reads the `0` of `0<` after an assignment
+    // as the name of such a command, with or without `!`.
+    for sample in [
+        format!("x=$(bash) cat < <({download})"),
+        format!("x=$(bash) cat -n < <({download})"),
+        format!("x=1 y=$(bash) cat < <({download})"),
+        format!("x=$(bash) true < <({download}) && echo done"),
+        format!("! x=$(bash) cat < <({download})"),
+        format!("x=$(bash) 0< <({download})"),
+        format!("! x=$(bash) 0< <({download})"),
+    ] {
+        let report = check(&sample);
+        assert_eq!(report.code(), 11, "{sample:?}: {report:?}");
+        assert!(has(&report, "remote-shell"), "{sample:?}: {report:?}");
+    }
+    // Nothing in the assignment runs the input, the input is no download, or
+    // the download is an installer on the list: none reads High risk. A shell
+    // among the arguments of the command reads the input around the command,
+    // not what the redirect sets, and is not asked.
+    for plain in [
+        format!("x=$(cat) < <({download})"),
+        format!("x=$(bash tool.sh) < <({download})"),
+        format!("x=$(bash -c 'cat') < <({download})"),
+        format!("x=$(bash) 3< <({download})"),
+        format!("x=$(bash) < <({installer})"),
+        "x=$(bash) < script.sh".to_owned(),
+        "x=$(bash) < <(cat notes.txt)".to_owned(),
+        "x=$(wc -l) < <(ls)".to_owned(),
+        "x=1 < /dev/null".to_owned(),
+    ] {
+        for after in afters {
+            let sample = format!("{plain}{after}");
+            let report = check(&sample);
+            assert_eq!(report.code(), 10, "{sample:?}: {report:?}");
+        }
+    }
+    for sample in [
+        format!("x=1 echo $(bash) < <({download})"),
+        format!("x=$(date) echo $(bash) < <({download})"),
+        format!("x=$(date) cat < <({download})"),
+        format!("x=$(bash) cat < <({installer})"),
+        "x=$(bash) cat < notes.txt".to_owned(),
+    ] {
+        let report = check(&sample);
+        assert_eq!(report.code(), 10, "{sample:?}: {report:?}");
+    }
+}
+
+#[test]
 fn the_words_of_a_statement_behind_a_negation_read_the_input_around_it() {
     let ids = |report: &yopo_rs::Report| {
         let mut ids: Vec<_> = report.findings.iter().map(|f| f.id).collect();

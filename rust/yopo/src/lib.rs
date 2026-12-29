@@ -4606,9 +4606,11 @@ fn reader_target(
     } else if unnamed {
         fed.insert(reader.id(), worded_target(reader, s, deadline));
     } else if reader.kind() == "command" {
-        // The command runs its input, or writes it into a `>(…)` that does.
+        // The command runs its input, or writes it into a `>(…)` that does,
+        // or an assignment in front of it holds a substitution that does.
         let found = command_target(reader, s, deadline, 0, &[])
-            .or_else(|| poured_target(reader, s, deadline));
+            .or_else(|| poured_target(reader, s, deadline))
+            .or_else(|| assigned_target(reader, s, deadline));
         fed.insert(reader.id(), found);
     } else {
         let copies = exec_copies(reader, s, deadline);
@@ -5379,6 +5381,25 @@ fn worded_target(stage: Node<'_>, s: &str, deadline: Instant) -> Option<Target> 
     stage
         .named_children(&mut cursor)
         .find_map(|word| among_readers(word, s, deadline, false, &[], &mut ask))
+}
+/// The kind of sink, among the commands of a substitution in an assignment
+/// that stands in front of the name of `command`, that runs the input a
+/// redirect sets for `command`: the `bash` in `x=$(bash) cat < <(…)`. Shells
+/// differ on whether such a substitution reads what the redirect sets, so it
+/// is asked, as it is for an assignment with no command: see `reader_target`.
+/// With no `!` the grammar also takes what follows an assignment and its
+/// redirect into one command with them, whose name is then the `cat` of
+/// `x=$(bash) < <(…) | cat`, the `true` of `… && true`, or the first word of
+/// the next line. The arguments of the command are not asked: a shell expands
+/// them with the input around the command, before the redirect sets its own.
+fn assigned_target(command: Node<'_>, s: &str, deadline: Instant) -> Option<Target> {
+    let mut ask = |command, around| command_target_under(command, around, s, deadline, 0, &[]);
+    let mut cursor = command.walk();
+    command
+        .named_children(&mut cursor)
+        .filter(|part| part.kind() == "variable_assignment")
+        .filter(|part| may_substitute(&s[part.byte_range()]))
+        .find_map(|part| among_readers(part, s, deadline, false, &[], &mut ask))
 }
 /// The stages of `pipeline` that may read the input that the pipeline is
 /// given: the first, and with `through` each later one as long as every stage
