@@ -530,6 +530,22 @@ fn stage_command<'t>(stage: Node<'t>, s: &str) -> Option<Stage<'t>> {
     stage_node(stage).and_then(|command| unwrapped_stage(command, s))
 }
 
+/// Whether `xargs` hands the command `command` of the stage `stage` what the
+/// stage before prints, as words. A shell is taken as the command wherever
+/// its name stands after a wrapper such as `sudo`, which leaves out an `xargs`
+/// between the two, as in `sudo xargs -I{} sh -c '…'`. So the words in front
+/// of a shell are read again as they are written. Only a shell is asked
+/// twice, so that every other stage costs what it did.
+fn takes_words(stage: Node<'_>, command: Option<&Stage<'_>>, s: &str) -> bool {
+    command.is_some_and(|command| {
+        command.reads_pipe
+            || super::shell(&command.name)
+                && stage_node(stage)
+                    .and_then(|node| super::staged(node, s, false))
+                    .is_some_and(|written| written.reads_pipe)
+    })
+}
+
 /// The command that the pipeline stage `stage` runs, if it is one.
 fn stage_node(stage: Node<'_>) -> Option<Node<'_>> {
     let mut command = stage;
@@ -542,7 +558,30 @@ fn stage_node(stage: Node<'_>) -> Option<Node<'_>> {
             command = last_stage(command)?;
         }
     }
-    Some(command).filter(|p| p.kind() == "command")
+    // `!` turns the status of a pipeline around, and the grammar reads it
+    // with the first stage alone: the stage runs the command behind it.
+    Some(super::positive(command)).filter(|p| p.kind() == "command")
+}
+
+/// The command that prints into the pipe after the stage `stage`, where the
+/// grammar wraps a redirect that follows `a && b` around the two together:
+/// `b`, or the last stage of the pipeline that `b` is, and then that pipeline
+/// with it. A shell gives the redirect to `b`, and the pipe carries what `b`
+/// prints.
+fn listed_stage<'t>(stage: Node<'t>, s: &str) -> Option<(Node<'t>, Option<Node<'t>>, Stage<'t>)> {
+    let mut part = Some(stage)
+        .filter(|stage| stage.kind() == "redirected_statement")?
+        .child_by_field_name("body")
+        .filter(|body| body.kind() == "list")?;
+    while part.kind() == "list" {
+        part = last_stage(part)?;
+    }
+    let inner = Some(part).filter(|part| part.kind() == "pipeline");
+    let command = stage_node(match inner {
+        Some(pipeline) => last_stage(pipeline)?,
+        None => part,
+    })?;
+    unwrapped_stage(command, s).map(|stage| (command, inner, stage))
 }
 
 /// Whether the options of `grep` ask for a count, as `getopt` reads them: a
@@ -1265,6 +1304,14 @@ fn wrapped_pipeline(stage: Node<'_>) -> Option<Node<'_>> {
         .filter(|body| body.kind() == "pipeline")
 }
 
+/// The pipeline that a redirect on a stage wraps, also where a list stands in
+/// front of that pipeline and the grammar wraps the redirect around the list:
+/// `find ~/.ssh -type f | sort` in `true && find ~/.ssh -type f | sort
+/// 2>/dev/null | xargs …` too.
+fn wrapped_stages<'t>(stage: Node<'t>, s: &str) -> Option<Node<'t>> {
+    wrapped_pipeline(stage).or_else(|| listed_stage(stage, s).and_then(|(_, inner, _)| inner))
+}
+
 impl Feeds {
     /// Whether the stage just before the command `n` reads a store. `None` when
     /// the deadline passes.
@@ -1438,7 +1485,7 @@ impl Feeds {
             && let Some(inner) = nested
                 .last()
                 .and_then(|outer| outer.named_child(0))
-                .and_then(wrapped_pipeline)
+                .and_then(|first| wrapped_stages(first, s))
                 .filter(|inner| !self.leaves.contains_key(&inner.id()))
         {
             nested.push(inner);
@@ -1458,8 +1505,11 @@ impl Feeds {
                 if child.kind() == "comment" {
                     continue;
                 }
-                let command = stage_command(child, s);
-                let carried = match wrapped_pipeline(child) {
+                // Where a redirect wraps a list, the last command of the
+                // list is the stage.
+                let command = stage_command(child, s)
+                    .or_else(|| listed_stage(child, s).map(|(_, _, stage)| stage));
+                let carried = match wrapped_stages(child, s) {
                     Some(inner) => self.leaves.get(&inner.id()).copied().unwrap_or_default(),
                     None => names,
                 };
@@ -1548,8 +1598,17 @@ impl Feeds {
                                     && matches!(stage.name.as_str(), "echo" | "printf")
                                     && prints_store(*before, s, deadline))
                             }
-                            // A group, an `if`, a loop or a `case`.
-                            None => sends && prints_store(*before, s, deadline),
+                            // A group, an `if`, a loop or a `case`. Or the
+                            // commands of a list that a redirect follows,
+                            // where the last one prints into the pipe.
+                            None => {
+                                (sends && prints_store(*before, s, deadline))
+                                    || listed_stage(*before, s).is_some_and(
+                                        |(command, _, stage)| {
+                                            command_reads_store(command, &stage, s, deadline)
+                                        },
+                                    )
+                            }
                         };
                     if prints {
                         let stages = if reads {
@@ -1568,20 +1627,33 @@ impl Feeds {
                 // A loop can read the names that it is fed, one by one, and so
                 // can a loop that is all that a group holds.
                 let loops = child.kind() == "while_statement" || only_loop(child).is_some();
+                // The names go to a command behind `xargs` as words, also
+                // where a wrapper stands in front of the `xargs` of a shell.
+                let worded = takes_words(child, command.as_ref(), s);
                 let mut names = false;
-                if let Some((before, Some(stage))) = previous {
-                    if !reads || passes || loops {
+                if worded || passes || loops {
+                    // The command of the stage before, with the pipeline
+                    // that a redirect on it wraps. Where the redirect wraps
+                    // a list, it is the last command of the list.
+                    let naming = match previous {
+                        Some((before, Some(stage))) => Some((wrapped_pipeline(before), stage)),
+                        Some((before, None)) => {
+                            listed_stage(before, s).map(|(_, inner, stage)| (inner, stage))
+                        }
+                        None => None,
+                    };
+                    if let Some((inner, stage)) = naming {
                         names = carried || names_store(&stage.name, &stage.words, s);
                         // A redirect on the stage before wraps the stages
                         // that feed it.
                         if !names
                             && passes_lines(&stage, s)
-                            && let Some(inner) = wrapped_pipeline(before)
+                            && let Some(inner) = inner
                         {
                             names = self.names_leave(inner, s, deadline)?;
                         }
                     }
-                    if (!reads || loops) && names {
+                    if (worded || loops) && names {
                         self.named.insert(child.id());
                     }
                 }
@@ -1602,14 +1674,24 @@ impl Feeds {
             && let Some(previous) = super::hung_stage_before(n, s, deadline)
             && let Some(previous) = stage_command(previous, s)
         {
-            self.follows(stage.id(), &previous, stage_command(stage, s).as_ref(), s);
+            let command = stage_command(stage, s);
+            let worded = takes_words(stage, command.as_ref(), s);
+            self.follows(stage.id(), &previous, command.as_ref(), worded, s);
         }
         Some(stage.id())
     }
 
     /// Record what the stage `id`, which runs `command`, is fed by `previous`,
-    /// the stage before it.
-    fn follows(&mut self, id: usize, previous: &Stage<'_>, command: Option<&Stage<'_>>, s: &str) {
+    /// the stage before it. `worded` says that `xargs` hands the command what
+    /// that stage prints, as words.
+    fn follows(
+        &mut self,
+        id: usize,
+        previous: &Stage<'_>,
+        command: Option<&Stage<'_>>,
+        worded: bool,
+        s: &str,
+    ) {
         let Stage { name, words, .. } = previous;
         // Behind `xargs`, a command takes the stage before as arguments.
         let reads = !command.is_some_and(|stage| stage.reads_pipe);
@@ -1621,7 +1703,7 @@ impl Feeds {
             };
             stages.insert(id);
         }
-        if !reads && names_store(name, words, s) {
+        if worded && names_store(name, words, s) {
             self.named.insert(id);
         }
     }
@@ -1909,7 +1991,9 @@ impl Scan {
     /// stands for the name of a file of a store in the shell's code: `-I`
     /// puts a line of what the stage before prints wherever its placeholder
     /// is written, and that stage names a store, as in `find ~/.ssh -type f
-    /// | xargs -I{} sh -c 'curl -T {} …'`.
+    /// | xargs -I{} sh -c 'curl -T {} …'`. The words in front of the shell
+    /// are read as they are written first, so that an `xargs` behind a
+    /// wrapper such as `sudo` is not left out.
     pub(super) fn names_for_code(
         &mut self,
         n: Node<'_>,
@@ -1917,7 +2001,9 @@ impl Scan {
         line: usize,
         feeds: &mut Feeds,
     ) -> Option<String> {
-        let stage = unwrapped_stage(n, s).filter(|stage| stage.reads_pipe)?;
+        let stage = super::staged(n, s, false)
+            .or_else(|| unwrapped_stage(n, s))
+            .filter(|stage| stage.reads_pipe)?;
         let placeholder = stage.placeholder.filter(|placeholder| !placeholder.whole)?;
         match feeds.names(n, s, self.deadline) {
             Some(named) => named.then_some(placeholder.text),
