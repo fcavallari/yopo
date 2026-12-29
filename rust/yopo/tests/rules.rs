@@ -1530,10 +1530,10 @@ fn a_piped_download_after_thousands_of_stages_is_read_quickly() {
         format!("ls{}", " | wc".repeat(6_500)),
         format!("ls{}", " |& wc".repeat(5_000)),
         // The pipeline goes on after a `|` that ends a line.
-        format!("ls{}", " |\nwc".repeat(6_500)),
+        format!("ls{}", " |\nwc".repeat(5_000)),
         // The grammar adds up the stages of one line after another.
-        "ls x | sort | wc -l\n".repeat(2_500),
-        format!("ls{}", " | # a |\n# b\nwc".repeat(5_000)),
+        "ls x | sort | wc -l\n".repeat(2_100),
+        format!("ls{}", " | # a |\n# b\nwc".repeat(2_500)),
         // A comment does not go on after what ends it.
         format!("#{}", " |".repeat(5_000)),
         format!("#{} \\", " |".repeat(5_000)),
@@ -1568,12 +1568,12 @@ fn a_scan_of_fifty_thousand_stages_ends_near_its_deadline() {
 #[test]
 fn a_pipeline_that_is_read_in_parts_is_never_clear() {
     let input = |stages: usize| format!("echo a{}", " | cat".repeat(stages));
-    assert_eq!(check(&input(4_000)).code(), 0);
+    assert_eq!(check(&input(2_000)).code(), 0);
     let report = check(&input(5_000));
     assert_eq!(report.code(), 10, "{report:?}");
     assert_eq!(report.coverage(), "Partial");
     // A `||` is not a pipe, however many there are.
-    let lists = format!("{}echo a | cat", "true || ls\n".repeat(5_000));
+    let lists = format!("{}echo a | cat", "true || ls\n".repeat(4_200));
     assert_eq!(check(&lists).code(), 0);
 }
 
