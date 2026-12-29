@@ -1304,6 +1304,14 @@ fn wrapped_pipeline(stage: Node<'_>) -> Option<Node<'_>> {
         .filter(|body| body.kind() == "pipeline")
 }
 
+/// The pipeline that a redirect on a stage wraps, also where a list stands in
+/// front of that pipeline and the grammar wraps the redirect around the list:
+/// `find ~/.ssh -type f | sort` in `true && find ~/.ssh -type f | sort
+/// 2>/dev/null | xargs …` too.
+fn wrapped_stages<'t>(stage: Node<'t>, s: &str) -> Option<Node<'t>> {
+    wrapped_pipeline(stage).or_else(|| listed_stage(stage, s).and_then(|(_, inner, _)| inner))
+}
+
 impl Feeds {
     /// Whether the stage just before the command `n` reads a store. `None` when
     /// the deadline passes.
@@ -1477,7 +1485,7 @@ impl Feeds {
             && let Some(inner) = nested
                 .last()
                 .and_then(|outer| outer.named_child(0))
-                .and_then(wrapped_pipeline)
+                .and_then(|first| wrapped_stages(first, s))
                 .filter(|inner| !self.leaves.contains_key(&inner.id()))
         {
             nested.push(inner);
@@ -1497,8 +1505,11 @@ impl Feeds {
                 if child.kind() == "comment" {
                     continue;
                 }
-                let command = stage_command(child, s);
-                let carried = match wrapped_pipeline(child) {
+                // Where a redirect wraps a list, the last command of the
+                // list is the stage.
+                let command = stage_command(child, s)
+                    .or_else(|| listed_stage(child, s).map(|(_, _, stage)| stage));
+                let carried = match wrapped_stages(child, s) {
                     Some(inner) => self.leaves.get(&inner.id()).copied().unwrap_or_default(),
                     None => names,
                 };
