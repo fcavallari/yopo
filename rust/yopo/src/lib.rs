@@ -2329,6 +2329,18 @@ fn hung_words<'t>(n: Node<'t>, s: &str) -> Vec<Node<'t>> {
 fn last_stage(pipeline: Node<'_>) -> Option<Node<'_>> {
     pipeline.named_child(pipeline.named_child_count().checked_sub(1)?)
 }
+/// The part of `body`, which the grammar wraps a redirect around, that the
+/// redirect belongs to, and that prints what the whole prints: of a pipeline
+/// the last stage. The grammar wraps a redirect that follows `a && b` around
+/// the two together, and a shell gives it to `b`, so of a list it is the last
+/// part.
+fn redirected_part(body: Node<'_>) -> Option<Node<'_>> {
+    let mut part = body;
+    while matches!(part.kind(), "pipeline" | "list") {
+        part = last_stage(part)?;
+    }
+    Some(part)
+}
 /// The command that the redirect `n` belongs to. A redirect around a pipeline
 /// belongs to the last stage.
 fn owner(n: Node<'_>) -> Option<Node<'_>> {
@@ -2441,11 +2453,7 @@ fn hung_stage_before<'t>(n: Node<'t>, s: &str, deadline: Instant) -> Option<Node
                 // The grammar hangs a here-document that follows `a && b` on
                 // the two together. A shell gives it to `b`, with the pipe
                 // after its start, and of a pipeline to the last stage.
-                let mut body = statement.child_by_field_name("body")?;
-                while matches!(body.kind(), "pipeline" | "list") {
-                    body = last_stage(body)?;
-                }
-                return Some(body);
+                return redirected_part(statement.child_by_field_name("body")?);
             }
             "pipeline" | "list" => parent.named_child(0),
             "redirected_statement" => parent.child_by_field_name("body"),
@@ -3168,17 +3176,14 @@ fn stage_text(
     let mut stage = prev;
     for _ in 0..=HANDED {
         // The grammar wraps a redirect around the stages before the command
-        // too.
+        // too, and around the commands of a list before it.
         let command = Some(stage)
             .filter(|p| match kept {
                 true => rules::keeps_output(*p, s, deadline),
                 false => p.kind() == "redirected_statement",
             })
             .and_then(|p| p.child_by_field_name("body"))
-            .and_then(|body| match body.kind() {
-                "pipeline" => last_stage(body),
-                _ => Some(body),
-            })
+            .and_then(redirected_part)
             .unwrap_or(stage);
         let Stage {
             name, words, own, ..
@@ -5913,34 +5918,27 @@ impl Scan {
         let piped = |stage: Node<'_>| stage.parent().is_some_and(|p| p.kind() == "pipeline");
         // The grammar wraps a redirect around its command and the stages before
         // it. That wrapper is then the stage whose output this command prints.
-        let around = n
+        // After `a && b` the grammar wraps the redirect around the two
+        // together, and hangs a here-document on them. A shell gives either
+        // to `b`, so the statement around a list is asked for its last part,
+        // at each list around it: the command, or the pipeline that it ends.
+        let ending = n
             .parent()
-            .filter(|p| p.kind() == "pipeline" && n.next_named_sibling().is_none())
-            .map_or(n.parent(), |pipeline| pipeline.parent());
+            .filter(|p| p.kind() == "pipeline" && n.next_named_sibling().is_none());
+        let mut part = ending.unwrap_or(n);
+        let mut around = part.parent();
+        while let Some(list) = around.filter(|list| {
+            list.kind() == "list" && last_stage(*list).is_some_and(|last| last.id() == part.id())
+        }) {
+            (part, around) = (list, list.parent());
+        }
         let redirected = around.filter(|p| piped(*p) && rules::keeps_output(*p, s, self.deadline));
         let stage = redirected.unwrap_or(n);
         let next = stage.next_named_sibling().filter(|_| piped(stage));
         // A pipe that follows the start of a here-document hangs on that
-        // here-document, with the stage after it. After `a && b` the grammar
-        // hangs the here-document on the two together, and the pipe carries
-        // what `b` prints: the last part of the list, at each list around it.
+        // here-document, with the stage after it.
         let hung_next = match next {
-            None => {
-                let mut around = around;
-                if around.is_some_and(|list| list.kind() == "list") {
-                    // The part of the list that prints what this command
-                    // does: the command, or the pipeline that it ends.
-                    let pipeline = n.parent().filter(|p| p.kind() == "pipeline");
-                    let mut part = pipeline.unwrap_or(n);
-                    while let Some(list) = around.filter(|list| {
-                        list.kind() == "list"
-                            && last_stage(*list).is_some_and(|last| last.id() == part.id())
-                    }) {
-                        (part, around) = (list, list.parent());
-                    }
-                }
-                around.and_then(|around| hung_stage_after(around, s, self.deadline))
-            }
+            None => around.and_then(|around| hung_stage_after(around, s, self.deadline)),
             Some(_) => None,
         };
         let next = next.or(hung_next);
@@ -6735,14 +6733,11 @@ impl Scan {
         }
         // An `echo` that redirects only its errors or its input still prints to
         // the pipe. The grammar wraps such a redirect around the stages before
-        // the `echo` too.
+        // the `echo` too, and around the commands of a list before it.
         let body = Some(prev)
             .filter(|p| rules::keeps_output(*p, s, self.deadline))
             .and_then(|p| p.child_by_field_name("body"))
-            .and_then(|body| match body.kind() {
-                "pipeline" => last_stage(body),
-                _ => Some(body),
-            });
+            .and_then(redirected_part);
         let source = body
             .and_then(|body| unwrapped(body, s))
             .map_or(source, |(source, _)| source);
