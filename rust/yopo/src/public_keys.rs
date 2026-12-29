@@ -115,12 +115,11 @@ fn searches_public_keys(words: &[Word<'_>]) -> bool {
     public
 }
 
-/// `~/.ssh`, `$HOME/.ssh` or a `.ssh` folder by its whole path, as the shell
-/// reads it.
+/// `~/.ssh` or a `.ssh` folder by its whole path, as the shell reads it. A
+/// variable in the path is not followed.
 fn is_ssh_folder(word: &Word<'_>) -> bool {
     match word.text.trim_end_matches('/') {
         "~/.ssh" => word.quote.is_none(),
-        "$HOME/.ssh" | "${HOME}/.ssh" => word.quote != Some('\''),
         path => path.starts_with('/') && path.ends_with("/.ssh") && made_of(path, "/._-"),
     }
 }
