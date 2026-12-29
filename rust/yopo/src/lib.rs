@@ -1535,7 +1535,8 @@ fn fewer_pipes(s: &str) -> Option<(String, usize)> {
 /// stands around it: it takes what follows into the assignment's command, and
 /// hangs the redirect on a pipeline or a list in front. A space for that `!`
 /// would change how those read. The assignment is asked what it runs with
-/// that input where the tree is walked instead: see `fed_reader`.
+/// that input where the tree is walked instead: see `fed_reader` and
+/// `worded`.
 fn unparsed_negations(root: Node<'_>, s: &str, deadline: Instant) -> Vec<usize> {
     let mut found = Vec::new();
     let mut nodes = vec![root];
@@ -5165,30 +5166,22 @@ fn among_readers<'t, T>(
                                 nodes.extend(reading_stages(last, s, through, true));
                             }
                             // Its words are expanded with the input around it.
-                            Some(last)
-                                if deep
-                                    && matches!(
-                                        last.kind(),
-                                        "command" | "variable_assignment" | "variable_assignments"
-                                    ) =>
-                            {
-                                let mut cursor = last.walk();
-                                nodes.extend(last.named_children(&mut cursor));
+                            Some(last) if deep => {
+                                if let Some(last) = worded(last) {
+                                    let mut cursor = last.walk();
+                                    nodes.extend(last.named_children(&mut cursor));
+                                }
                             }
                             _ => (),
                         }
                         nodes.extend(parts);
                     }
                     // The words of the command that sets its own input.
-                    Some(body)
-                        if deep
-                            && matches!(
-                                body.kind(),
-                                "command" | "variable_assignment" | "variable_assignments"
-                            ) =>
-                    {
-                        let mut cursor = body.walk();
-                        nodes.extend(body.named_children(&mut cursor));
+                    Some(body) if deep => {
+                        if let Some(body) = worded(body) {
+                            let mut cursor = body.walk();
+                            nodes.extend(body.named_children(&mut cursor));
+                        }
                     }
                     _ => (),
                 }
@@ -5200,6 +5193,13 @@ fn among_readers<'t, T>(
         }
     }
     None
+}
+/// The command or the assignment that `part` is, alone or behind `!`: one
+/// whose words a shell expands with the input around it. The grammar wraps a
+/// redirect that follows `! x=$(…)` or `! echo $(…)` around the `!` as well.
+fn worded(part: Node<'_>) -> Option<Node<'_>> {
+    let part = positive(part);
+    (part.kind() == "command" || assigns(part)).then_some(part)
 }
 /// Whether a redirect on `n` sets a standard input of its own, so that `n`
 /// does not read the input around it. In code, which `coded` says, an input
