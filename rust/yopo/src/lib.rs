@@ -5897,13 +5897,8 @@ impl Scan {
         // the group that prints into that pipe. The walk meets a group
         // before the commands that it holds.
         let mut readers = HashMap::new();
-        // Whether what a loop's variable holds can reach an upload: the text
-        // has a variable, and names `curl` or `wget` once its quotes and
-        // backslashes are left out.
-        let looping = s.contains('$') && {
-            let bare: String = s.chars().filter(|c| !"\\\"'".contains(*c)).collect();
-            bare.contains("curl") || bare.contains("wget")
-        };
+        // Without a variable, no command reads a file that a loop names.
+        let variables = s.contains('$');
         let mut stack = vec![(root, 0)];
         while let Some((n, d)) = stack.pop() {
             self.report.evidence.position.row = n.start_position().row + 1;
@@ -5924,7 +5919,7 @@ impl Scan {
             }
             // The walk meets a loop before the commands in its body, which
             // can read the files that the loop names.
-            if looping && matches!(n.kind(), "for_statement" | "while_statement") {
+            if variables && matches!(n.kind(), "for_statement" | "while_statement") {
                 layer.feeds.enter_loop(n, s, self.deadline);
             }
             match n.kind() {
