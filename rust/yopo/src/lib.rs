@@ -2387,6 +2387,103 @@ fn holds_commands(kind: &str) -> bool {
             | "case_statement"
     )
 }
+/// Where what a command, or a statement that holds commands, prints goes on
+/// through a pipe.
+struct Onward<'t> {
+    /// The statement around it, or around the lists that it ends.
+    around: Option<Node<'t>>,
+    /// That statement, where the grammar wraps it around for a redirect that
+    /// leaves what is printed in the pipe after it.
+    redirected: Option<Node<'t>>,
+    /// The stage after that pipe.
+    next: Option<Node<'t>>,
+}
+/// Where what `n` prints goes on through a pipe: `n` is a command, or a
+/// statement that holds commands, such as a group. The grammar wraps a
+/// redirect around its command and the stages before it. That wrapper is then
+/// the stage whose output `n` prints. After `a && b` the grammar wraps the
+/// redirect around the two together, and hangs a here-document on them. A
+/// shell gives either to `b`, so the statement around a list is asked for its
+/// last part, at each list around it: `n`, or the pipeline that it ends. `!`
+/// turns the status of a whole pipeline around, and the grammar reads it with
+/// the first stage alone, which is then the stage that the pipe follows.
+fn onward<'t>(n: Node<'t>, s: &str, deadline: Instant) -> Onward<'t> {
+    let piped = |stage: Node<'_>| stage.parent().is_some_and(|p| p.kind() == "pipeline");
+    let sender = n
+        .parent()
+        .filter(|p| p.kind() == "negated_command")
+        .unwrap_or(n);
+    let ending = sender
+        .parent()
+        .filter(|p| p.kind() == "pipeline" && sender.next_named_sibling().is_none());
+    let mut part = ending.unwrap_or(sender);
+    let mut around = part.parent();
+    while let Some(list) = around.filter(|list| {
+        list.kind() == "list" && last_stage(*list).is_some_and(|last| last.id() == part.id())
+    }) {
+        (part, around) = (list, list.parent());
+    }
+    let redirected = around.filter(|p| piped(*p) && rules::keeps_output(*p, s, deadline));
+    let stage = redirected.unwrap_or(sender);
+    let next = stage.next_named_sibling().filter(|_| piped(stage));
+    Onward {
+        around,
+        redirected,
+        next,
+    }
+}
+/// Note `next` as the stage that reads what each command of `group` prints,
+/// where a pipe in front of `next` follows the group: the `sh` of `{ curl …;
+/// } | sh`. Every statement of a group, a branch or a loop prints into that
+/// pipe, each part of a list does, and of a pipeline the last stage. A
+/// command whose redirect sends what it prints elsewhere is left out: the
+/// grammar wraps a redirect that follows `a && b` around the two, and a shell
+/// gives it to `b`, so `a` still prints there. What a substitution or a
+/// function holds is left out too. The walk stops when the deadline passes;
+/// the walk of the layer records that.
+fn group_senders<'t>(
+    group: Node<'t>,
+    next: Node<'t>,
+    s: &str,
+    deadline: Instant,
+    readers: &mut HashMap<usize, Node<'t>>,
+) {
+    let mut nodes = vec![group];
+    while let Some(n) = nodes.pop() {
+        if Instant::now() > deadline {
+            return;
+        }
+        match n.kind() {
+            "command" => {
+                readers.insert(n.id(), next);
+            }
+            "pipeline" => {
+                nodes.extend(children(n).filter(|stage| stage.kind() != "comment").last())
+            }
+            "redirected_statement" => {
+                let Some(body) = n.child_by_field_name("body") else {
+                    continue;
+                };
+                if rules::keeps_output(n, s, deadline) {
+                    nodes.push(body);
+                    continue;
+                }
+                let mut part = body;
+                while part.kind() == "list" {
+                    let Some(last) = last_stage(part) else {
+                        break;
+                    };
+                    nodes.extend(children(part).filter(|before| before.id() != last.id()));
+                    part = last;
+                }
+            }
+            "list" | "negated_command" | "do_group" | "elif_clause" | "else_clause"
+            | "case_item" => nodes.extend(children(n)),
+            kind if holds_commands(kind) => nodes.extend(children(n)),
+            _ => (),
+        }
+    }
+}
 /// The command that the redirect `n` belongs to, or the statement that holds
 /// commands: a group, an `if`, a loop, or a `case`. The grammar hangs a
 /// redirect that follows `a && b` on the two together. A shell gives it to
@@ -3213,6 +3310,13 @@ fn stage_text(
             .and_then(|p| p.child_by_field_name("body"))
             .and_then(redirected_part)
             .unwrap_or(stage);
+        // A group in braces or in parentheses that holds one statement prints
+        // what that statement prints. Several statements all print there, so
+        // their text is not read.
+        if matches!(command.kind(), "compound_statement" | "subshell") {
+            stage = substitution_stage(command)?;
+            continue;
+        }
         let Stage {
             name, words, own, ..
         } = unwrapped_stage(command, s)?;
@@ -5475,6 +5579,10 @@ impl Scan {
             self.unread(line);
         }
         let mut layer = Layer::default();
+        // The stage after the pipe that follows a group, by each command of
+        // the group that prints into that pipe. The walk meets a group
+        // before the commands that it holds.
+        let mut readers = HashMap::new();
         let mut stack = vec![(root, 0)];
         while let Some((n, d)) = stack.pop() {
             self.report.evidence.position.row = n.start_position().row + 1;
@@ -5505,7 +5613,8 @@ impl Scan {
                         self.report.evidence.position.span =
                             Some(parsed.span(n.start_byte(), last.end_byte()));
                     }
-                    self.command(n, &hung, s, at, depth, &mut layer);
+                    let reader = readers.get(&n.id()).copied();
+                    self.command(n, &hung, s, (at, depth), &mut layer, reader);
                 }
                 "concatenation"
                     if n.parent().is_some_and(|p| p.kind() == "command_name")
@@ -5549,6 +5658,9 @@ impl Scan {
                 // is set for it to the commands inside.
                 kind if holds_commands(kind) => {
                     self.group_input(n, s, (at, depth), &mut layer);
+                    if let Some(next) = onward(n, s, self.deadline).next {
+                        group_senders(n, next, s, self.deadline, &mut readers);
+                    }
                     self.report.partial(at);
                 }
                 // The command after a `;` or a `|` on the line where a
@@ -5742,16 +5854,19 @@ impl Scan {
     }
 
     /// `hung` holds the words of the command `n` that the grammar hung on the
-    /// redirects after it.
+    /// redirects after it. `at` is its line and its depth. `reader` is the
+    /// stage after the pipe that follows a group around the command, where
+    /// what the command prints goes into that pipe.
     fn command(
         &mut self,
         n: Node<'_>,
         hung: &[Node<'_>],
         s: &str,
-        line: usize,
-        depth: usize,
+        at: (usize, usize),
         layer: &mut Layer,
+        reader: Option<Node<'_>>,
     ) {
+        let (line, depth) = at;
         let text = |node: Node<'_>| &s[node.byte_range()];
         let Some(cmd) = n.child_by_field_name("name") else {
             self.report.partial(line);
@@ -6024,33 +6139,11 @@ impl Scan {
             }
         }
         let has = |v: &str| args.contains(&v);
-        let piped = |stage: Node<'_>| stage.parent().is_some_and(|p| p.kind() == "pipeline");
-        // The grammar wraps a redirect around its command and the stages before
-        // it. That wrapper is then the stage whose output this command prints.
-        // After `a && b` the grammar wraps the redirect around the two
-        // together, and hangs a here-document on them. A shell gives either
-        // to `b`, so the statement around a list is asked for its last part,
-        // at each list around it: the command, or the pipeline that it ends.
-        // `!` turns the status of a whole pipeline around, and the grammar
-        // reads it with the first stage alone, which is then the stage that
-        // the pipe follows.
-        let sender = n
-            .parent()
-            .filter(|p| p.kind() == "negated_command")
-            .unwrap_or(n);
-        let ending = sender
-            .parent()
-            .filter(|p| p.kind() == "pipeline" && sender.next_named_sibling().is_none());
-        let mut part = ending.unwrap_or(sender);
-        let mut around = part.parent();
-        while let Some(list) = around.filter(|list| {
-            list.kind() == "list" && last_stage(*list).is_some_and(|last| last.id() == part.id())
-        }) {
-            (part, around) = (list, list.parent());
-        }
-        let redirected = around.filter(|p| piped(*p) && rules::keeps_output(*p, s, self.deadline));
-        let stage = redirected.unwrap_or(sender);
-        let next = stage.next_named_sibling().filter(|_| piped(stage));
+        let Onward {
+            around,
+            redirected,
+            next,
+        } = onward(n, s, self.deadline);
         // A pipe that follows the start of a here-document hangs on that
         // here-document, with the stage after it.
         let hung_next = match next {
@@ -6058,6 +6151,13 @@ impl Scan {
             Some(_) => None,
         };
         let next = next.or(hung_next);
+        // A group, an `if`, a loop or a `case` that a pipe follows hands what
+        // its commands print to the stage after that pipe.
+        let group_next = match next {
+            None => reader,
+            Some(_) => None,
+        };
+        let next = next.or(group_next);
         // The next stage's name, when it runs what this command prints.
         let mut destination = None;
         // Behind `xargs`, the next stage takes this output as arguments.
@@ -6101,9 +6201,11 @@ impl Scan {
             }
             _ => None,
         };
-        // The installer preview does not look through a redirect.
+        // The installer preview does not look through a redirect, nor out of
+        // a group.
         let to_shell = redirected.is_none()
             && hung_next.is_none()
+            && group_next.is_none()
             && destination.as_ref().is_some_and(|(name, _)| shell(name));
         let (mut inner, mut ancestor) = (n, n.parent());
         let mut substitution = false;
