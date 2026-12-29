@@ -2875,11 +2875,13 @@ fn assigns(n: Node<'_>) -> bool {
 /// of the outermost of these. None where no word hangs on a redirect of the
 /// statement, as in `! x=1 > /dev/null`.
 fn after_assignment(statement: Node<'_>, s: &str) -> Option<(usize, usize)> {
+    // Asked first: a command may have thousands of redirects, or of words
+    // after one, and they are looked through only for an assignment.
+    let part = trailing(statement).filter(|part| assigns(*part))?;
     let mut cursor = statement.walk();
     statement
         .children_by_field_name("redirect", &mut cursor)
         .find(|redirect| !hung(*redirect, s).is_empty())?;
-    let part = trailing(statement).filter(|part| assigns(*part))?;
     // The parents are looked up only for the few statements that reach here.
     let mut whole = statement;
     while let Some(parent) = whole.parent() {
