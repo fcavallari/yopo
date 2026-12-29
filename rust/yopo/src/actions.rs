@@ -203,18 +203,12 @@ fn sensitive(name: &str, args: &[&str]) -> bool {
         }),
         "pbpaste" => true,
         "cat" | "cp" | "mv" | "sqlite3" | "tar" | "zip" | "scp" | "rsync" | "ditto" | "find"
-        | "curl" => args.iter().any(|a| {
-            matches!(
-                basename(a),
-                "Login Data"
-                    | "Cookies"
-                    | "logins.json"
-                    | "key4.db"
-                    | "Cookies.binarycookies"
-                    | "wallet.dat"
-            ) || a.contains("/Electrum/wallets/")
-                || a.contains("/Exodus/exodus.wallet/")
-        }),
+        | "curl" => args
+            .iter()
+            .zip(super::rules::pattern_words(name, args))
+            .any(|(word, looked_for)| {
+                !looked_for && (super::rules::browser_file(word) || super::rules::wallet_file(word))
+            }),
         _ => false,
     }
 }

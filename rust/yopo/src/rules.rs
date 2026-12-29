@@ -87,47 +87,121 @@ pub(crate) fn path_text(word: &str) -> String {
     text
 }
 
-pub(crate) fn credential_file(path: &str) -> bool {
-    // A relative path names the same store as one below a folder.
-    let path = if path.starts_with('/') {
-        Cow::Borrowed(path)
+/// A path, or a part of one, as it is compared: as it is written, or with
+/// `any_case` with the case of its letters folded as the file system of macOS
+/// folds it, where `ſ` opens a name with `s` and `ß` one with `ss`.
+fn compared(text: &str, any_case: bool) -> Cow<'_, str> {
+    if !any_case {
+        Cow::Borrowed(text)
+    } else if text.is_ascii() {
+        Cow::Owned(text.to_ascii_lowercase())
     } else {
-        Cow::Owned(format!("/{path}"))
-    };
-    let ends = |suffixes: &[&str]| suffixes.iter().any(|suffix| path.ends_with(suffix));
-    (path.contains("/.ssh/id_") && !path.ends_with(".pub"))
+        // Down first, as `ẞ` has no other upper case, and up and down again
+        // for the letters that have no other lower case.
+        Cow::Owned(text.to_lowercase().to_uppercase().to_lowercase())
+    }
+}
+
+/// The names among the stores that macOS writes with capitals. All the others
+/// are written in lower case.
+struct Capitals {
+    keychains: &'static str,
+    electrum: &'static str,
+    exodus: &'static str,
+    login_data: &'static str,
+    binary_cookies: &'static str,
+}
+
+/// Those names as they are written, or folded to compare them in any case.
+fn capitals(any_case: bool) -> &'static Capitals {
+    if any_case {
+        &Capitals {
+            keychains: "/keychains/",
+            electrum: "/electrum/wallets/",
+            exodus: "/exodus/exodus.wallet/",
+            login_data: "/login data",
+            binary_cookies: "/cookies.binarycookies",
+        }
+    } else {
+        &Capitals {
+            keychains: "/Keychains/",
+            electrum: "/Electrum/wallets/",
+            exodus: "/Exodus/exodus.wallet/",
+            login_data: "/Login Data",
+            binary_cookies: "/Cookies.binarycookies",
+        }
+    }
+}
+
+/// Whether `path` ends in `name`, which starts with `/`, or is that name with
+/// no folder in front of it.
+fn ends_in(path: &str, name: &str) -> bool {
+    path.ends_with(name) || path == &name[1..]
+}
+
+/// Whether `part`, which starts with `/`, stands in `path`, or the path starts
+/// with it with no folder in front.
+fn holds(path: &str, part: &str) -> bool {
+    path.contains(part) || path.starts_with(&part[1..])
+}
+
+pub(crate) fn credential_file(path: &str) -> bool {
+    credential(path, true)
+}
+
+fn credential(path: &str, any_case: bool) -> bool {
+    let seen = compared(path, any_case);
+    let ends = |names: &[&str]| names.iter().any(|name| ends_in(&seen, name));
+    // A key is asked whether it is a public one as the name is written too,
+    // so `id_rsa.PUB` is not let through.
+    let key = |path: &str| holds(path, "/.ssh/id_") && !path.ends_with(".pub");
+    key(path)
+        || (*seen != *path && key(&seen))
         || ends(&[
             "/.aws/credentials",
             "/.kube/config",
             "/.netrc",
             "/.gnupg/secring.gpg",
         ])
-        || path.contains("/.gnupg/private-keys-v1.d")
-        || (path.contains("/.config/gcloud/")
-            && ends(&[
-                "credentials.db",
-                "access_tokens.db",
-                "application_default_credentials.json",
-            ]))
-        || (path.contains("/Keychains/") && ends(&[".keychain-db", ".keychain"]))
+        || holds(&seen, "/.gnupg/private-keys-v1.d")
+        || (holds(&seen, "/.config/gcloud/")
+            && (seen.ends_with("credentials.db")
+                || seen.ends_with("access_tokens.db")
+                || seen.ends_with("application_default_credentials.json")))
+        || (holds(&seen, capitals(any_case).keychains)
+            && (seen.ends_with(".keychain-db") || seen.ends_with(".keychain")))
 }
 
 pub(crate) fn browser_file(path: &str) -> bool {
+    browser(path, true)
+}
+
+fn browser(path: &str, any_case: bool) -> bool {
+    let seen = compared(path, any_case);
+    let names = capitals(any_case);
     [
-        "/Login Data",
-        "/Cookies",
+        names.login_data,
         "/logins.json",
         "/key4.db",
-        "/Cookies.binarycookies",
+        names.binary_cookies,
     ]
     .iter()
-    .any(|file| path.ends_with(file))
+    .any(|file| ends_in(&seen, file))
+        || ends_in(path, "/Cookies")
+        // `cookies` is a word for code and folders, so in any case it is a
+        // store only below a `Library` folder, where macOS keeps what
+        // browsers hold.
+        || (any_case && seen.ends_with("/cookies") && holds(&seen, "/library/"))
 }
 
 pub(crate) fn wallet_file(path: &str) -> bool {
-    path.ends_with("/wallet.dat")
-        || path.contains("/Electrum/wallets/")
-        || path.contains("/Exodus/exodus.wallet/")
+    wallet(path, true)
+}
+
+fn wallet(path: &str, any_case: bool) -> bool {
+    let seen = compared(path, any_case);
+    let names = capitals(any_case);
+    ends_in(&seen, "/wallet.dat") || holds(&seen, names.electrum) || holds(&seen, names.exodus)
 }
 
 /// Whether the path is a credential, browser or wallet store.
@@ -368,6 +442,69 @@ pub(crate) enum Named {
     Privacy,
 }
 
+/// Which of the words are names that the command looks for or leaves out, as
+/// behind `find -name` and `--exclude`, and so no files that it reads.
+pub(crate) fn pattern_words(name: &str, args: &[&str]) -> Vec<bool> {
+    let mut before = "";
+    // `zip` takes every name behind `-x` or `-i`, up to the next option.
+    let mut listed = false;
+    args.iter()
+        .map(|&word| {
+            let looked_for = match name {
+                "find" => matches!(
+                    before,
+                    "-name"
+                        | "-iname"
+                        | "-path"
+                        | "-ipath"
+                        | "-wholename"
+                        | "-iwholename"
+                        | "-regex"
+                        | "-iregex"
+                ),
+                "tar" | "rsync" | "ditto" => {
+                    matches!(before, "--exclude" | "--include" | "--filter")
+                }
+                "zip" => listed && !word.starts_with('-'),
+                _ => false,
+            };
+            if word.starts_with('-') {
+                listed = matches!(word, "-x" | "-i" | "--exclude" | "--include");
+            }
+            before = word;
+            looked_for
+        })
+        .collect()
+}
+
+/// Whether a command names a browser or wallet file with a word, where
+/// `looked_for` says that it is one of `pattern_words`. A name with no folder
+/// in front of it is one only where the command takes it for a file: behind
+/// `grep` it can be what is searched for, and behind `find -name` what is
+/// looked for.
+fn names_browser_or_wallet(name: &str, looked_for: bool, path: &str) -> bool {
+    let read = path.contains('/')
+        || (!looked_for
+            && matches!(
+                name,
+                "" | "cat"
+                    | "cp"
+                    | "mv"
+                    | "tar"
+                    | "zip"
+                    | "ditto"
+                    | "rsync"
+                    | "sqlite3"
+                    | "scp"
+                    | "curl"
+                    | "find"
+                    | "ls"
+                    | "echo"
+                    | "printf"
+            ));
+    read && (browser(path, !looked_for) || wallet(path, !looked_for))
+}
+
 /// The sorts of sensitive file named by a command that reads or copies files,
 /// each once, in the order the words name them. `args` and `raw` are the same
 /// words, with and without their surrounding quotes removed.
@@ -404,12 +541,19 @@ pub(crate) fn sensitive_files(name: &str, args: &[&str], raw: &[&str]) -> Vec<Na
     } else {
         None
     };
+    let patterns = pattern_words(name, args);
     for (i, (arg, word)) in args.iter().zip(raw).enumerate() {
         let path = path_text(word);
-        if browser_file(arg) || browser_file(&path) {
+        // A name that is only looked for or left out is compared with its
+        // case, and with no folder in front of it is no file.
+        let looked_for = patterns[i];
+        let read = |path: &str| path.contains('/') || !looked_for;
+        let browser_at = |path: &str| read(path) && browser(path, !looked_for);
+        let wallet_at = |path: &str| read(path) && wallet(path, !looked_for);
+        if browser_at(arg) || browser_at(&path) {
             note(Named::Browser);
         }
-        if wallet_file(arg) || wallet_file(&path) {
+        if wallet_at(arg) || wallet_at(&path) {
             note(Named::Wallet);
         }
         // A file argument is written as a path, which leaves out options
@@ -417,7 +561,7 @@ pub(crate) fn sensitive_files(name: &str, args: &[&str], raw: &[&str]) -> Vec<Na
         if !path.starts_with(['/', '~', '.', '$']) {
             continue;
         }
-        if destination != Some(i) && !identity(i) && credential_file(&path) {
+        if destination != Some(i) && !identity(i) && credential(&path, !looked_for) {
             note(Named::Credential);
         }
         if path.ends_with("/TCC.db") {
@@ -1518,7 +1662,10 @@ fn command_reads_store(command: Node<'_>, stage: &Stage<'_>, s: &str, deadline: 
     if !matches!(stage.name.as_str(), "tee" | "tr") && stage.words.iter().any(store) {
         return true;
     }
-    super::input_files(command, s).iter().any(store)
+    // A redirect names a file, however the name is written.
+    super::input_files(command, s)
+        .iter()
+        .any(|file| store_file(&path_text(&s[file.byte_range()])))
 }
 
 /// The statements of the command substitutions among the parts of `word`,
@@ -1813,22 +1960,34 @@ fn here_text_holds_store(n: Node<'_>, s: &str, deadline: Instant) -> bool {
 /// Whether the path is a folder that holds credentials or wallets, or every
 /// file in one, as in `~/.ssh` and `~/.ssh/*`.
 fn store_folder(path: &str) -> bool {
-    let path = path.trim_end_matches('*').trim_end_matches('/');
-    [
-        ".ssh",
-        ".aws",
-        ".gnupg",
-        ".kube",
-        ".config/gcloud",
-        "Keychains",
-        "Electrum/wallets",
-        "Exodus/exodus.wallet",
-    ]
-    .iter()
-    .any(|folder| {
-        path.strip_suffix(folder)
-            .is_some_and(|before| before.is_empty() || before.ends_with('/'))
-    })
+    folder(path, true)
+}
+
+fn folder(path: &str, any_case: bool) -> bool {
+    let written = path.trim_end_matches('*').trim_end_matches('/');
+    let path = compared(written, any_case);
+    // `keychains` too is a word for code, so in another case than macOS
+    // writes it, it is a store only below a `Library` folder.
+    let worded = path.ends_with("keychains")
+        && !written.ends_with("Keychains")
+        && !holds(&path, "/library/");
+    let names = capitals(any_case);
+    !worded
+        && [
+            ".ssh",
+            ".aws",
+            ".gnupg",
+            ".kube",
+            ".config/gcloud",
+            names.keychains.trim_matches('/'),
+            names.electrum.trim_matches('/'),
+            names.exodus.trim_matches('/'),
+        ]
+        .iter()
+        .any(|folder| {
+            path.strip_suffix(folder)
+                .is_some_and(|before| before.is_empty() || before.ends_with('/'))
+        })
 }
 
 /// Whether a file name alone, as `find` is given it to look for, is that of a
@@ -1844,22 +2003,26 @@ fn store_name(name: &str, fold: bool) -> bool {
     if name.contains(['/', '$', '`']) {
         return false;
     }
-    let named = |name: &str| {
-        let key = name == "id_"
+    let key = |name: &str| {
+        let kind = name == "id_"
             || ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "id_xmss"]
                 .iter()
                 .any(|key| name.starts_with(key));
-        (key && !name.ends_with(".pub"))
-            || ["/", "/.aws/", "/.gnupg/", "/.config/gcloud/", "/Keychains/"]
-                .iter()
-                .any(|folder| store_file(&format!("{folder}{name}")))
+        kind && !name.ends_with(".pub")
     };
-    named(name)
+    // As in `credential`, a public key is asked of the name as written too.
+    key(name)
+        || (fold && key(&compared(name, true)))
+        || ["/", "/.aws/", "/.gnupg/", "/.config/gcloud/", "/Keychains/"]
+            .iter()
+            .any(|folder| {
+                let path = format!("{folder}{name}");
+                credential(&path, fold) || browser(&path, fold) || wallet(&path, fold)
+            })
         || (fold
-            && (named(&name.to_lowercase())
-                || ["Login Data", "Cookies", "Cookies.binarycookies"]
-                    .iter()
-                    .any(|file| file.eq_ignore_ascii_case(name))))
+            && ["Login Data", "Cookies", "Cookies.binarycookies"]
+                .iter()
+                .any(|file| compared(file, true) == compared(name, true)))
 }
 
 /// Whether a word of a command names a store: a credential, browser or wallet
@@ -1871,12 +2034,16 @@ fn store_name(name: &str, fold: bool) -> bool {
 fn names_store(name: &str, words: &[Node<'_>], s: &str) -> bool {
     let mut before = String::new();
     let mut test = String::new();
-    words.iter().any(|word| {
-        let path = path_text(&s[word.byte_range()]);
-        let named = credential_file(&path)
-            || browser_file(&path)
-            || wallet_file(&path)
-            || store_folder(&path)
+    let raw: Vec<_> = words.iter().map(|word| &s[word.byte_range()]).collect();
+    let args: Vec<_> = raw.iter().map(|a| literal(a).unwrap_or(a)).collect();
+    let patterns = pattern_words(name, &args);
+    raw.iter().zip(patterns).any(|(word, looked_for)| {
+        let path = path_text(word);
+        // What `find -name` looks for is compared with its case, and
+        // `store_name` below folds it for `-iname`.
+        let named = credential(&path, !looked_for)
+            || names_browser_or_wallet(name, looked_for, &path)
+            || folder(&path, !looked_for)
             || (name == "find"
                 && matches!(test.as_str(), "-name" | "-iname")
                 && !matches!(before.as_str(), "!" | "-not")
