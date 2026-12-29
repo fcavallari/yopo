@@ -558,7 +558,30 @@ fn stage_node(stage: Node<'_>) -> Option<Node<'_>> {
             command = last_stage(command)?;
         }
     }
-    Some(command).filter(|p| p.kind() == "command")
+    // `!` turns the status of a pipeline around, and the grammar reads it
+    // with the first stage alone: the stage runs the command behind it.
+    Some(super::positive(command)).filter(|p| p.kind() == "command")
+}
+
+/// The command that prints into the pipe after the stage `stage`, where the
+/// grammar wraps a redirect that follows `a && b` around the two together:
+/// `b`, or the last stage of the pipeline that `b` is, and then that pipeline
+/// with it. A shell gives the redirect to `b`, and the pipe carries what `b`
+/// prints.
+fn listed_stage<'t>(stage: Node<'t>, s: &str) -> Option<(Node<'t>, Option<Node<'t>>, Stage<'t>)> {
+    let mut part = Some(stage)
+        .filter(|stage| stage.kind() == "redirected_statement")?
+        .child_by_field_name("body")
+        .filter(|body| body.kind() == "list")?;
+    while part.kind() == "list" {
+        part = last_stage(part)?;
+    }
+    let inner = Some(part).filter(|part| part.kind() == "pipeline");
+    let command = stage_node(match inner {
+        Some(pipeline) => last_stage(pipeline)?,
+        None => part,
+    })?;
+    unwrapped_stage(command, s).map(|stage| (command, inner, stage))
 }
 
 /// Whether the options of `grep` ask for a count, as `getopt` reads them: a
@@ -1564,8 +1587,17 @@ impl Feeds {
                                     && matches!(stage.name.as_str(), "echo" | "printf")
                                     && prints_store(*before, s, deadline))
                             }
-                            // A group, an `if`, a loop or a `case`.
-                            None => sends && prints_store(*before, s, deadline),
+                            // A group, an `if`, a loop or a `case`. Or the
+                            // commands of a list that a redirect follows,
+                            // where the last one prints into the pipe.
+                            None => {
+                                (sends && prints_store(*before, s, deadline))
+                                    || listed_stage(*before, s).is_some_and(
+                                        |(command, _, stage)| {
+                                            command_reads_store(command, &stage, s, deadline)
+                                        },
+                                    )
+                            }
                         };
                     if prints {
                         let stages = if reads {
@@ -1588,14 +1620,24 @@ impl Feeds {
                 // where a wrapper stands in front of the `xargs` of a shell.
                 let worded = takes_words(child, command.as_ref(), s);
                 let mut names = false;
-                if let Some((before, Some(stage))) = previous {
-                    if worded || passes || loops {
+                if worded || passes || loops {
+                    // The command of the stage before, with the pipeline
+                    // that a redirect on it wraps. Where the redirect wraps
+                    // a list, it is the last command of the list.
+                    let naming = match previous {
+                        Some((before, Some(stage))) => Some((wrapped_pipeline(before), stage)),
+                        Some((before, None)) => {
+                            listed_stage(before, s).map(|(_, inner, stage)| (inner, stage))
+                        }
+                        None => None,
+                    };
+                    if let Some((inner, stage)) = naming {
                         names = carried || names_store(&stage.name, &stage.words, s);
                         // A redirect on the stage before wraps the stages
                         // that feed it.
                         if !names
                             && passes_lines(&stage, s)
-                            && let Some(inner) = wrapped_pipeline(before)
+                            && let Some(inner) = inner
                         {
                             names = self.names_leave(inner, s, deadline)?;
                         }
