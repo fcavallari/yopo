@@ -919,14 +919,32 @@ fn named_file<'a>(option: &str, value: &'a str) -> Option<&'a str> {
 }
 
 /// The files that the value of an upload option names: the one that
-/// `named_file` reads, and for a form field those of the list that it takes.
-/// That one comes first and stays, so the others can only add to a reading.
+/// `named_file` reads, and for a form field those of the list that it takes
+/// and those that hold its headers. The first comes first and stays, so the
+/// others can only add to a reading.
 fn named_files<'a>(option: &str, value: &'a str) -> Vec<&'a str> {
     let mut files: Vec<_> = named_file(option, value).into_iter().collect();
     if is_form(option) {
         files.extend(listed_files(value));
+        files.extend(header_files(value));
     }
     files
+}
+
+/// The files whose lines a form field of `curl` sends as its headers, as in
+/// `f=@a;headers=@b` and `f=text;headers=<b`. In quotes the value of
+/// `headers` is a header as it is written, and `-` is not standard input here.
+/// A `;` or a `,` in quotes is not told apart, which can only name more.
+fn header_files(value: &str) -> impl Iterator<Item = &str> {
+    value.split([';', ',']).skip(1).filter_map(|part| {
+        let (setting, held) = part.trim_start().split_once('=')?;
+        let file = held.strip_prefix(['@', '<'])?.trim();
+        let file = file
+            .strip_prefix('"')
+            .and_then(|f| f.strip_suffix('"'))
+            .unwrap_or(file);
+        (setting.eq_ignore_ascii_case("headers") && file != "-").then_some(file)
+    })
 }
 
 /// The files of the list that a form field of `curl` names behind `@`, as in
