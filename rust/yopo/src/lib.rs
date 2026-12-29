@@ -345,6 +345,7 @@ pub(crate) fn analyze_local(input: &str, input_kind: Input) -> Report {
         handed_names: None,
         public_keys_only: matches!(input_kind, Input::Shell)
             && public_keys::sends_only_public_keys(input),
+        globs_left: rules::GLOBBED_NAMES,
         fed_store: false,
         own_shell: true,
         unread: false,
@@ -387,6 +388,8 @@ struct Scan {
     /// `ssh`, which the names of the folder they stand in do not make one of a
     /// store.
     public_keys_only: bool,
+    /// How many more names may be made of the globs of files to upload.
+    globs_left: usize,
     /// Whether the standard input of the layer being read is what a store
     /// holds: the layer is the code of a shell, or a command that `find`
     /// runs, and a stage before that shell or that `find` prints a store. A
@@ -5689,6 +5692,7 @@ impl Scan {
             handed_names: self.handed_names.clone(),
             // A text with more than one line is more than that upload.
             public_keys_only: false,
+            globs_left: self.globs_left,
             fed_store: self.fed_store,
             own_shell: self.own_shell,
             unread: false,
@@ -5698,6 +5702,9 @@ impl Scan {
         apart.layer(line, depth + 1, Some(at));
         apart.runs_of_find();
         if apart.report.findings.iter().all(|f| f.id == "partial") {
+            // The line is not read again, so what it took is spent. Where it
+            // is read again below, that reading spends it.
+            self.globs_left = apart.globs_left;
             if apart.unread {
                 self.unread(at);
             }

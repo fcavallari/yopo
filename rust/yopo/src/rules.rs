@@ -918,8 +918,224 @@ fn named_file<'a>(option: &str, value: &'a str) -> Option<&'a str> {
     named.split(';').next()
 }
 
+/// The files that the value of an upload option names: the one that
+/// `named_file` reads, and for a form field those of the list that it takes.
+/// That one comes first and stays, so the others can only add to a reading.
+fn named_files<'a>(option: &str, value: &'a str) -> Vec<&'a str> {
+    let mut files: Vec<_> = named_file(option, value).into_iter().collect();
+    if is_form(option) {
+        files.extend(listed_files(value));
+    }
+    files
+}
+
+/// The files of the list that a form field of `curl` names behind `@`, as in
+/// `f=@a,b;type=text/plain,c`. A `;` starts a setting of the file in front of
+/// it, and a quote holds a name together only where the name starts with it.
+/// After `<`, and in a value that is written out, there is no list.
+fn listed_files(value: &str) -> Vec<&str> {
+    let Some(mut rest) = value
+        .split_once('=')
+        .and_then(|(_, content)| content.strip_prefix('@'))
+    else {
+        return Vec::new();
+    };
+    let (mut files, mut is_file) = (Vec::new(), true);
+    loop {
+        // A part that starts with a quote ends at the quote that closes it.
+        let quoted = rest.trim_start().strip_prefix('"');
+        let skip = quoted
+            .and_then(|part| closing_quote(part).map(|at| rest.len() - part.len() + at))
+            .unwrap_or(0);
+        let end = rest[skip..].find([',', ';']).map(|at| at + skip);
+        let part = rest[..end.unwrap_or(rest.len())].trim();
+        if is_file {
+            let unquoted = part.strip_prefix('"').and_then(|p| p.strip_suffix('"'));
+            files.push(unquoted.unwrap_or(part));
+        }
+        let Some(end) = end else {
+            return files;
+        };
+        is_file = rest[end..].starts_with(',');
+        rest = &rest[end + 1..];
+    }
+}
+
+/// The place of the first quote that no backslash escapes.
+fn closing_quote(text: &str) -> Option<usize> {
+    let mut escaped = false;
+    text.char_indices()
+        .find(|&(_, c)| {
+            let closes = c == '"' && !escaped;
+            escaped = c == '\\' && !escaped;
+            closes
+        })
+        .map(|(at, _)| at)
+}
+
+/// The most names that are made of the globs of files to upload, over one
+/// text.
+pub(crate) const GLOBBED_NAMES: usize = 10_000;
+
+/// No system opens a longer path.
+const PATH_LIMIT: usize = 4096;
+
+/// What a set in braces or a range in brackets at the start of `text` stands
+/// for, and the length of what is written for it.
+fn glob(text: &str) -> Option<(Glob<'_>, usize)> {
+    let close = match text.chars().next()? {
+        '{' => '}',
+        '[' => ']',
+        _ => return None,
+    };
+    let end = text.find(close)?;
+    let inner = &text[1..end];
+    if close == '}' {
+        // `curl` refuses an empty set and one inside another, and `{}` is what
+        // `xargs` replaces.
+        return (!inner.is_empty() && !inner.contains(['{', '[']))
+            .then(|| (Glob::Set(inner), end + 1));
+    }
+    let (ends, step) = match inner.split_once(':') {
+        Some((ends, step)) => (ends, step.parse().ok().filter(|&step| step > 0)?),
+        None => (inner, 1u64),
+    };
+    let (from, to) = ends.split_once('-')?;
+    let letter = |end: &str| match end.as_bytes() {
+        [byte] if byte.is_ascii_alphabetic() => Some(u64::from(*byte)),
+        _ => None,
+    };
+    let number = |end: &str| {
+        let digits = !end.is_empty() && end.bytes().all(|byte| byte.is_ascii_digit());
+        digits.then(|| end.parse::<u64>().ok()).flatten()
+    };
+    let (first, last, width) = match (letter(from), letter(to)) {
+        (Some(first), Some(last)) => (first, last, None),
+        _ => {
+            // A number that is written with a zero keeps its width.
+            let width = if from.starts_with('0') { from.len() } else { 0 };
+            (number(from)?, number(to)?, Some(width))
+        }
+    };
+    (first <= last).then_some((
+        Glob::Range {
+            first,
+            last,
+            step,
+            width,
+        },
+        end + 1,
+    ))
+}
+
+enum Glob<'a> {
+    /// The items between braces, with the `,` between them.
+    Set(&'a str),
+    /// The numbers or, where there is no width, the letters of a range.
+    Range {
+        first: u64,
+        last: u64,
+        step: u64,
+        width: Option<usize>,
+    },
+}
+
+impl Glob<'_> {
+    fn count(&self) -> usize {
+        match self {
+            Glob::Set(items) => items.split(',').count(),
+            Glob::Range {
+                first, last, step, ..
+            } => usize::try_from((last - first) / step)
+                .map_or(usize::MAX, |count| count.saturating_add(1)),
+        }
+    }
+
+    /// Ask it only of a glob whose count is within the budget.
+    fn choices(&self) -> Vec<String> {
+        match *self {
+            Glob::Set(items) => items.split(',').map(str::to_owned).collect(),
+            Glob::Range {
+                first,
+                last,
+                step,
+                width,
+            } => (0..self.count() as u64)
+                .map(|at| first + at * step)
+                .filter(|&value| value <= last)
+                .map(|value| match width {
+                    Some(width) => format!("{value:0width$}"),
+                    None => char::from(value as u8).to_string(),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// The names that `curl -T` makes of one that holds sets or ranges, as
+/// `{a,b}` and `report[1-3].pdf` do: none where the option is another or the
+/// name holds neither. `None` where they are more than `left`, which is what
+/// remains for the whole text. A `\` keeps a brace or a bracket as written,
+/// and `${…}` is a variable of the shell. `-g`, which turns this off, is not
+/// asked.
+fn globbed_names(option: &str, value: &str, left: &mut usize) -> Option<Vec<String>> {
+    if !(option.starts_with("-T") || option.starts_with("--upload-file"))
+        || !value.contains(['{', '['])
+    {
+        return Some(Vec::new());
+    }
+    fn append(names: &mut Vec<String>, text: &str) {
+        names.retain(|name| name.len() + text.len() <= PATH_LIMIT);
+        for name in names {
+            name.push_str(text);
+        }
+    }
+    let mut names = vec![String::new()];
+    let mut count = 1usize;
+    let mut literal = String::new();
+    let mut rest = value;
+    while let Some(c) = rest.chars().next() {
+        if let Some(escaped) = rest.strip_prefix('\\').and_then(|after| {
+            after
+                .chars()
+                .next()
+                .filter(|&next| matches!(next, '{' | '}' | '[' | ']'))
+        }) {
+            literal.push(escaped);
+            rest = &rest[2..];
+        } else if rest.starts_with("${") {
+            let end = rest.find('}').map_or(rest.len(), |at| at + 1);
+            literal.push_str(&rest[..end]);
+            rest = &rest[end..];
+        } else if let Some((glob, length)) = glob(rest) {
+            count = count
+                .checked_mul(glob.count())
+                .filter(|&count| count <= *left)?;
+            append(&mut names, &literal);
+            literal.clear();
+            let choices = glob.choices();
+            names = names
+                .iter()
+                .flat_map(|name| {
+                    choices
+                        .iter()
+                        .filter(|choice| name.len() + choice.len() <= PATH_LIMIT)
+                        .map(move |choice| format!("{name}{choice}"))
+                })
+                .collect();
+            rest = &rest[length..];
+        } else {
+            literal.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    append(&mut names, &literal);
+    *left -= count;
+    Some(names)
+}
+
 /// Whether the value of an upload option reads standard input in a way that
-/// `upload_argument` does not report: the file that the option names is a path
+/// `upload_argument` does not report: a file that the option names is a path
 /// of standard input, is `-` in a form field or in a file option of `wget`, or
 /// is `.`, which `curl -T` reads as it reads `-`.
 fn reads_stdin(option: &str, value: &str) -> bool {
@@ -927,8 +1143,8 @@ fn reads_stdin(option: &str, value: &str) -> bool {
     if option.starts_with("--post-data") || option.starts_with("--body-data") {
         return false;
     }
-    let file = named_file(option, value);
-    if file.is_some_and(standard_input) {
+    let files = named_files(option, value);
+    if files.iter().any(|file| standard_input(file)) {
         return true;
     }
     if option.starts_with("--data-urlencode") {
@@ -938,7 +1154,7 @@ fn reads_stdin(option: &str, value: &str) -> bool {
         return value == ".";
     }
     (is_form(option) || option.starts_with("--post-file") || option.starts_with("--body-file"))
-        && file == Some("-")
+        && files.contains(&"-")
 }
 
 /// What a `curl` or `wget` command sends.
@@ -1364,9 +1580,15 @@ fn value_holds_store(
     let read = if stands(word) {
         (file == Some(value)).then_some(*word)
     } else {
+        // The name is still to come where the value ends at the mark of a
+        // file, or at the `,` in front of the next one of a list.
         words
             .get(held + 1)
-            .filter(|next| file == Some("") && stands(next) && next.start_byte() == word.end_byte())
+            .filter(|next| {
+                named_files(option, value).contains(&"")
+                    && stands(next)
+                    && next.start_byte() == word.end_byte()
+            })
             .copied()
     };
     if read.is_some_and(|inner| prints_store(inner, s, deadline)) {
@@ -2230,7 +2452,16 @@ impl Scan {
                 uploads = true;
                 sends |= !lists.contains(&at);
                 stdin |= from_stdin || reads_stdin(option, value);
-                sensitive |= named_file(option, value).is_some_and(store_file);
+                sensitive |= named_files(option, value).into_iter().any(store_file);
+                match globbed_names(option, value, &mut self.globs_left) {
+                    Some(names) => {
+                        sensitive |= names.iter().any(|name| store_file(name));
+                        stdin |= names
+                            .iter()
+                            .any(|name| matches!(name.as_str(), "-" | ".") || standard_input(name));
+                    }
+                    None => self.report.partial(line),
+                }
                 if !sensitive && let Some(nodes) = nodes {
                     // A long option holds its value behind a `=`, a short one
                     // right behind its letter.
@@ -2326,7 +2557,7 @@ impl Scan {
                         .filter(|(_, value, own)| *own && *value == placeholder.text);
                     (
                         whole.clone().next().is_some(),
-                        whole.any(|(option, value, _)| named_file(option, value) == Some(*value)),
+                        whole.any(|(option, value, _)| named_files(option, value).contains(value)),
                     )
                 }
                 Some(placeholder) => (
@@ -2334,8 +2565,9 @@ impl Scan {
                         .iter()
                         .any(|(_, value, _)| value.contains(&placeholder.text)),
                     values.iter().any(|(option, value, _)| {
-                        named_file(option, value)
-                            .is_some_and(|path| path.contains(&placeholder.text))
+                        named_files(option, value)
+                            .iter()
+                            .any(|path| path.contains(&placeholder.text))
                     }),
                 ),
                 None => (
@@ -2363,7 +2595,7 @@ impl Scan {
             let files = || {
                 values
                     .iter()
-                    .filter_map(|(option, value, _)| named_file(option, value))
+                    .flat_map(|(option, value, _)| named_files(option, value))
             };
             sensitive = self
                 .handed_names
