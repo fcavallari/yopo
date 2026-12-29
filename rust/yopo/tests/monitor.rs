@@ -106,6 +106,9 @@ fn prose_that_starts_with_a_wrapper_name_stays_silent() {
         "builtin commands are listed below",
         "noglob turns off filename generation",
         "nocorrect is a zsh word",
+        "ionice sets the priority for the disk",
+        "chroot changes the root folder",
+        "unbuffer turns off buffering",
     ] {
         assert_eq!(monitor_classify(input.as_bytes()), 0, "{input}");
     }
@@ -122,6 +125,9 @@ fn a_wrapper_name_alone_selects_the_shell() {
         ("arch -x86_64 security dump-keychain", 2),
         ("xargs security dump-keychain", 2),
         ("nohup security dump-keychain", 2),
+        ("ionice -c3 security dump-keychain", 2),
+        ("chroot / security dump-keychain", 2),
+        ("unbuffer security dump-keychain", 2),
         ("noglob security dump-keychain", 2),
         ("nocorrect security dump-keychain", 2),
         ("builtin eval security dump-keychain", 2),
