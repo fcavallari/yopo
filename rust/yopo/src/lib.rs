@@ -675,6 +675,118 @@ fn broken_words(root: Node<'_>, s: &str, deadline: Instant) -> Vec<usize> {
     found
 }
 
+/// Whether the grammar read the `}` that ends the group `n`.
+fn closed(n: Node<'_>) -> bool {
+    n.child_count()
+        .checked_sub(1)
+        .and_then(|last| n.child(last))
+        .is_some_and(|end| end.kind() == "}" && !end.byte_range().is_empty())
+}
+
+/// Whether the `}` at `n` ends its word as zsh reads it, where `word` is the
+/// node above it. It does when nothing of the word follows it, and no `{` of
+/// the same word is open: zsh pairs the `}` of `a{b}` with that `{`. What
+/// may follow is a blank, a line break or an operator. `inserted` holds the
+/// places of the characters of `s` that the text as given does not have,
+/// in order: what follows is asked of the text as given.
+fn ends_word(n: Node<'_>, word: Option<&Node<'_>>, s: &str, inserted: &[usize]) -> bool {
+    let mut next = n.end_byte();
+    while inserted.binary_search(&next).is_ok() {
+        next += 1;
+    }
+    let after = s[next..].chars().next();
+    if !matches!(
+        after,
+        None | Some(' ' | '\t' | '\n' | '\r' | ';' | '|' | '&' | '<' | '>' | ')' | '`')
+    ) {
+        return false;
+    }
+    let Some(word) = word.filter(|word| word.kind() == "concatenation") else {
+        return true;
+    };
+    let mut open = 0_usize;
+    for part in children(*word).take_while(|part| part.id() != n.id()) {
+        match &s[part.byte_range()] {
+            "{" => open += 1,
+            "}" => open = open.saturating_sub(1),
+            _ => (),
+        }
+    }
+    word.end_byte() == n.end_byte() && open == 0
+}
+
+/// Where a `}` ends a group as zsh reads it. zsh ends a group at a `}` that
+/// ends a word, so `{security dump-keychain}` runs the command and `{ bash }`
+/// is a group. bash asks for a `;` or a line break in front of the `}`, and
+/// takes one without for a character of the word. The grammar reads it as
+/// bash does, finds no end of the group and gives an error. So the places
+/// are those of a `}` that the grammar read as a word or as the end of one,
+/// with a `{` in front of it that opens a group which has no end: each such
+/// `{` is counted for one `}`. A group that the grammar reads to its end is
+/// one that bash reads, and nothing inside it is counted for it. Whether a
+/// group ends at such a place is for the caller to see, in the tree of the
+/// text with a `;` there: see `parse`. `inserted` is as for `ends_word`. The
+/// places are in order, and none when the deadline passes.
+fn group_ends(root: Node<'_>, s: &str, inserted: &[usize], deadline: Instant) -> Vec<usize> {
+    let mut found = Vec::new();
+    let mut open = 0_usize;
+    let mut cursor = root.walk();
+    // The nodes from the root down to the one above the node at hand.
+    let mut above = Vec::<Node<'_>>::new();
+    loop {
+        if Instant::now() > deadline {
+            return Vec::new();
+        }
+        let n = cursor.node();
+        let parent = above.last();
+        match n.kind() {
+            "{" if parent.is_some_and(|p| match p.kind() {
+                "ERROR" => true,
+                "compound_statement" => !closed(*p),
+                _ => false,
+            }) =>
+            {
+                open += 1
+            }
+            "word"
+                if open > 0 && &s[n.byte_range()] == "}" && ends_word(n, parent, s, inserted) =>
+            {
+                found.push(n.start_byte());
+                open -= 1;
+            }
+            _ => (),
+        }
+        if cursor.goto_first_child() {
+            above.push(n);
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return found;
+            }
+            above.pop();
+        }
+    }
+}
+
+/// Where the `}` of each group stands that the grammar read to its end, in
+/// order. `None` when the deadline passes.
+fn closed_groups(root: Node<'_>, deadline: Instant) -> Option<Vec<usize>> {
+    let mut ends = Vec::new();
+    let mut nodes = vec![root];
+    while let Some(n) = nodes.pop() {
+        if Instant::now() > deadline {
+            return None;
+        }
+        if n.kind() == "compound_statement" && closed(n) {
+            ends.push(n.end_byte() - 1);
+        }
+        nodes.extend(children(n));
+    }
+    ends.sort_unstable();
+    Some(ends)
+}
+
 /// A backslash before a Windows line ending. A shell that reads the three from
 /// a file takes the backslash for the carriage return, so the line feed ends
 /// the command. The grammar reads them as a space, and so can a terminal that
@@ -1957,48 +2069,133 @@ fn parse(s: &str, deadline: Instant) -> Option<Parsed> {
         }
     }
     let s = respelled.as_deref().unwrap_or(s);
-    if !s.contains('\n') {
+    // Two repairs take turns from here on, since each can show what the
+    // other one mends: a `;` where zsh ends a group, and one where the
+    // grammar joined lines. `closes` and `breaks` hold their places in the
+    // text as given, in order.
+    let lines = s.contains('\n');
+    let braces = s.contains('{') && s.contains('}');
+    if !lines && !braces {
         return Some(parsed);
     }
-    // Where the grammar joined lines, as places in the text as given. A
-    // repair can show a line that starts with a backslash and that the
-    // grammar joins to the line before: see `broken_words`. That takes a
-    // space, and the line is then read as it is written, so it is not
-    // counted as a line that the grammar joined.
-    let mut breaks = Vec::new();
     let backslashes = s.contains("\n\\");
+    let until = deadline.checked_sub(REPAIR_RESERVE);
+    let (mut closes, mut breaks) = (Vec::<usize>::new(), Vec::<usize>::new());
+    let both = |one: &[usize], other: &[usize]| {
+        let mut all = [one, other].concat();
+        all.sort_unstable();
+        all.dedup();
+        all
+    };
     for pass in 0..=LINE_REPAIRS {
-        let text = parsed.text.as_deref().unwrap_or(s);
-        let root = parsed.tree.root_node();
-        // Past the deadline, the walk of the layer records partial coverage.
-        let Some(joined) = joined_lines(root, text, deadline) else {
-            break;
-        };
-        let broken = if backslashes {
-            broken_words(root, text, deadline)
-        } else {
-            Vec::new()
-        };
-        if let Some(&first) = joined.first() {
-            parsed
-                .joined
-                .get_or_insert(1 + text[..first].matches('\n').count());
+        let mut repaired = false;
+        // The same text with a `;` in front of each `}` where zsh ends a
+        // group and the grammar reads on: see `group_ends`. `{name …}` is
+        // then read as `{ name …; }` is. A `;` stays only where the grammar
+        // ends a group at its `}` once it is there. The others are taken
+        // out and the text is parsed again, so a `}` that ends no group
+        // reads as it did. A group can show only once the one around it or
+        // in front of it is closed, so a later pass finds it. This ends
+        // when `REPAIR_RESERVE` of the scan's time is left, and a text that
+        // is not parsed by then changes nothing.
+        if braces
+            && let Some(until) = until
+            && parsed.tree.root_node().has_error()
+        {
+            let text = parsed.text.as_deref().unwrap_or(s);
+            let found = group_ends(parsed.tree.root_node(), text, &parsed.inserted, until);
+            let mut tried = both(
+                &closes,
+                &found
+                    .into_iter()
+                    .map(|at| parsed.place(at))
+                    .collect::<Vec<_>>(),
+            );
+            for _ in 0..LINE_REPAIRS {
+                if tried == closes {
+                    break;
+                }
+                let added = both(&breaks, &tried);
+                let (text, inserted) = with_added(s, &spaces, &added);
+                let Some(tree) = tree_until(&text, until) else {
+                    break;
+                };
+                let Some(ends) = closed_groups(tree.root_node(), until) else {
+                    break;
+                };
+                // Where the `}` at a place of the text is in the parsed one.
+                let now = |at: usize| {
+                    at + spaces.partition_point(|&space| space <= at)
+                        + added.partition_point(|&end| end <= at)
+                };
+                let closing: Vec<_> = tried
+                    .iter()
+                    .copied()
+                    .filter(|&at| ends.binary_search(&now(at)).is_ok())
+                    .collect();
+                if closing.len() == tried.len() {
+                    // A line where a here-document starts was respelled
+                    // above, in the tree as it was then. One that shows
+                    // only with the group closed is not, and its words
+                    // would be read as the grammar hangs them. The text is
+                    // then read as it was.
+                    if s.contains("<<") && !here_repairs(tree.root_node(), &text, until).is_empty()
+                    {
+                        break;
+                    }
+                    parsed.tree = tree;
+                    parsed.inserted = inserted;
+                    parsed.text = Some(text);
+                    closes = closing;
+                    repaired = true;
+                    break;
+                }
+                tried = closing;
+            }
         }
-        let known = (breaks.len(), spaces.len());
-        breaks.extend(joined.into_iter().map(|at| parsed.place(at)));
-        breaks.sort_unstable();
-        breaks.dedup();
-        spaces.extend(broken.into_iter().map(|at| parsed.place(at)));
-        spaces.sort_unstable();
-        spaces.dedup();
+        // Where the grammar joined lines. A repair can show a line that
+        // starts with a backslash and that the grammar joins to the line
+        // before: see `broken_words`. That takes a space, and the line is
+        // then read as it is written, so it is not counted as a line that
+        // the grammar joined.
+        if lines {
+            let text = parsed.text.as_deref().unwrap_or(s);
+            let root = parsed.tree.root_node();
+            // Past the deadline, the walk of the layer records partial
+            // coverage.
+            let Some(joined) = joined_lines(root, text, deadline) else {
+                break;
+            };
+            let broken = if backslashes {
+                broken_words(root, text, deadline)
+            } else {
+                Vec::new()
+            };
+            if let Some(&first) = joined.first() {
+                parsed
+                    .joined
+                    .get_or_insert(1 + text[..first].matches('\n').count());
+            }
+            let known = (breaks.len(), spaces.len());
+            breaks.extend(joined.into_iter().map(|at| parsed.place(at)));
+            breaks.sort_unstable();
+            breaks.dedup();
+            spaces.extend(broken.into_iter().map(|at| parsed.place(at)));
+            spaces.sort_unstable();
+            spaces.dedup();
+            // A last pass that finds more leaves the tree as it is.
+            if pass < LINE_REPAIRS && (breaks.len(), spaces.len()) != known {
+                let (text, inserted) = with_added(s, &spaces, &both(&breaks, &closes));
+                parsed.inserted = inserted;
+                parsed.tree = tree_until(&text, deadline)?;
+                parsed.text = Some(text);
+                repaired = true;
+            }
+        }
         // Give up when a pass finds nothing new. The tree stays as it is.
-        if pass == LINE_REPAIRS || (breaks.len(), spaces.len()) == known {
+        if !repaired {
             break;
         }
-        let (repaired, inserted) = with_added(s, &spaces, &breaks);
-        parsed.inserted = inserted;
-        parsed.tree = tree_until(&repaired, deadline)?;
-        parsed.text = Some(repaired);
     }
     Some(parsed)
 }
