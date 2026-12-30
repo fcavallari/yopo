@@ -136,6 +136,34 @@ fn guard_comes_only_from_the_condition() {
 }
 
 #[test]
+fn quoted_shell_code_adds_no_row_to_the_installer_preview() {
+    // The preview lists commands as they are read, and this code is read after
+    // the rest, so its rows would stand behind those of later lines.
+    let code = "curl -o '/tmp/x' https://pkg.invalid/x";
+    for input in [
+        format!("bash -c \"{code}\"\nsh /tmp/x"),
+        format!("bash -c \"sh -c \\\"{code}\\\"\"\nsh /tmp/x"),
+        format!("find . -exec sh -c \"{code}\" \\;\nsh /tmp/x"),
+    ] {
+        let report = check(&input);
+        let lines: Vec<_> = report
+            .actions()
+            .iter()
+            .map(|action| action.row()["line"].as_u64())
+            .collect();
+        assert_eq!(lines, [Some(2)], "{input}");
+        assert!(report.actions_partial(), "{input}");
+        assert!(
+            report.findings.iter().any(|f| f.id == "download-unlisted"),
+            "{input}"
+        );
+    }
+    // Code in single quotes is read where it stands, and is listed.
+    let plain = check("bash -c 'curl -o /tmp/x https://pkg.invalid/x'\nsh /tmp/x");
+    assert_eq!(plain.actions().len(), 2);
+}
+
+#[test]
 fn installer_version_probes_are_not_downloads() {
     for probe in ["curl -V", "wget -V", "curl --version", "wget --version"] {
         let report = yopo_rs::check_installer(&format!("{probe} | grep TLS"));
