@@ -89,6 +89,62 @@ fn filename(path: &str) -> &str {
     }
 }
 
+/// The archive that `tar` unpacks with the words `args`, if it unpacks one. It
+/// is empty where no `f` names it. The letters can stand in one word, as in
+/// `-zxf`, and the first word needs no dash.
+fn unpacked<'a>(args: &[&'a str]) -> Option<&'a str> {
+    // The letters that take a value, as the `tar` of macOS reads them.
+    const VALUED: &[char] = &['b', 'C', 'f', 'I', 's', 'T', 'X'];
+    let (mut extracts, mut archive) = (false, "");
+    let mut words = args.iter().copied().enumerate();
+    while let Some((at, word)) = words.next() {
+        if word == "--" {
+            break;
+        } else if let Some(long) = word.strip_prefix("--") {
+            let (option, value) = match long.split_once('=') {
+                Some((option, value)) => (option, Some(value)),
+                None => (long, None),
+            };
+            // An option can be cut short to what stands for no other one.
+            let short = |name: &str, least| option.len() >= least && name.starts_with(option);
+            extracts |= short("extract", 3) || option == "get";
+            if short("file", 2) {
+                archive = value
+                    .or_else(|| words.next().map(|(_, value)| value))
+                    .unwrap_or("");
+            }
+            continue;
+        }
+        let dashed = word.strip_prefix('-');
+        // With no dash, only the first word holds options.
+        let Some(letters) = dashed.or((at == 0).then_some(word)) else {
+            continue;
+        };
+        for (at, letter) in letters.char_indices() {
+            extracts |= letter == 'x';
+            if !VALUED.contains(&letter) {
+                continue;
+            }
+            // Behind a dash the rest of the word is the value, if there is
+            // any. With none, each letter takes one of the next words.
+            let rest = &letters[at + letter.len_utf8()..];
+            let attached = dashed.is_some() && !rest.is_empty();
+            let value = if attached {
+                rest
+            } else {
+                words.next().map_or("", |(_, value)| value)
+            };
+            if letter == 'f' {
+                archive = value;
+            }
+            if attached {
+                break;
+            }
+        }
+    }
+    extracts.then_some(archive)
+}
+
 fn endpoint(url: &str) -> String {
     let clean = url.split(['?', '#']).next().unwrap_or_default();
     let Some((_, rest)) = clean.split_once("://") else {
@@ -427,17 +483,11 @@ impl Observations {
             if dest.starts_with("unresolved") || urls.next().is_some() || url.contains('$') {
                 self.partial = true;
             }
-        } else if name == "unzip"
-            || (name == "tar"
-                && args
-                    .iter()
-                    .any(|v| *v == "--extract" || v.trim_start_matches('-').starts_with('x')))
-        {
-            let path = args
-                .iter()
-                .find(|v| !v.starts_with('-') && (name == "unzip" || !v.starts_with('x')))
-                .copied()
-                .unwrap_or("");
+        } else if let Some(path) = match name {
+            "unzip" => Some(args.iter().find(|v| !v.starts_with('-')).map_or("", |v| *v)),
+            "tar" => unpacked(args),
+            _ => None,
+        } {
             add(
                 "Extract archive",
                 format!(

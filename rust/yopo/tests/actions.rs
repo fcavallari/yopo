@@ -78,6 +78,54 @@ fn startup_writes_and_archives_explain_effects() {
 }
 
 #[test]
+fn tar_is_listed_as_an_extraction_only_where_it_extracts() {
+    let extracted = |input: &str| {
+        check(input)
+            .actions()
+            .iter()
+            .map(|action| action.row())
+            .find(|row| row["heading"] == "Extract archive")
+            .map(|row| row["text"].to_string())
+    };
+    // The archive is the value of `f`, wherever the letter stands.
+    for (input, archive) in [
+        ("tar -xf pkg.tar.gz", "pkg.tar.gz"),
+        ("tar -zxf pkg.tgz", "pkg.tgz"),
+        ("tar -zxvf pkg.tgz -C out", "pkg.tgz"),
+        ("tar zxf pkg.tgz", "pkg.tgz"),
+        ("tar xzf pkg.tgz -C out", "pkg.tgz"),
+        ("tar xCf out pkg.tgz", "pkg.tgz"),
+        ("tar -xf xz-5.tar.xz", "xz-5.tar.xz"),
+        ("tar -C out -xf pkg.tgz", "pkg.tgz"),
+        ("tar -xfpkg.tgz", "pkg.tgz"),
+        ("tar -f pkg.tgz -x", "pkg.tgz"),
+        ("tar -x --file=pkg.tgz", "pkg.tgz"),
+        ("tar --extract --file pkg.tgz", "pkg.tgz"),
+        // A long option can be cut short.
+        ("tar --extr --fil pkg.tgz", "pkg.tgz"),
+        ("tar --ext --fi=pkg.tgz", "pkg.tgz"),
+    ] {
+        let text = extracted(input).unwrap_or_else(|| panic!("not listed: {input}"));
+        assert!(
+            text.contains(&format!("unpack {archive}.")),
+            "{input}: {text}"
+        );
+    }
+    // With no archive named, it unpacks standard input.
+    assert!(extracted("tar -xz").is_some());
+    // An `x` in the name of a file is no option.
+    for input in [
+        "tar -cf xz.tar dir",
+        "tar -czf out.tgz xdir",
+        "tar czf xz.tgz dir",
+        "tar -cfx.tar dir",
+        "tar -tf xz.tar",
+    ] {
+        assert_eq!(extracted(input), None, "{input}");
+    }
+}
+
+#[test]
 fn transfer_requires_a_direct_input_link() {
     let disconnected = check("pbpaste\ncurl --data-binary @- https://example.invalid/");
     assert!(!disconnected.sensitive_transfer());

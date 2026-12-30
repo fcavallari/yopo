@@ -238,6 +238,11 @@ impl Report {
                 at += 1;
             }
         }
+        // The app refuses a reply whose findings are not numbered in a row,
+        // and one that is left out here leaves a gap.
+        for (order, found) in self.findings.iter_mut().enumerate().skip(findings) {
+            found.order = order;
+        }
         for indicator in self.evidence.indicators.iter_mut().skip(indicators) {
             indicator.position = position;
         }
@@ -3856,12 +3861,29 @@ struct Placeholder {
     /// `-I` replaces it inside an argument too.
     whole: bool,
 }
-/// Where the word is that a shell given `words` reads as its code, if any is
-/// written: the first word that is not an option, once `-c` stands among the
-/// options, alone or in a cluster such as `-ec`. A shell reads options after
-/// `-c` too, as in `sh -c -e code`. The outer value is `None` when no `-c`
-/// stands before the first word that is not an option.
-fn shell_code(words: &[&str]) -> Option<Option<usize>> {
+/// Where the word is that the shell `name` given `words` reads as its code, if
+/// any is written: the first word that is not an option, once `-c` stands
+/// among the options, alone or in a cluster such as `-ec`. A shell reads
+/// options after `-c` too, as in `sh -c -e code`. The outer value is `None`
+/// when no `-c` stands before the first word that is not an option.
+///
+/// `zsh` and `ksh` take the rest of a word behind `o` as the name of an
+/// option, as in `-onotify`. The others take one of the next words for each
+/// `o` or `O`. Any of them can be installed as `sh`, so where that gives
+/// nothing, the words are read the other way too.
+fn shell_code(name: &str, words: &[&str]) -> Option<Option<usize>> {
+    let next = match name {
+        "zsh" | "ksh" => None,
+        _ => option_code(words, false),
+    };
+    next.or_else(|| option_code(words, true))
+}
+/// As `shell_code`, for a shell that takes the name of an option from the rest
+/// of the word behind `o` where there is one, which `attached` says, or else
+/// from the next words. The words are not read that second way where one of
+/// them can be no name: it starts with a sign or holds a blank, as `-f` does
+/// in `-onotify -f`.
+fn option_code(words: &[&str], attached: bool) -> Option<Option<usize>> {
     let mut coded = false;
     let mut at = 0;
     while let Some(word) = words.get(at) {
@@ -3871,11 +3893,34 @@ fn shell_code(words: &[&str]) -> Option<Option<usize>> {
             "--rcfile" | "--init-file" => at += 1,
             _ if word.starts_with("--") => (),
             _ if word.starts_with(['-', '+']) => {
+                // Quotes can stand inside the word, as in `-e"o"`.
+                let word = rules::path_text(word);
+                // A `c` in the name of an option counts too. The word that is
+                // then read can name a script, but `ksh` runs a word that
+                // names no file as code, with no `-c` either.
                 coded |= word.starts_with('-') && word.contains('c');
-                // `o` and `O` take a name, as in `-o pipefail` or `-eo pipefail`.
-                if word.contains(['o', 'O']) {
-                    at += 1;
+                let plain = word
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '-' | '+' | '_'));
+                let names = match word.find('o') {
+                    // What the shell makes of `-eo$x` or `-{e,o}` is not
+                    // known: an `o` in it is taken to need one name.
+                    _ if !plain => usize::from(word.contains(['o', 'O'])),
+                    Some(o) if attached => usize::from(o + 1 == word.len()),
+                    // As in `-eo pipefail` or `-oO pipefail extglob`.
+                    _ => word.matches(['o', 'O']).count(),
+                };
+                if !attached
+                    && words.iter().skip(at + 1).take(names).any(|name| {
+                        let name = rules::path_text(name);
+                        // A blank inside `$(echo pipefail)` is not in the name.
+                        name.starts_with(['-', '+'])
+                            || name.contains(char::is_whitespace) && !name.contains(['$', '`'])
+                    })
+                {
+                    return None;
                 }
+                at += names;
             }
             _ => return coded.then_some(Some(at)),
         }
@@ -3908,7 +3953,7 @@ fn runs_argument(stage: &Stage<'_>, s: &str, deadline: Instant) -> bool {
         return false;
     }
     let words = stage_words(stage, s);
-    let Some(Some(at)) = shell_code(&words) else {
+    let Some(Some(at)) = shell_code(&stage.name, &words) else {
         return false;
     };
     // One word in single quotes and nothing else: in any other word, the
@@ -4057,7 +4102,7 @@ fn runs_word(n: Node<'_>, s: &str, holds: &dyn Fn(&Node<'_>) -> bool) -> bool {
         .collect();
     match sinks::sink(&name) {
         Some(Sink::Eval) => rest.iter().any(holds),
-        Some(Sink::Shell) => shell_code(&texts)
+        Some(Sink::Shell) => shell_code(&name, &texts)
             .flatten()
             .is_some_and(|code| holds(&rest[code])),
         Some(Sink::Interpreter(lang)) => {
@@ -4085,7 +4130,7 @@ fn code_target(stage: &Stage<'_>, s: &str) -> Option<Target> {
     // With a placeholder set, `xargs` appends nothing.
     let appends = stage.placeholder.is_none();
     match sinks::sink(&stage.name)? {
-        Sink::Shell => shell_code(&words)?
+        Sink::Shell => shell_code(&stage.name, &words)?
             .map_or(appends, |code| placed(words[code], 0))
             .then_some(Target::Shell),
         Sink::Interpreter(lang) => match sinks::code_word(lang, &words) {
@@ -4107,7 +4152,7 @@ fn code_target(stage: &Stage<'_>, s: &str) -> Option<Target> {
 /// the text: it reads quotes and backslashes, which Yopo does not follow.
 fn handed_code(stage: &Stage<'_>, s: &str, text: &str) -> Option<String> {
     let words = stage_words(stage, s);
-    let code = shell_code(&words)?;
+    let code = shell_code(&stage.name, &words)?;
     if !stage.null && text.contains(['\'', '"', '\\']) {
         return None;
     }
@@ -5513,7 +5558,7 @@ fn coded_target(stage: &Stage<'_>, s: &str, deadline: Instant, depth: usize) -> 
         return None;
     }
     let words = stage_words(stage, s);
-    let at = shell_code(&words)??;
+    let at = shell_code(&stage.name, &words)??;
     match literal(&s[stage.words[at].byte_range()]) {
         Some(code) => read_target(code, deadline, depth, None),
         None => Some(Target::Shell),
@@ -7947,7 +7992,7 @@ impl Scan {
                 // cluster such as `-ec`. Where the options do not read that
                 // way, it is the word after a `-c` written alone, as before.
                 let alone = args.iter().position(|a| *a == "-c");
-                let code = shell_code(args).flatten().or(alone.map(|at| at + 1));
+                let code = shell_code(v, args).flatten().or(alone.map(|at| at + 1));
                 if built {
                     // The written code is part of what was read.
                     self.report.partial(line);

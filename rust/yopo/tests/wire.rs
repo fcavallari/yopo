@@ -180,6 +180,25 @@ fn long_reports_keep_their_verdict() {
 }
 
 #[test]
+fn a_finding_that_repeats_past_the_last_layer_keeps_the_reply_valid() {
+    // The report shows 32 nested texts. What a later one finds is reported at
+    // one place, so a finding that repeats there is left out. The app refuses
+    // a reply whose findings are not numbered without a gap, and then it
+    // shows no verdict at all.
+    let keychain = "security dump-keychain";
+    for last in [
+        format!("bash -c '{keychain}\n{keychain}\nrm -rf ~/Documents'"),
+        format!("bash -c '{keychain}\n{keychain}'\nrm -rf ~/Documents"),
+        format!("bash -c '{keychain}\n{keychain}'\nbash -c '{keychain}\n{keychain}\nrm -rf ~'"),
+    ] {
+        let sample = format!("{}{last}", "bash -c 'echo hi'\n".repeat(32));
+        let report = check(&sample);
+        assert_eq!(report.code(), 11, "{last}");
+        assert_eq!(round_trip(&report, &sample).code(), 11, "{last}");
+    }
+}
+
+#[test]
 fn action_keys_are_opaque() {
     let sample = "if [ \"$name\" = \"café\" ]; then curl -o /tmp/a.sh https://get.invalid/a.sh; fi";
     let report = check_installer(sample);
