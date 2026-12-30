@@ -1568,8 +1568,10 @@ fn relays(stage: &Stage<'_>, s: &str) -> bool {
 /// `grep` takes the pattern is searched for, and `grep` that lists or is
 /// quiet prints names or nothing.
 fn prints_handed(stage: &Stage<'_>, s: &str) -> bool {
+    // `dd` reads no file that is a word of its own, so none is appended to it.
     if !stage.reads_pipe
         || matches!(stage.name.as_str(), "tee" | "tr")
+        || stage.name == "dd" && stage.placeholder.is_none()
         || !prints_content(stage, s)
         || lists_files(stage, s)
     {
@@ -1604,25 +1606,135 @@ fn lists_files(stage: &Stage<'_>, s: &str) -> bool {
         )
 }
 
+/// Which of the words of `sed`, `awk` or `dd` name a file that the command
+/// reads, by its own syntax, and `None` for another command. The script of
+/// `sed` and the program of `awk` are not files, nor is a variable that `awk`
+/// is given, and `dd` names its file behind `if=`.
+fn read_operands(name: &str, words: &[Node<'_>], s: &str) -> Option<Vec<bool>> {
+    if !matches!(name, "sed" | "awk" | "gawk" | "mawk" | "nawk" | "dd") {
+        return None;
+    }
+    let sed = name == "sed";
+    let mut read = vec![false; words.len()];
+    // Whether the script is given, by an option or as the first operand, and
+    // whether an option can still follow: on macOS none does an operand.
+    let (mut script, mut options) = (false, true);
+    let mut at = 0;
+    while let Some(word) = words.get(at) {
+        let text = path_text(&s[word.byte_range()]);
+        if name == "dd" {
+            read[at] = text.starts_with("if=");
+        } else if options && text == "--" {
+            options = false;
+        } else if options && text.len() > 1 && text.starts_with('-') {
+            let (given, next) = script_option(sed, &text);
+            script |= given;
+            at += usize::from(next);
+        } else {
+            options = false;
+            read[at] = script && (sed || !assigns_variable(&text));
+            script = true;
+        }
+        at += 1;
+    }
+    Some(read)
+}
+
+/// What an option of `sed` or `awk` says: whether it gives the script, and
+/// whether the word after it is its value.
+fn script_option(sed: bool, option: &str) -> (bool, bool) {
+    if let Some(long) = option.strip_prefix("--") {
+        let (name, joined) = match long.split_once('=') {
+            Some((name, _)) => (name, true),
+            None => (long, false),
+        };
+        let gives =
+            matches!(name, "expression" | "file") || !sed && matches!(name, "source" | "exec");
+        let valued = gives || !sed && matches!(name, "field-separator" | "assign");
+        return (gives, valued && !joined);
+    }
+    for (at, letter) in option.char_indices().skip(1) {
+        let gives = matches!(letter, 'e' | 'f') || !sed && letter == 'E';
+        if gives || !sed && matches!(letter, 'F' | 'v') {
+            return (gives, at + letter.len_utf8() == option.len());
+        }
+    }
+    (false, false)
+}
+
+/// Whether `awk` takes the word as a variable that it sets, as `n=1`.
+fn assigns_variable(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        !name.starts_with(|c: char| c.is_ascii_digit())
+            && !name.is_empty()
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
+/// Whether the options of `sed` tell it to edit its files in place, so that
+/// it prints nothing of them. On macOS its options end at the first operand.
+fn edits_in_place(mut words: impl Iterator<Item = String>) -> bool {
+    while let Some(word) = words.next() {
+        if word == "--" || word.len() < 2 || !word.starts_with('-') {
+            return false;
+        }
+        if word == "--in-place" || word.starts_with("--in-place=") {
+            return true;
+        }
+        let letters = word.chars().skip(1).take_while(|c| !matches!(c, 'e' | 'f'));
+        if !word.starts_with("--") && letters.clone().any(|c| matches!(c, 'i' | 'I')) {
+            return true;
+        }
+        if script_option(true, &word).1 {
+            words.next();
+        }
+    }
+    false
+}
+
+/// Whether `dd` writes to a file in place of printing what it reads. A file
+/// that is only a variable can be the standard output, so it does not count.
+fn writes_file(words: impl Iterator<Item = String>) -> bool {
+    words
+        .filter_map(|word| word.strip_prefix("of=").map(str::to_owned))
+        .last()
+        .is_some_and(|file| {
+            !matches!(
+                file.as_str(),
+                "/dev/stdout" | "/dev/fd/1" | "/proc/self/fd/1"
+            ) && (file.contains('/') || !file.contains('$'))
+        })
+}
+
 /// The words of a command that can name a file it reads, each with its text
 /// out of its quotes: not the file behind `-o`, which is written, and not
-/// what stands where `grep` takes the pattern.
+/// what stands where `grep` takes the pattern. `sed`, `awk` and `dd` are read
+/// by their own syntax.
 fn file_words<'a, 't>(
     stage: &'a Stage<'t>,
     s: &'a str,
 ) -> impl Iterator<Item = (Node<'t>, &'a str)> {
     let searches = matches!(stage.name.as_str(), "grep" | "egrep" | "fgrep");
     let (mut before, mut pattern) = ("", searches);
-    stage.words.iter().filter_map(move |word| {
-        let written = &s[word.byte_range()];
-        let text = literal(written).unwrap_or(written);
-        let option = text.starts_with('-');
-        let sought = searches && (matches!(before, "-e" | "--regexp") || pattern && !option);
-        let output = matches!(before, "-o" | "--output" | "-out");
-        pattern &= option;
-        before = text;
-        (!sought && !output).then_some((*word, text))
-    })
+    let operands = read_operands(&stage.name, &stage.words, s);
+    stage
+        .words
+        .iter()
+        .enumerate()
+        .filter_map(move |(at, word)| {
+            let written = &s[word.byte_range()];
+            let text = literal(written).unwrap_or(written);
+            if let Some(read) = &operands {
+                let file = text.strip_prefix("if=").unwrap_or(text);
+                return read[at].then_some((*word, file));
+            }
+            let option = text.starts_with('-');
+            let sought = searches && (matches!(before, "-e" | "--regexp") || pattern && !option);
+            let output = matches!(before, "-o" | "--output" | "-out");
+            pattern &= option;
+            before = text;
+            (!sought && !output).then_some((*word, text))
+        })
 }
 
 /// The loops of a layer, as the walks meet them: a loop is met before what
@@ -1732,10 +1844,12 @@ fn pipeline_stages(pipeline: Node<'_>) -> Vec<Node<'_>> {
 /// passes it on, puts it in order, takes a part of it, encodes it or
 /// compresses it. What a store holds is then still what leaves it, as in `cat
 /// ~/.ssh/id_rsa | base64 | curl -d @- …`. Which options it is given is not
-/// asked, nor whether it reads a file of its own in place of the pipe, with
-/// two exceptions: `openssl` that makes a digest and `grep` that counts print
-/// something else. The digest is the subcommand, which is the first word,
-/// and the count is an option that is written before the pattern.
+/// asked, nor what the script of `sed` or `awk` does, nor whether it reads a
+/// file of its own in place of the pipe, with four exceptions: `openssl` that
+/// makes a digest and `grep` that counts print something else, and `sed` that
+/// edits in place and `dd` that writes a file print nothing of it. The digest
+/// is the subcommand, which is the first word, and the count is an option
+/// that is written before the pattern.
 fn prints_content(stage: &Stage<'_>, s: &str) -> bool {
     let mut words = stage.words.iter().map(|word| &s[word.byte_range()]);
     let other = match stage.name.as_str() {
@@ -1746,6 +1860,8 @@ fn prints_content(stage: &Stage<'_>, s: &str) -> bool {
             )
         }),
         "grep" | "egrep" | "fgrep" => grep_counts(words),
+        "sed" => edits_in_place(words.map(path_text)),
+        "dd" => writes_file(words.map(path_text)),
         _ => false,
     };
     !other
@@ -1776,6 +1892,12 @@ fn prints_content(stage: &Stage<'_>, s: &str) -> bool {
                 | "zstd"
                 | "lz4"
                 | "compress"
+                | "sed"
+                | "awk"
+                | "gawk"
+                | "mawk"
+                | "nawk"
+                | "dd"
         )
 }
 
@@ -1842,20 +1964,19 @@ fn command_reads_store(
         return super::exec_runs(&stage.words, |word| &s[word.byte_range()])
             .into_iter()
             .any(|run| {
-                run.first().is_some_and(|first| {
-                    matches!(
-                        text(first).as_str(),
-                        "cat"
-                            | "head"
-                            | "tail"
-                            | "base64"
-                            | "xxd"
-                            | "gzip"
-                            | "bzip2"
-                            | "xz"
-                            | "zstd"
-                    )
-                }) && run.iter().any(|word| text(word) == "{}")
+                let Some((first, rest)) = run.split_first() else {
+                    return false;
+                };
+                let words = || rest.iter().map(&text);
+                // `dd` names the file behind `if=`.
+                let file = match text(first).as_str() {
+                    "cat" | "head" | "tail" | "base64" | "xxd" | "gzip" | "bzip2" | "xz"
+                    | "zstd" | "awk" | "gawk" | "mawk" | "nawk" => "{}",
+                    "sed" if !edits_in_place(words()) => "{}",
+                    "dd" if !writes_file(words()) => "if={}",
+                    _ => return false,
+                };
+                run.iter().any(|word| text(word) == file)
             });
     }
     // An archiver sends what the files and folders that a loop names hold, as
@@ -1882,7 +2003,17 @@ fn command_reads_store(
         before = literal(&s[word.byte_range()]).unwrap_or_default();
         (path.starts_with(['/', '~', '.', '$']) || !(searches || written)) && store_file(&path)
     };
-    if !matches!(stage.name.as_str(), "tee" | "tr") && stage.words.iter().any(reads_word) {
+    // `sed`, `awk` and `dd` say by their own syntax which words are files.
+    let reads = match read_operands(&stage.name, &stage.words, s) {
+        Some(read) => stage.words.iter().zip(read).any(|(word, read)| {
+            read && {
+                let path = path_text(&s[word.byte_range()]);
+                store_file(path.strip_prefix("if=").unwrap_or(&path))
+            }
+        }),
+        None => !matches!(stage.name.as_str(), "tee" | "tr") && stage.words.iter().any(reads_word),
+    };
+    if reads {
         return true;
     }
     // A redirect names a file, however the name is written. What is redirected
