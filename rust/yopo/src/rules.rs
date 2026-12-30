@@ -1917,8 +1917,10 @@ fn command_reads_store(
         return true;
     }
     // A shell prints what the commands of its code print, as in `bash -c
-    // 'cat ~/.ssh/id_rsa' | curl -d @- …`. The code is read where it is
-    // written out, and only where it names a store.
+    // 'cat ~/.ssh/id_rsa' | curl -d @- …`. The code is the word as the shell
+    // passes it on, with its quotes and backslashes taken out; what the outer
+    // shell would expand stays as written. It is read only where it names a
+    // store, and `CODE_LAYERS` deep.
     if super::shell(&stage.name) && !stage.reads_pipe {
         let words: Vec<_> = stage
             .words
@@ -1931,14 +1933,18 @@ fn command_reads_store(
             .or(alone.map(|at| at + 1));
         let code = at
             .and_then(|at| words.get(at))
-            .and_then(|word| super::literal(word))
+            .map(|word| path_text(word))
             .filter(|code| code.contains(['~', '/', '$']) || code.contains("security"));
         if let Some(code) = code
-            && let Some(parsed) = super::parse(code, deadline)
+            && feeds.layers < CODE_LAYERS
+            && let Some(parsed) = super::parse(&code, deadline)
         {
-            let text = parsed.text.as_deref().unwrap_or(code);
+            let text = parsed.text.as_deref().unwrap_or(&code);
             // The code is a text of its own, with loops of its own.
-            let mut own = Feeds::default();
+            let mut own = Feeds {
+                layers: feeds.layers + 1,
+                ..Feeds::default()
+            };
             return any_prints_store(vec![parsed.tree.root_node()], text, deadline, &mut own);
         }
         return false;
@@ -2503,9 +2509,18 @@ fn reads_store(name: &str, words: &[Node<'_>], s: &str) -> bool {
             && raw.iter().any(|word| store_folder(&path_text(word))))
 }
 
+/// How many shells, each in the code of the one before, are followed to what
+/// their code prints. Each layer is walked inside the walk of the one around
+/// it, with loops of its own. A thread of the app can have 512 KB of stack: in
+/// a debug build the deepest text overflowed 384 KB with four layers, and runs
+/// on 256 KB with two.
+const CODE_LAYERS: usize = 2;
+
 /// What the pipeline stages of one parsed layer are fed by the stage before.
 #[derive(Default)]
 pub(crate) struct Feeds {
+    /// How many shells' code this layer of text stands in.
+    layers: usize,
     read: HashSet<usize>,
     /// Stages fed by a command reading a store.
     fed: HashSet<usize>,
