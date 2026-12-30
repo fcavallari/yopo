@@ -20,6 +20,7 @@ use explain::{command_name, normalized_name};
 use rules::{Named, Upload};
 use sinks::{Lang, Sink, Stdin, Target};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 const FINDING_LIMIT: usize = 64;
@@ -635,11 +636,18 @@ fn children(n: Node<'_>) -> impl Iterator<Item = Node<'_>> {
 /// grammar joined two lines. One pass finds every such place in the tree it is
 /// given, so a later pass is needed only when that changes how the rest reads.
 const LINE_REPAIRS: usize = 4;
-/// How many times one layer is parsed again after a space is put for the `!`
-/// in front of a form that the grammar does not parse behind one. One pass
-/// finds every such `!` that the tree shows, and one inside such a form shows
-/// only in the next tree, so this many are followed, one inside the other.
-const NEGATION_REPAIRS: usize = 4;
+/// How many times one layer is parsed again after a space is put for the `!`,
+/// or for another word of the shell, in front of a form that the grammar does
+/// not parse behind it. One pass finds every such word that the tree shows,
+/// and one inside such a form shows only in the next tree, so this many are
+/// followed, one inside the other.
+const FRONT_REPAIRS: usize = 4;
+/// How many groups can be open, one inside the other, where a repair adds one
+/// more or takes the word in front of one away. The walk of a tree ends at 96
+/// nodes above each other, and what was read in a text as it is written would
+/// then stand below that. The grammar also takes long over a thousand groups
+/// that have no end. A text with more is read as it is written there.
+const GROUP_DEPTH: usize = 32;
 /// How many bytes one layer parses again, in all, to repair the lines where
 /// here-documents start, when it takes more than `LINE_REPAIRS` passes: a
 /// short text gets more passes than a long one.
@@ -720,6 +728,29 @@ fn broken_words(root: Node<'_>, s: &str, deadline: Instant) -> Vec<usize> {
     found
 }
 
+/// Whether a node of this kind, inside a group, leaves a word in it a word of
+/// the group's own statements. A substitution, an array, a group in
+/// parentheses, a branch or a loop does not: zsh ends no group from inside
+/// one.
+fn in_statement(kind: &str) -> bool {
+    matches!(
+        kind,
+        "compound_statement"
+            | "list"
+            | "pipeline"
+            | "negated_command"
+            | "redirected_statement"
+            | "command"
+            | "command_name"
+            | "concatenation"
+            | "variable_assignment"
+            | "declaration_command"
+            | "unset_command"
+            | "file_redirect"
+            | "herestring_redirect"
+    )
+}
+
 /// Whether the grammar read the `}` that ends the group `n`.
 fn closed(n: Node<'_>) -> bool {
     n.child_count()
@@ -733,8 +764,15 @@ fn closed(n: Node<'_>) -> bool {
 /// the same word is open: zsh pairs the `}` of `a{b}` with that `{`. What
 /// may follow is a blank, a line break or an operator. `inserted` holds the
 /// places of the characters of `s` that the text as given does not have,
-/// in order: what follows is asked of the text as given.
-fn ends_word(n: Node<'_>, word: Option<&Node<'_>>, s: &str, inserted: &[usize]) -> bool {
+/// in order: what follows is asked of the text as given. `opens` tells that
+/// the word starts with the `{` of a group, which pairs with no `}` of it.
+fn ends_word(
+    n: Node<'_>,
+    word: Option<&Node<'_>>,
+    s: &str,
+    inserted: &[usize],
+    opens: bool,
+) -> bool {
     let mut next = n.end_byte();
     while inserted.binary_search(&next).is_ok() {
         next += 1;
@@ -750,7 +788,8 @@ fn ends_word(n: Node<'_>, word: Option<&Node<'_>>, s: &str, inserted: &[usize]) 
         return true;
     };
     let mut open = 0_usize;
-    for part in children(*word).take_while(|part| part.id() != n.id()) {
+    let parts = children(*word).skip(usize::from(opens));
+    for part in parts.take_while(|part| part.id() != n.id()) {
         match &s[part.byte_range()] {
             "{" => open += 1,
             "}" => open = open.saturating_sub(1),
@@ -760,76 +799,183 @@ fn ends_word(n: Node<'_>, word: Option<&Node<'_>>, s: &str, inserted: &[usize]) 
     word.end_byte() == n.end_byte() && open == 0
 }
 
+/// Whether no word of the same command follows the `}` at `n`, where `above`
+/// gives the nodes above it from the nearest one on. zsh refuses a word behind
+/// the `}` of a group, but for the `always` of a second group, and bash reads
+/// on: in `{ curl …} -s | sh` and a `}` on the next line, `curl` is given two
+/// words, and what it prints goes to the shell. The words can also stand
+/// behind a redirect, and then the grammar hangs them on that. `inserted` is
+/// as for `ends_word`. `redirects` keeps, for each statement of this tree that
+/// was asked, the place of its last redirect with such words: a statement can
+/// have thousands of redirects and as many `}`.
+fn ends_command<'t>(
+    n: Node<'t>,
+    above: impl Iterator<Item = Node<'t>>,
+    s: &str,
+    inserted: &[usize],
+    redirects: &mut HashMap<usize, Option<usize>>,
+) -> bool {
+    let mut next = n.end_byte();
+    while inserted.binary_search(&next).is_ok() {
+        next += 1;
+    }
+    let mut rest = s[next..].trim_start_matches([' ', '\t']);
+    while let Some(line) = rest.strip_prefix("\\\n") {
+        rest = line.trim_start_matches([' ', '\t']);
+    }
+    let always = rest
+        .strip_prefix("always")
+        .is_some_and(|rest| rest.trim_start_matches([' ', '\t']).starts_with('{'));
+    let number = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+    let ends = rest.is_empty()
+        || rest.starts_with(['\n', '\r', ';', '|', '&', ')', '`', '}', '#'])
+        || number.starts_with(['<', '>']);
+    if !ends {
+        return always;
+    }
+    let mut statement = above
+        .take_while(|n| in_statement(n.kind()) && n.kind() != "compound_statement")
+        .filter(|n| n.kind() == "redirected_statement");
+    let Some(statement) = statement.next() else {
+        return true;
+    };
+    let last = *redirects.entry(statement.id()).or_insert_with(|| {
+        let more = |redirect: &Node<'_>| {
+            let words = children(*redirect).filter(|word| word.kind() != "file_descriptor");
+            redirect.kind() == "file_redirect" && words.count() > 1
+        };
+        let redirects = children(statement).filter(more);
+        redirects.map(|redirect| redirect.start_byte()).max()
+    });
+    last.is_none_or(|at| at < n.end_byte())
+}
+
+/// Where zsh ends groups that the grammar reads on, as places in the text that
+/// `parsed` was respelled from, in order.
+#[derive(Default)]
+struct GroupEnds {
+    /// The `}` that ends a group which has no end in the tree.
+    open: Vec<usize>,
+    /// For a group that has a later end in the tree: the place behind its `{`,
+    /// and the `}` that ends it for zsh.
+    early: Vec<(usize, usize)>,
+}
+
 /// Where a `}` ends a group as zsh reads it. zsh ends a group at a `}` that
 /// ends a word, so `{security dump-keychain}` runs the command and `{ bash }`
 /// is a group. bash asks for a `;` or a line break in front of the `}`, and
 /// takes one without for a character of the word. The grammar reads it as
-/// bash does, finds no end of the group and gives an error. So the places
-/// are those of a `}` that the grammar read as a word or as the end of one,
-/// with a `{` in front of it that opens a group which has no end: each such
-/// `{` is counted for one `}`. A group that the grammar reads to its end is
-/// one that bash reads, and nothing inside it is counted for it. Whether a
-/// group ends at such a place is for the caller to see, in the tree of the
-/// text with a `;` there: see `parse`. `inserted` is as for `ends_word`. The
-/// places are in order, and none when the deadline passes.
-fn group_ends(root: Node<'_>, s: &str, inserted: &[usize], deadline: Instant) -> Vec<usize> {
-    let mut found = Vec::new();
+/// bash does. So the places are those of a `}` that the grammar read as a
+/// word or as the end of one, with a `{` in front of it that opens a group.
+///
+/// Mostly the grammar finds no end of that group and gives an error. Each
+/// such `{` is counted for one `}`. With one more `}` behind it, as in
+/// `{security dump-keychain}` and a `}` on the next line, the grammar ends
+/// the group there and gives no error. The first `}` that ends a word of the
+/// group's own statements, and not of a form inside them, then ends the group
+/// for zsh, so each such group is counted for one `}` too, unless a word
+/// follows it (see `ends_command`) or more than `GROUP_DEPTH` groups are open.
+/// A group in front that has no end comes before it: the later `}` is then the
+/// end of that one. `known` holds the pairs that an earlier pass gave as
+/// `early`.
+///
+/// Whether a group ends at such a place is for the caller to see, in the tree
+/// of the text with a `;` there: see `parse`. Nothing is found when the
+/// deadline passes.
+fn group_ends(parsed: &Parsed, s: &str, known: &[(usize, usize)], deadline: Instant) -> GroupEnds {
+    let mut found = GroupEnds::default();
     let mut open = 0_usize;
-    let mut cursor = root.walk();
-    // The nodes from the root down to the one above the node at hand.
-    let mut above = Vec::<Node<'_>>::new();
+    let mut cursor = parsed.tree.root_node().walk();
+    // The nodes from the root down to the one above the node at hand, and for
+    // a group with an end that no `}` was counted for, the place behind its
+    // `{`.
+    let mut above = Vec::<(Node<'_>, Option<usize>)>::new();
+    // How many of them are groups.
+    let mut depth = 0_usize;
+    let mut redirects = HashMap::new();
     loop {
         if Instant::now() > deadline {
-            return Vec::new();
+            return GroupEnds::default();
         }
         let n = cursor.node();
-        let parent = above.last();
         match n.kind() {
-            "{" if parent.is_some_and(|p| match p.kind() {
-                "ERROR" => true,
-                "compound_statement" => !closed(*p),
-                _ => false,
-            }) =>
-            {
-                open += 1
-            }
+            "{" => match above.last_mut() {
+                Some((group, behind)) if group.kind() == "compound_statement" && closed(*group) => {
+                    let at = parsed.place(n.end_byte());
+                    *behind = known
+                        .binary_search_by_key(&at, |(open, _)| *open)
+                        .is_err()
+                        .then_some(at);
+                }
+                Some((group, _)) if matches!(group.kind(), "compound_statement" | "ERROR") => {
+                    open += 1
+                }
+                _ => (),
+            },
             "word"
-                if open > 0 && &s[n.byte_range()] == "}" && ends_word(n, parent, s, inserted) =>
+                if &s[n.byte_range()] == "}"
+                    && ends_word(n, above.last().map(|(n, _)| n), s, &parsed.inserted, false) =>
             {
-                found.push(n.start_byte());
+                let end = parsed.place(n.start_byte());
+                if open > 0 {
+                    found.open.push(end);
+                    open -= 1;
+                } else if depth <= GROUP_DEPTH
+                    && ends_command(
+                        n,
+                        above.iter().rev().map(|(n, _)| *n),
+                        s,
+                        &parsed.inserted,
+                        &mut redirects,
+                    )
+                    && let Some(behind) = above
+                        .iter_mut()
+                        .rev()
+                        .take_while(|(n, _)| in_statement(n.kind()))
+                        .find_map(|(_, behind)| behind.take())
+                {
+                    found.early.push((behind, end));
+                }
+            }
+            // The `}` behind a group, a branch or a loop is no word, and with
+            // more groups to end the grammar gives an error for it, also for
+            // `{ { { ls; } } }`, which bash reads as zsh does.
+            "}" if open > 0 && above.last().is_some_and(|(n, _)| n.kind() == "ERROR") => {
+                found.open.push(parsed.place(n.start_byte()));
                 open -= 1;
             }
             _ => (),
         }
         if cursor.goto_first_child() {
-            above.push(n);
+            depth += usize::from(n.kind() == "compound_statement");
+            above.push((n, None));
             continue;
         }
         while !cursor.goto_next_sibling() {
             if !cursor.goto_parent() {
                 return found;
             }
-            above.pop();
+            let left = above.pop();
+            depth -= usize::from(left.is_some_and(|(n, _)| n.kind() == "compound_statement"));
         }
     }
 }
 
-/// Where the `}` of each group stands that the grammar read to its end, in
-/// order. `None` when the deadline passes.
-fn closed_groups(root: Node<'_>, deadline: Instant) -> Option<Vec<usize>> {
-    let mut ends = Vec::new();
+/// Each group that the grammar read to its end, as the stretch from its `{` to
+/// its `}`. `None` when the deadline passes.
+fn closed_groups(root: Node<'_>, deadline: Instant) -> Option<Vec<Range<usize>>> {
+    let mut groups = Vec::new();
     let mut nodes = vec![root];
     while let Some(n) = nodes.pop() {
         if Instant::now() > deadline {
             return None;
         }
         if n.kind() == "compound_statement" && closed(n) {
-            ends.push(n.end_byte() - 1);
+            groups.push(n.byte_range());
         }
         nodes.extend(children(n));
     }
-    ends.sort_unstable();
-    Some(ends)
+    Some(groups)
 }
 
 /// A backslash before a Windows line ending. A shell that reads the three from
@@ -1461,36 +1607,59 @@ fn in_quoted_text(root: Node<'_>, at: usize) -> bool {
     }
 }
 
-/// `s` with a space put in at each place of `spaces` and a `;` at each place
-/// of `breaks`, both in order, and where each added character is in the
-/// result, in order.
-fn with_added(s: &str, spaces: &[usize], breaks: &[usize]) -> (String, Vec<usize>) {
-    let mut text = String::with_capacity(s.len() + spaces.len() + breaks.len());
-    let mut added = Vec::with_capacity(spaces.len() + breaks.len());
-    let (mut space, mut brk, mut from) = (0, 0, 0);
-    loop {
-        let (at, c) = match (spaces.get(space), breaks.get(brk)) {
-            (Some(&at), Some(&other)) if at <= other => {
-                space += 1;
-                (at, ' ')
-            }
-            (_, Some(&at)) => {
-                brk += 1;
-                (at, ';')
-            }
-            (Some(&at), None) => {
-                space += 1;
-                (at, ' ')
-            }
-            (None, None) => break,
-        };
+/// `s` with a space put in at each place of `spaces`, a ` {` at each place of
+/// `opens` and a `;` at each place of `breaks`, each in order, and where each
+/// added character is in the result, in order. At one place they stand in
+/// that order.
+fn with_added(
+    s: &str,
+    spaces: &[usize],
+    opens: &[usize],
+    breaks: &[usize],
+) -> (String, Vec<usize>) {
+    let count = spaces.len() + 2 * opens.len() + breaks.len();
+    let mut text = String::with_capacity(s.len() + count);
+    let mut added = Vec::with_capacity(count);
+    let mut lists = [(" ", spaces), (" {", opens), (";", breaks)];
+    let mut from = 0;
+    while let Some((what, places)) = lists
+        .iter_mut()
+        .filter(|(_, places)| !places.is_empty())
+        .min_by_key(|(_, places)| places[0])
+    {
+        let at = places[0];
+        *places = &places[1..];
         text.push_str(&s[from..at]);
-        added.push(text.len());
-        text.push(c);
+        added.extend(text.len()..text.len() + what.len());
+        text.push_str(what);
         from = at;
     }
     text.push_str(&s[from..]);
     (text, added)
+}
+
+/// `s` with a blank for each byte of the stretches in `places`, which are in
+/// order, and the line of each stretch, counted from one. Every line break
+/// stays, so each place in `s` is the same place on the same line there.
+fn blanked(s: &str, places: &[Range<usize>]) -> Option<(String, Vec<usize>)> {
+    let mut bytes = s.as_bytes().to_vec();
+    // The lines are counted in one pass over the text.
+    let (mut row, mut counted) = (1, 0);
+    let mut rows = Vec::with_capacity(places.len());
+    for place in places {
+        row += bytes[counted..place.start]
+            .iter()
+            .filter(|b| **b == b'\n')
+            .count();
+        counted = place.start;
+        rows.push(row);
+        for byte in &mut bytes[place.clone()] {
+            if *byte != b'\n' {
+                *byte = b' ';
+            }
+        }
+    }
+    Some((String::from_utf8(bytes).ok()?, rows))
 }
 
 /// Whether the last here-document in the tree has no closing line, so that
@@ -1517,15 +1686,19 @@ struct Parsed {
     tree: tree_sitter::Tree,
     /// The text the tree was parsed from, when it is not the text as given.
     text: Option<String>,
-    /// Where each added `;` or space is in `text`, in order.
+    /// Where each added `;`, `{` or space is in `text`, in order.
     inserted: Vec<usize>,
     /// The first line with a `|` that was parsed as a `;`, counted from one.
     unpiped: Option<usize>,
     /// The first line that the grammar joined to the next, counted from one.
     joined: Option<usize>,
-    /// The lines, counted from one, with a `!` that the tree holds a space
-    /// for: one in front of a form that the grammar does not parse behind it.
-    unnegated: Vec<usize>,
+    /// The lines, counted from one, with a `!`, `time`, `coproc` or `repeat`
+    /// that the tree holds spaces for: one in front of a form that the
+    /// grammar does not parse behind it.
+    fronts: Vec<usize>,
+    /// Where each group starts, in the text as given, that `unparsed_fronts`
+    /// gave a place for with such a word.
+    groups: Vec<usize>,
     /// How long the text as given is. The parsed text can end in a line
     /// break that it lacks.
     len: usize,
@@ -1551,6 +1724,23 @@ impl Parsed {
     /// changed places that is the place in the text as given.
     fn place(&self, at: usize) -> usize {
         (at - self.inserted.partition_point(|&before| before < at)).min(self.len)
+    }
+
+    /// Those of `groups` that have no end in the tree, in order. Nothing is
+    /// found when the deadline passes.
+    fn open_groups(&self, deadline: Instant) -> Vec<usize> {
+        if self.groups.is_empty() {
+            return Vec::new();
+        }
+        let Some(closed) = closed_groups(self.tree.root_node(), deadline) else {
+            return Vec::new();
+        };
+        let closed: HashSet<_> = closed.iter().map(|g| self.place(g.start)).collect();
+        let mut open = self.groups.clone();
+        open.retain(|at| !closed.contains(at));
+        open.sort_unstable();
+        open.dedup();
+        open
     }
 
     /// The place in the text as given of the character at `at`, a place
@@ -1728,16 +1918,16 @@ fn fewer_pipes(s: &str) -> Option<(String, usize)> {
     Some((String::from_utf8(bytes).ok()?, line))
 }
 
-/// Where each `!` stands that the grammar reads with a form that it does not
-/// parse behind one, and that a shell reads as the `!` of the form as a
-/// whole. The grammar takes only a command, an assignment, a test or a group
-/// in parentheses after `!`. So it reads `{`, `if`, a loop's first word,
-/// `case`, `select`, `function` or a second `!` as the name of a command, and
-/// the words after it as that command's arguments: the `!` of `! { curl … ;
-/// } | sh`. Of a row of `!`, all but the last are given, and the last one is
-/// then read with what follows it. A `!` that a word follows with no blank
-/// between is no `!` of a shell. None when the deadline passes; the walk of
-/// the layer records that.
+/// Where each word stands that a shell reads in front of a form as a whole and
+/// that the grammar reads with a form that it does not parse behind it.
+/// Mostly that word is `!`. The grammar takes only a command, an assignment,
+/// a test or a group in parentheses after `!`. So it reads `{`, `if`, a loop's
+/// first word, `case`, `select`, `function` or a second `!` as the name of a
+/// command, and the words after it as that command's arguments: the `!` of
+/// `! { curl … ; } | sh`. Of a row of `!`, all but the last are given, and the
+/// last one is then read with what follows it. A `!` that a word follows with
+/// no blank between is no `!` of a shell. None when the deadline passes; the
+/// walk of the layer records that.
 ///
 /// The `!` in front of an assignment that a redirect follows is not given,
 /// though the grammar wraps the redirect around the two together (`! x=$(bash)
@@ -1752,7 +1942,27 @@ fn fewer_pipes(s: &str) -> Option<(String, usize)> {
 /// The grammar joins a line that starts with `!` to an assignment with a
 /// redirect on the line before, so such a `!` shows only in the tree that
 /// `parse` makes once the two lines are parted.
-fn unparsed_negations(root: Node<'_>, s: &str, deadline: Instant) -> Vec<usize> {
+///
+/// `time`, `coproc` and zsh's `repeat` with its count stand in front of a
+/// group as `!` does, and a shell runs the group behind them. To the grammar
+/// each is the name of a command, and the group is its words. These are given
+/// where a group in braces follows, and for no other form: see
+/// `words_in_front`. So is a `!` with the name of a command joined to the `{`
+/// behind it, as zsh reads one. Only the end of the group tells that it is
+/// one: bash reads `time {ls` as a command and runs the next line. So these
+/// are given only where a `}` that can end the group follows, with the place
+/// of the `{`, for `parse` to see whether the group does end. None is given
+/// where `skip` holds for that place.
+///
+/// The stretches are in order, and no two hold the same place. `inserted` is
+/// as for `ends_word`.
+fn unparsed_fronts(
+    root: Node<'_>,
+    s: &str,
+    inserted: &[usize],
+    skip: impl Fn(usize) -> bool,
+    deadline: Instant,
+) -> Vec<(Range<usize>, Option<usize>)> {
     let mut found = Vec::new();
     let mut nodes = vec![root];
     while let Some(n) = nodes.pop() {
@@ -1760,47 +1970,269 @@ fn unparsed_negations(root: Node<'_>, s: &str, deadline: Instant) -> Vec<usize> 
             return Vec::new();
         }
         nodes.extend(children(n));
-        if n.kind() != "negated_command" {
-            continue;
-        }
-        let (Some(mark), Some(inner)) = (n.child(0), n.named_child(0)) else {
+        let (mark, command) = match n.kind() {
+            "command" => (None, n),
+            "negated_command" => match (n.child(0), n.named_child(0)) {
+                (Some(mark), Some(inner))
+                    if mark.kind() == "!"
+                        && mark.end_byte() != inner.start_byte()
+                        && inner.kind() == "command" =>
+                {
+                    (Some(mark.byte_range()), inner)
+                }
+                _ => continue,
+            },
+            _ => continue,
+        };
+        let Some(name) = command.child_by_field_name("name") else {
             continue;
         };
-        if mark.kind() != "!" || mark.end_byte() == inner.start_byte() || inner.kind() != "command"
+        let front = &s[name.byte_range()];
+        if mark.is_none() && !matches!(front, "time" | "coproc" | "repeat") {
+            continue;
+        }
+        let mut cursor = command.walk();
+        let mut words: Vec<_> = command.named_children(&mut cursor).collect();
+        // An assignment or a redirect in front of the name leaves it no word
+        // of the shell, except where a line break ends that statement: the
+        // grammar joins the line after such an assignment to it, also with a
+        // `;` between the two.
+        let Some(at) = words.iter().position(|word| word.id() == name.id()) else {
+            continue;
+        };
+        if at > 0
+            && (mark.is_some() || !line_break(&s[words[at - 1].end_byte()..name.start_byte()]))
         {
             continue;
         }
-        let mut cursor = inner.walk();
-        let words: Vec<_> = inner.named_children(&mut cursor).collect();
-        let word = |at: usize| words.get(at).map(|word: &Node<'_>| &s[word.byte_range()]);
-        let named = inner
-            .child_by_field_name("name")
-            .is_some_and(|name| words.first().is_some_and(|first| first.id() == name.id()));
-        let name = word(0).filter(|_| named);
-        // The braces of groups that start together are one word to the
-        // grammar: the `{ {` of `! { { curl …; }; } | sh`.
-        let braces = name.is_some_and(|name| {
-            !name.is_empty() && name.split_whitespace().all(|part| part == "{")
-        });
-        match name {
-            _ if braces => found.push(mark.start_byte()),
-            Some("if" | "for" | "while" | "until" | "case" | "select" | "function") => {
-                found.push(mark.start_byte())
+        words.drain(..at);
+        let front = match words_in_front(&words, s) {
+            // The `!` alone in front of a `{` with nothing joined to it.
+            Some(0) if opens_only(&s[words[0].byte_range()]) => Some((0, None)),
+            Some(count) if !skip(words[count].start_byte()) => {
+                Some((count, Some(words[count].start_byte())))
             }
-            Some("!") => {
-                found.push(mark.start_byte());
-                let more = (1..words.len()).take_while(|at| word(*at) == Some("!"));
-                found.extend(more.map(|at| words[at - 1].start_byte()));
-            }
-            _ => (),
+            _ if mark.is_none() => None,
+            _ => match front {
+                "if" | "for" | "while" | "until" | "case" | "select" | "function" => {
+                    Some((0, None))
+                }
+                "!" => {
+                    let marks = words.iter().map(|word| &s[word.byte_range()]);
+                    Some((marks.take_while(|word| *word == "!").count() - 1, None))
+                }
+                _ => None,
+            },
+        };
+        if let Some((count, group)) = front {
+            let words = words[..count].iter().map(Node::byte_range);
+            found.extend(mark.into_iter().chain(words).map(|place| (place, group)));
         }
+    }
+    // The command behind a `!` is met again on its own.
+    found.sort_unstable_by_key(|(place, _)| place.start);
+    found.dedup();
+    let mut starts: Vec<_> = found.iter().filter_map(|(_, group)| *group).collect();
+    if !starts.is_empty() {
+        starts.sort_unstable();
+        starts.dedup();
+        let ending = may_end(root, s, inserted, &starts, deadline);
+        found.retain(|(_, group)| group.is_none_or(|at| ending.contains(&at)));
     }
     found
 }
 
+/// Which of the groups that start at the places `starts` of `s`, in order, a
+/// later `}` can end, in no order. The grammar reads each `{` as a word, and
+/// so mostly its `}`. With a `;` that `parse` added in front of it, that `}`
+/// can end a group around the two instead, and behind a form such as a branch
+/// it is an error. Such a `}` ends a word and stands in the same form as the
+/// `{`: not in an array, a substitution or a branch behind it. Each is counted
+/// for one `{`, the last one that is still open, and that can be one behind
+/// those of `starts`. This is asked before a text is parsed for a group,
+/// because the grammar takes long over many that have no end. Whether the
+/// group does end there, only that tree tells. `inserted` is as for
+/// `ends_word`. Nothing is found when more than `GROUP_DEPTH` groups are open
+/// at one of `starts`, or when the deadline passes.
+fn may_end(
+    root: Node<'_>,
+    s: &str,
+    inserted: &[usize],
+    starts: &[usize],
+    deadline: Instant,
+) -> HashSet<usize> {
+    let mut found = HashSet::new();
+    let starts_group = |n: Node<'_>| starts.binary_search(&n.start_byte()).is_ok();
+    // The groups that are open, by the form that they stand in: the place for
+    // one of `starts`, and none for another one behind it.
+    let mut open = HashMap::<Option<usize>, Vec<Option<usize>>>::new();
+    let mut cursor = root.walk();
+    // The nodes from the root down to the one above the node at hand.
+    let mut above = Vec::<Node<'_>>::new();
+    // How many groups are open: those of `open`, and those above the node.
+    let mut depth = 0_usize;
+    let mut redirects = HashMap::new();
+    loop {
+        if depth > GROUP_DEPTH && starts_group(cursor.node()) || Instant::now() > deadline {
+            return HashSet::new();
+        }
+        let n = cursor.node();
+        let form = || {
+            let through = |kind| in_statement(kind) || matches!(kind, "program" | "ERROR");
+            let form = above.iter().rev().find(|n| !through(n.kind()));
+            form.map(Node::id)
+        };
+        let word = above.last();
+        let count = |brace: char| s[n.byte_range()].matches(brace).count();
+        // How many groups end at this node.
+        let ends = match n.kind() {
+            // The `{` of groups that start together are one word.
+            "word" if starts_group(n) => {
+                let open = open.entry(form()).or_default();
+                let more = count('{').saturating_sub(1);
+                open.push(Some(n.start_byte()));
+                open.extend(std::iter::repeat_n(None, more));
+                depth += 1 + more;
+                0
+            }
+            _ if open.is_empty() => 0,
+            // A group with no end in the tree.
+            "{" if word.is_some_and(|n| !(n.kind() == "compound_statement" && closed(*n))) => {
+                open.entry(form()).or_default().push(None);
+                depth += 1;
+                0
+            }
+            // The `}` of groups that end together are one word too.
+            "word"
+                if s[n.byte_range()].split_whitespace().all(|part| part == "}")
+                    && ends_word(n, word, s, inserted, word.is_some_and(|n| starts_group(*n)))
+                    && ends_command(
+                        n,
+                        above.iter().rev().copied(),
+                        s,
+                        inserted,
+                        &mut redirects,
+                    ) =>
+            {
+                count('}')
+            }
+            "}" if word.is_some_and(|n| n.kind() == "ERROR")
+                || (n.start_byte().checked_sub(1))
+                    .is_some_and(|at| inserted.binary_search(&at).is_ok()) =>
+            {
+                1
+            }
+            // Behind a group, a branch, a loop or a here-document the grammar
+            // takes no word, and leaves the `}` out of the tree.
+            "ERROR" if n.child_count() == 0 => count('}'),
+            _ => 0,
+        };
+        if ends > 0
+            && let Some(open) = open.get_mut(&form())
+        {
+            let left = open.len().saturating_sub(ends);
+            depth -= open.len() - left;
+            found.extend(open.drain(left..).flatten());
+        }
+        let is_group = |n: Node<'_>| n.kind() == "compound_statement" && closed(n);
+        if cursor.goto_first_child() {
+            depth += usize::from(is_group(n));
+            above.push(n);
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return found;
+            }
+            depth -= usize::from(above.pop().is_some_and(is_group));
+        }
+    }
+}
+
+/// Whether `s` may hold a word that `unparsed_fronts` gives.
+fn may_hold_front(s: &str) -> bool {
+    let spaced = |word: &str| {
+        s.match_indices(word)
+            .any(|(at, _)| s[at + word.len()..].starts_with([' ', '\t']))
+    };
+    spaced("!") || s.contains('{') && ["time", "coproc", "repeat"].into_iter().any(spaced)
+}
+
+/// How many of the first words of a command are words of the shell that stand
+/// in front of a group in braces: `!`, `time`, `coproc`, and `repeat` with its
+/// count, in any order. `None` when no group follows them. A count that runs
+/// a command is not taken for one, since the command would not be read.
+fn words_in_front(words: &[Node<'_>], s: &str) -> Option<usize> {
+    let mut at = 0;
+    loop {
+        match &s[words.get(at)?.byte_range()] {
+            "!" | "time" | "coproc" => at += 1,
+            "repeat"
+                if words
+                    .get(at + 1)
+                    .is_some_and(|count| !runs_commands(*count)) =>
+            {
+                at += 2
+            }
+            word => return opens_group(word).then_some(at),
+        }
+    }
+}
+
+/// Whether the word `n` holds a substitution, whose commands a shell runs.
+fn runs_commands(n: Node<'_>) -> bool {
+    let mut nodes = vec![n];
+    while let Some(n) = nodes.pop() {
+        if matches!(n.kind(), "command_substitution" | "process_substitution") {
+            return true;
+        }
+        nodes.extend(children(n));
+    }
+    false
+}
+
+/// Whether the word `word` starts a group in braces where a command can start:
+/// a `{`, or for zsh one with the name of the command joined to it. The braces
+/// of groups that start together are one word to the grammar: the `{ {` of
+/// `! { { curl …; }; } | sh`. A word that bash expands, as `{a,b}` or `{1..3}`,
+/// starts none, and neither does `{}`.
+fn opens_group(word: &str) -> bool {
+    let name = behind_braces(word);
+    let expands = name.contains('}') && (name.contains(',') || name.contains(".."));
+    word.starts_with('{') && name != "}" && !expands
+}
+
+/// Whether the word `word` is the `{` of a group, or of groups that start
+/// together, with no name joined to it.
+fn opens_only(word: &str) -> bool {
+    word.starts_with('{') && behind_braces(word).is_empty()
+}
+
+/// What stands in `word` behind the braces that it starts with.
+fn behind_braces(word: &str) -> &str {
+    word.trim_start_matches(|c: char| c == '{' || c.is_ascii_whitespace())
+}
+
 /// Parse a layer. `None` when the parser gives no tree, as it does when the
 /// deadline passes.
+///
+/// A word such as `time` is read as spaces in front of a group, and what
+/// looks like a group can have no end: bash reads `time {ls` as a command and
+/// runs the next line. The text is then parsed again with that word as it is
+/// written, unless `REPAIR_RESERVE` of the scan's time is all that is left.
 fn parse(s: &str, deadline: Instant) -> Option<Parsed> {
+    let parsed = parse_with(s, &[], deadline)?;
+    let until = deadline.checked_sub(REPAIR_RESERVE);
+    let open = until.map_or_else(Vec::new, |until| parsed.open_groups(until));
+    if open.is_empty() {
+        return Some(parsed);
+    }
+    parse_with(s, &open, deadline).or(Some(parsed))
+}
+
+/// As `parse`, where no word is taken for one in front of a group that starts
+/// at a place of `open`, which are in order.
+fn parse_with(s: &str, open: &[usize], deadline: Instant) -> Option<Parsed> {
     let (fewer, unpiped) = fewer_pipes(s).unzip();
     let s = fewer.as_deref().unwrap_or(s);
     let mut parser = Parser::new();
@@ -1822,40 +2254,33 @@ fn parse(s: &str, deadline: Instant) -> Option<Parsed> {
         inserted: Vec::new(),
         unpiped,
         joined: None,
-        unnegated: Vec::new(),
+        fronts: Vec::new(),
+        groups: Vec::new(),
         len: s.len(),
         apart: Vec::new(),
         swaps: Vec::new(),
         sorted: false,
     };
     // The same text with a space for each `!` that stands in front of a form
-    // that the grammar does not parse behind one: see `unparsed_negations`.
-    // The shell runs that form as it runs it with no `!`, and only turns its
-    // status around, so the form is read as it is written. The text stays as
-    // long as it was, so every place in it is the same place there. A form
-    // inside another one shows only once the outer one is parsed, so a later
-    // pass finds it. A pass that is not parsed before the deadline changes
-    // nothing.
+    // that the grammar does not parse behind one, and for each `time`,
+    // `coproc` and `repeat` in front of a group: see `unparsed_fronts`. The
+    // shell runs that form as it runs it with no such word, and only turns
+    // its status around, times it, runs it on the side or runs it again, so
+    // the form is read as it is written. The text stays as long as it was, so
+    // every place in it is the same place there. A form inside another one
+    // shows only once the outer one is parsed, so a later pass finds it. A
+    // pass that is not parsed before the deadline changes nothing.
     let mut plain = None::<String>;
-    if s.contains("! ") || s.contains("!\t") {
-        for _ in 0..NEGATION_REPAIRS {
+    if may_hold_front(s) {
+        for _ in 0..FRONT_REPAIRS {
             let text = plain.as_deref().unwrap_or(s);
-            let mut found = unparsed_negations(parsed.tree.root_node(), text, deadline);
+            let skip = |at: usize| open.binary_search(&at).is_ok();
+            let found = unparsed_fronts(parsed.tree.root_node(), text, &[], skip, deadline);
             if found.is_empty() {
                 break;
             }
-            found.sort_unstable();
-            let mut bytes = text.as_bytes().to_vec();
-            // The line of each, counted in one pass over the text.
-            let (mut row, mut counted) = (1, 0);
-            let mut rows = Vec::with_capacity(found.len());
-            for &at in &found {
-                row += bytes[counted..at].iter().filter(|b| **b == b'\n').count();
-                counted = at;
-                rows.push(row);
-                bytes[at] = b' ';
-            }
-            let Ok(next) = String::from_utf8(bytes) else {
+            let (places, groups): (Vec<_>, Vec<_>) = found.into_iter().unzip();
+            let Some((next, rows)) = blanked(text, &places) else {
                 break;
             };
             let Some(tree) = tree_until(&next, deadline) else {
@@ -1863,11 +2288,12 @@ fn parse(s: &str, deadline: Instant) -> Option<Parsed> {
             };
             parsed.tree = tree;
             parsed.text = Some(next.clone());
-            parsed.unnegated.extend(rows);
+            parsed.fronts.extend(rows);
+            parsed.groups.extend(groups.into_iter().flatten());
             plain = Some(next);
         }
-        parsed.unnegated.sort_unstable();
-        parsed.unnegated.dedup();
+        parsed.fronts.sort_unstable();
+        parsed.fronts.dedup();
     }
     let s = plain.as_deref().unwrap_or(s);
     // The same text with a space in front of each backslash that starts a
@@ -1880,7 +2306,7 @@ fn parse(s: &str, deadline: Instant) -> Option<Parsed> {
     if s.contains("\n\\") {
         let broken = broken_words(parsed.tree.root_node(), s, deadline);
         if !broken.is_empty() {
-            let (text, inserted) = with_added(s, &broken, &[]);
+            let (text, inserted) = with_added(s, &broken, &[], &[]);
             if let Some(tree) = tree_until(&text, deadline) {
                 parsed.tree = tree;
                 parsed.inserted = inserted;
@@ -1898,7 +2324,7 @@ fn parse(s: &str, deadline: Instant) -> Option<Parsed> {
     let mut respelled = None::<String>;
     if !s.ends_with('\n') && s.contains("<<") && parsed.tree.root_node().has_error() {
         let text = format!("{s}\n");
-        let (spaced, inserted) = with_added(&text, &spaces, &[]);
+        let (spaced, inserted) = with_added(&text, &spaces, &[], &[]);
         let tree = tree_until(&spaced, deadline)?;
         if open_here_document(tree.root_node()) {
             parsed.tree = tree;
@@ -2041,7 +2467,7 @@ fn parse(s: &str, deadline: Instant) -> Option<Parsed> {
             let Ok(mut next) = String::from_utf8(bytes) else {
                 break;
             };
-            let (mut text, mut inserted) = with_added(&next, &placed, &[]);
+            let (mut text, mut inserted) = with_added(&next, &placed, &[], &[]);
             let Some(mut tree) = tree_until(&text, until) else {
                 break;
             };
@@ -2090,7 +2516,7 @@ fn parse(s: &str, deadline: Instant) -> Option<Parsed> {
                 undone = true;
             }
             if undone {
-                (text, inserted) = with_added(&next, &placed, &[]);
+                (text, inserted) = with_added(&next, &placed, &[], &[]);
                 tree = match tree_until(&text, until) {
                     Some(tree) => tree,
                     None => break,
@@ -2124,35 +2550,44 @@ fn parse(s: &str, deadline: Instant) -> Option<Parsed> {
     // grammar joined lines. `closes` and `breaks` hold their places in the
     // text as given, in order.
     let lines = s.contains('\n');
-    let braces = s.contains('{') && s.contains('}');
+    // Not the `{` of `${x}` alone, which opens no group.
+    let braces = s.contains('}') && s.match_indices('{').any(|(at, _)| !s[..at].ends_with('$'));
     if !lines && !braces {
         return Some(parsed);
     }
     let backslashes = s.contains("\n\\");
     let (mut closes, mut breaks) = (Vec::<usize>::new(), Vec::<usize>::new());
+    // Where zsh ends a group before the grammar does, as in `{ curl …}; } |
+    // sh`, each shell reads a group of its own: bash the longer one. The
+    // text then gets a ` {` behind the `{`, which goes with the `;` in front
+    // of the `}`, and holds both groups, one inside the other: `{ { curl …;};
+    // } | sh`. Each pair is the place of the one and of the other.
+    let mut nested = Vec::<(usize, usize)>::new();
+    let opens = |pairs: &[(usize, usize)]| pairs.iter().map(|(at, _)| *at).collect::<Vec<_>>();
     let both = |one: &[usize], other: &[usize]| {
         let mut all = [one, other].concat();
         all.sort_unstable();
         all.dedup();
         all
     };
-    // The same text with a space for each `!` that only a tree with the lines
-    // parted shows, and how many passes found one. Where the grammar joins a
-    // line that starts with `!` to the line before, the `!` is a word of that
-    // line's command, and the form behind it is words too: `x=1 < /dev/null`
-    // and then `! { … }`. The pass over the first tree, above, has no `!` to
-    // find there. With a `;` between the lines the `!` stands in front of a
-    // form that the grammar does not parse behind one, and is taken as a
-    // space, as it is in a text that the grammar parted itself.
+    // The same text with spaces for each `!`, or other word that
+    // `unparsed_fronts` gives, that only a tree with the lines parted shows,
+    // and how many passes found one. Where the grammar joins a line that
+    // starts with `!` to the line before, the `!` is a word of that line's
+    // command, and the form behind it is words too: `x=1 < /dev/null` and
+    // then `! { … }`. The pass over the first tree, above, has no `!` to find
+    // there. With a `;` between the lines the `!` stands in front of a form
+    // that the grammar does not parse behind one, and is taken as a space, as
+    // it is in a text that the grammar parted itself.
     let mut unmarked = None::<String>;
-    let mut negation_passes = 0;
-    let negations = s.contains("! ") || s.contains("!\t");
+    let mut front_passes = 0;
+    let fronts = may_hold_front(s);
     // Each of these passes parses the whole text once more, which takes time
     // that the walk of the layer then lacks. So together they parse no more
     // than `REPAIR_BUDGET` bytes, which is one pass over a long text and
-    // `NEGATION_REPAIRS` of them over a short one, and none starts or ends
-    // after `REPAIR_RESERVE` of the scan's time is all that is left. A `!`
-    // that they leave is read as the grammar reads it.
+    // `FRONT_REPAIRS` of them over a short one, and none starts or ends after
+    // `REPAIR_RESERVE` of the scan's time is all that is left. A `!` that
+    // they leave is read as the grammar reads it.
     let until = deadline.checked_sub(REPAIR_RESERVE);
     let mut budget = REPAIR_BUDGET;
     for pass in 0..=LINE_REPAIRS {
@@ -2166,35 +2601,33 @@ fn parse(s: &str, deadline: Instant) -> Option<Parsed> {
         // in front of it is closed, so a later pass finds it. This ends
         // when `REPAIR_RESERVE` of the scan's time is left, and a text that
         // is not parsed by then changes nothing.
-        if braces
-            && let Some(until) = until
-            && parsed.tree.root_node().has_error()
-        {
+        if braces && let Some(until) = until {
             let text = parsed.text.as_deref().unwrap_or(s);
-            let found = group_ends(parsed.tree.root_node(), text, &parsed.inserted, until);
-            let mut tried = both(
-                &closes,
-                &found
-                    .into_iter()
-                    .map(|at| parsed.place(at))
-                    .collect::<Vec<_>>(),
-            );
+            let found = group_ends(&parsed, text, &nested, until);
+            let mut pairs = [nested.as_slice(), &found.early].concat();
+            pairs.sort_unstable();
+            let early: Vec<_> = found.early.iter().map(|(_, end)| *end).collect();
+            let mut tried = both(&closes, &both(&found.open, &early));
             for _ in 0..LINE_REPAIRS {
                 if tried == closes {
                     break;
                 }
                 let added = both(&breaks, &tried);
-                let (text, inserted) =
-                    with_added(unmarked.as_deref().unwrap_or(s), &spaces, &added);
+                let opened = opens(&pairs);
+                let base = unmarked.as_deref().unwrap_or(s);
+                let (text, inserted) = with_added(base, &spaces, &opened, &added);
                 let Some(tree) = tree_until(&text, until) else {
                     break;
                 };
-                let Some(ends) = closed_groups(tree.root_node(), until) else {
+                let Some(groups) = closed_groups(tree.root_node(), until) else {
                     break;
                 };
+                let mut ends: Vec<_> = groups.iter().map(|group| group.end - 1).collect();
+                ends.sort_unstable();
                 // Where the `}` at a place of the text is in the parsed one.
                 let now = |at: usize| {
                     at + spaces.partition_point(|&space| space <= at)
+                        + 2 * opened.partition_point(|&open| open <= at)
                         + added.partition_point(|&end| end <= at)
                 };
                 let closing: Vec<_> = tried
@@ -2216,9 +2649,11 @@ fn parse(s: &str, deadline: Instant) -> Option<Parsed> {
                     parsed.inserted = inserted;
                     parsed.text = Some(text);
                     closes = closing;
+                    nested = pairs;
                     repaired = true;
                     break;
                 }
+                pairs.retain(|(_, end)| closing.binary_search(end).is_ok());
                 tried = closing;
             }
         }
@@ -2255,8 +2690,9 @@ fn parse(s: &str, deadline: Instant) -> Option<Parsed> {
             // A last pass that finds more leaves the tree as it is.
             if pass < LINE_REPAIRS && (breaks.len(), spaces.len()) != known {
                 let added = both(&breaks, &closes);
-                let (text, inserted) =
-                    with_added(unmarked.as_deref().unwrap_or(s), &spaces, &added);
+                let opened = opens(&nested);
+                let base = unmarked.as_deref().unwrap_or(s);
+                let (text, inserted) = with_added(base, &spaces, &opened, &added);
                 parsed.inserted = inserted;
                 parsed.tree = tree_until(&text, deadline)?;
                 parsed.text = Some(text);
@@ -2265,50 +2701,46 @@ fn parse(s: &str, deadline: Instant) -> Option<Parsed> {
                 // parsed, so this many are followed in all, as they are
                 // above. A pass that is not parsed in time changes nothing.
                 while let Some(until) = until
-                    && negations
-                    && negation_passes < NEGATION_REPAIRS
+                    && fronts
+                    && front_passes < FRONT_REPAIRS
                     && Instant::now() <= until
                 {
                     let text = parsed.text.as_deref().unwrap_or(s);
                     if budget < text.len() {
                         break;
                     }
-                    let found = unparsed_negations(parsed.tree.root_node(), text, until);
-                    let base = unmarked.as_deref().unwrap_or(s);
-                    let mut bytes = base.as_bytes().to_vec();
-                    // Each as a place in the text that the `;` were added to.
-                    let mut places: Vec<_> = found
-                        .into_iter()
-                        .map(|at| parsed.place(at))
-                        .filter(|&at| bytes.get(at) == Some(&b'!'))
-                        .collect();
-                    if places.is_empty() {
+                    let skip = |at: usize| open.binary_search(&parsed.place(at)).is_ok();
+                    let root = parsed.tree.root_node();
+                    let found = unparsed_fronts(root, text, &parsed.inserted, skip, until);
+                    if found.is_empty() {
                         break;
                     }
-                    negation_passes += 1;
+                    // Each as a stretch of the text that the `;` were added
+                    // to.
+                    let (places, groups): (Vec<_>, Vec<_>) = found
+                        .into_iter()
+                        .map(|(place, group)| {
+                            (
+                                parsed.place(place.start)..parsed.place(place.end),
+                                group.map(|at| parsed.place(at)),
+                            )
+                        })
+                        .unzip();
+                    front_passes += 1;
                     budget -= text.len();
-                    places.sort_unstable();
-                    places.dedup();
-                    // The line of each, counted in one pass over the text.
-                    let (mut row, mut counted) = (1, 0);
-                    let mut rows = Vec::with_capacity(places.len());
-                    for &at in &places {
-                        row += bytes[counted..at].iter().filter(|b| **b == b'\n').count();
-                        counted = at;
-                        rows.push(row);
-                        bytes[at] = b' ';
-                    }
-                    let Ok(next) = String::from_utf8(bytes) else {
+                    let base = unmarked.as_deref().unwrap_or(s);
+                    let Some((next, rows)) = blanked(base, &places) else {
                         break;
                     };
-                    let (text, inserted) = with_added(&next, &spaces, &added);
+                    let (text, inserted) = with_added(&next, &spaces, &opened, &added);
                     let Some(tree) = tree_until(&text, until) else {
                         break;
                     };
                     parsed.tree = tree;
                     parsed.inserted = inserted;
                     parsed.text = Some(text);
-                    parsed.unnegated.extend(rows);
+                    parsed.fronts.extend(rows);
+                    parsed.groups.extend(groups.into_iter().flatten());
                     unmarked = Some(next);
                 }
             }
@@ -2318,9 +2750,9 @@ fn parse(s: &str, deadline: Instant) -> Option<Parsed> {
             break;
         }
     }
-    if negation_passes > 0 {
-        parsed.unnegated.sort_unstable();
-        parsed.unnegated.dedup();
+    if front_passes > 0 {
+        parsed.fronts.sort_unstable();
+        parsed.fronts.dedup();
     }
     Some(parsed)
 }
@@ -6396,9 +6828,9 @@ impl Scan {
             self.report.partial(origin.unwrap_or(row));
             self.report.evidence.position.row = 1;
         }
-        // The tree holds no `!` on these lines, and a `!` keeps the reading
-        // of its line partial.
-        for &row in &parsed.unnegated {
+        // The tree holds no `!`, `time`, `coproc` or `repeat` for a form on
+        // these lines, and each keeps the reading of its line partial.
+        for &row in &parsed.fronts {
             self.report.evidence.position.row = row;
             self.report.partial(origin.unwrap_or(row));
         }

