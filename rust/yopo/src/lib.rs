@@ -335,11 +335,14 @@ pub(crate) fn analyze_local(input: &str, input_kind: Input) -> Report {
             ..Default::default()
         };
     }
+    let deadline = Instant::now() + Duration::from_secs(2);
     let mut scan = Scan {
         installer: matches!(input_kind, Input::Installer),
         report: Report::default(),
         remaining: LIMIT,
-        deadline: Instant::now() + Duration::from_secs(2),
+        deadline,
+        stop: deadline,
+        apart_left: APART_BUDGET,
         commands: 0,
         shadowed: false,
         handed_names: None,
@@ -351,6 +354,7 @@ pub(crate) fn analyze_local(input: &str, input_kind: Input) -> Report {
         unread: false,
         runs: VecDeque::new(),
         quoted: VecDeque::new(),
+        stretches: VecDeque::new(),
         before: StagesBefore::new(),
     };
     scan.report.evidence.position.row = 1;
@@ -360,8 +364,14 @@ pub(crate) fn analyze_local(input: &str, input_kind: Input) -> Report {
         scan.layer(input, 0, None);
     }
     scan.runs_of_find();
-    // Last, so that it takes no time or room that the rest of the text needs.
+    // After the text, so that it takes no time or room that the text needs.
     scan.read_quoted_code();
+    // Last, for the same reason. A stretch can hold quoted code and quoted
+    // code a stretch, each nested deeper than what holds it, so this ends.
+    while !scan.stretches.is_empty() {
+        scan.stretches_apart();
+        scan.read_quoted_code();
+    }
     scan.report
         .findings
         .sort_by_key(|f| std::cmp::Reverse((f.level, f.id != "partial")));
@@ -378,6 +388,13 @@ struct Scan {
     report: Report,
     remaining: usize,
     deadline: Instant,
+    /// When the walk of a layer ends: the deadline, or sooner while a stretch
+    /// is read as a line of its own for the command after an assignment and
+    /// its redirect, which has what is left of `apart_left`.
+    stop: Instant,
+    /// The time that is left for reading such stretches, of `APART_BUDGET`
+    /// for the scan.
+    apart_left: Duration,
     commands: usize,
     /// Whether the text read so far defines a function or an alias with the
     /// name of a command that a port check may use. Kept for every layer,
@@ -410,8 +427,13 @@ struct Scan {
     /// read. They then take no layer, size or time from it.
     runs: VecDeque<FindRun>,
     /// The code of shells that holds quotes, backslashes or expansions, to
-    /// read once everything else is read, the commands of `find` included.
+    /// read once the text is read, the commands of `find` included.
     quoted: VecDeque<QuotedCode>,
+    /// The commands after an assignment and its redirect behind `!`, to read
+    /// as lines of their own once the text, what `find` runs and the quoted
+    /// code are read, for the same reason: a text that needs nearly all of a
+    /// scan's time reads as it does without them.
+    stretches: VecDeque<Stretch>,
     /// The stage in front of each stage of a pipeline with comment lines
     /// between its stages, for the text being read. Emptied for each text
     /// that is parsed, because the ids of its nodes can come again.
@@ -449,6 +471,23 @@ struct QuotedCode {
     names: Option<String>,
     /// Whether the shell is fed what a store holds, which its code then reads.
     fed: bool,
+}
+
+/// The command after an assignment and its redirect behind `!`, from the
+/// assignment on, which is read as a line of its own: with the line, the
+/// position and the depth of its statement, and what the scan held where the
+/// statement stands.
+struct Stretch {
+    line: String,
+    at: usize,
+    position: report::Position,
+    depth: usize,
+    own_shell: bool,
+    shadowed: bool,
+    names: Option<String>,
+    fed: bool,
+    /// The bytes that were left for nested texts.
+    remaining: usize,
 }
 
 #[derive(Default)]
@@ -610,6 +649,12 @@ const REPAIR_BUDGET: usize = LIMIT;
 /// than the text did as written, and many layers can each need one. What is
 /// left is for reading the rest of the text, as the grammar reads it.
 const REPAIR_RESERVE: Duration = Duration::from_secs(1);
+/// How much time a scan may add for reading stretches of a layer as lines of
+/// their own, for the command after an assignment and its redirect behind
+/// `!`: all of them together, with the texts inside them. They are read once
+/// the text is, so this takes no time from the reading of the text itself:
+/// it is what a scan may take longer for them.
+const APART_BUDGET: Duration = Duration::from_millis(500);
 
 /// Whether the space between two parts of a statement holds a line break that
 /// no backslash escapes.
@@ -1559,7 +1604,12 @@ fn fewer_pipes(s: &str) -> Option<(String, usize)> {
 /// hangs the redirect on a pipeline or a list in front. A space for that `!`
 /// would change how those read. The assignment is asked what it runs with
 /// that input where the tree is walked instead: see `fed_reader` and
-/// `worded`.
+/// `worded`. A command that follows the redirect is read as a line of its
+/// own: see `after_assignment`.
+///
+/// The grammar joins a line that starts with `!` to an assignment with a
+/// redirect on the line before, so such a `!` shows only in the tree that
+/// `parse` makes once the two lines are parted.
 fn unparsed_negations(root: Node<'_>, s: &str, deadline: Instant) -> Vec<usize> {
     let mut found = Vec::new();
     let mut nodes = vec![root];
@@ -1912,6 +1962,25 @@ fn parse(s: &str, deadline: Instant) -> Option<Parsed> {
     }
     // Where the grammar joined lines, as places in the text as given.
     let mut breaks = Vec::new();
+    // The same text with a space for each `!` that only a tree with the lines
+    // parted shows, and how many passes found one. Where the grammar joins a
+    // line that starts with `!` to the line before, the `!` is a word of that
+    // line's command, and the form behind it is words too: `x=1 < /dev/null`
+    // and then `! { … }`. The pass over the first tree, above, has no `!` to
+    // find there. With a `;` between the lines the `!` stands in front of a
+    // form that the grammar does not parse behind one, and is taken as a
+    // space, as it is in a text that the grammar parted itself.
+    let mut unmarked = None::<String>;
+    let mut negation_passes = 0;
+    let negations = s.contains("! ") || s.contains("!\t");
+    // Each of these passes parses the whole text once more, which takes time
+    // that the walk of the layer then lacks. So together they parse no more
+    // than `REPAIR_BUDGET` bytes, which is one pass over a long text and
+    // `NEGATION_REPAIRS` of them over a short one, and none starts or ends
+    // after `REPAIR_RESERVE` of the scan's time is all that is left. A `!`
+    // that they leave is read as the grammar reads it.
+    let until = deadline.checked_sub(REPAIR_RESERVE);
+    let mut budget = REPAIR_BUDGET;
     for pass in 0..=LINE_REPAIRS {
         let text = parsed.text.as_deref().unwrap_or(s);
         // Past the deadline, the walk of the layer records partial coverage.
@@ -1932,10 +2001,64 @@ fn parse(s: &str, deadline: Instant) -> Option<Parsed> {
         if pass == LINE_REPAIRS || breaks.len() == known {
             break;
         }
-        let (repaired, inserted) = with_added(s, &spaces, &breaks);
+        let (repaired, inserted) = with_added(unmarked.as_deref().unwrap_or(s), &spaces, &breaks);
         parsed.inserted = inserted;
         parsed.tree = tree_until(&repaired, deadline)?;
         parsed.text = Some(repaired);
+        // A form inside another one shows only once the outer one is parsed,
+        // so this many are followed in all, as they are above. A pass that is
+        // not parsed in time changes nothing.
+        while let Some(until) = until
+            && negations
+            && negation_passes < NEGATION_REPAIRS
+            && Instant::now() <= until
+        {
+            let text = parsed.text.as_deref().unwrap_or(s);
+            if budget < text.len() {
+                break;
+            }
+            let found = unparsed_negations(parsed.tree.root_node(), text, until);
+            let base = unmarked.as_deref().unwrap_or(s);
+            let mut bytes = base.as_bytes().to_vec();
+            // Each as a place in the text that the `;` were added to.
+            let mut places: Vec<_> = found
+                .into_iter()
+                .map(|at| parsed.place(at))
+                .filter(|&at| bytes.get(at) == Some(&b'!'))
+                .collect();
+            if places.is_empty() {
+                break;
+            }
+            negation_passes += 1;
+            budget -= text.len();
+            places.sort_unstable();
+            places.dedup();
+            // The line of each, counted in one pass over the text.
+            let (mut row, mut counted) = (1, 0);
+            let mut rows = Vec::with_capacity(places.len());
+            for &at in &places {
+                row += bytes[counted..at].iter().filter(|b| **b == b'\n').count();
+                counted = at;
+                rows.push(row);
+                bytes[at] = b' ';
+            }
+            let Ok(next) = String::from_utf8(bytes) else {
+                break;
+            };
+            let (repaired, inserted) = with_added(&next, &spaces, &breaks);
+            let Some(tree) = tree_until(&repaired, until) else {
+                break;
+            };
+            parsed.tree = tree;
+            parsed.inserted = inserted;
+            parsed.text = Some(repaired);
+            parsed.unnegated.extend(rows);
+            unmarked = Some(next);
+        }
+    }
+    if negation_passes > 0 {
+        parsed.unnegated.sort_unstable();
+        parsed.unnegated.dedup();
     }
     Some(parsed)
 }
@@ -2813,6 +2936,37 @@ fn trailing(statement: Node<'_>) -> Option<Node<'_>> {
 /// the end of a list behind `!`.
 fn assigns(n: Node<'_>) -> bool {
     matches!(n.kind(), "variable_assignment" | "variable_assignments")
+}
+/// The stretch of text that a shell reads as one command, where the grammar
+/// wraps `statement` around an assignment for the redirect after it and hangs
+/// the command that follows on that redirect. Behind `!`, `! VAR=1 2>/dev/null
+/// bash …` is a `!`, an assignment and a redirect whose targets are
+/// `/dev/null`, `bash` and the words after it: no command is left in the
+/// tree. The stretch runs from the assignment to the end of the statement, or
+/// of the pipeline that the statement is a stage of, where what the command
+/// prints goes into the pipe. A redirect on a later stage wraps the stages up
+/// to it, and the pipeline goes on around that: the stretch runs to the end
+/// of the outermost of these. None where no word hangs on a redirect of the
+/// statement, as in `! x=1 > /dev/null`.
+fn after_assignment(statement: Node<'_>, s: &str) -> Option<(usize, usize)> {
+    // Asked first: a command may have thousands of redirects, or of words
+    // after one, and they are looked through only for an assignment.
+    let part = trailing(statement).filter(|part| assigns(*part))?;
+    let mut cursor = statement.walk();
+    statement
+        .children_by_field_name("redirect", &mut cursor)
+        .find(|redirect| !hung(*redirect, s).is_empty())?;
+    // The parents are looked up only for the few statements that reach here.
+    let mut whole = statement;
+    while let Some(parent) = whole.parent() {
+        let stage = parent.kind() == "pipeline";
+        let wrapped = whole.kind() == "pipeline" && parent.kind() == "redirected_statement";
+        if !stage && !wrapped {
+            break;
+        }
+        whole = parent;
+    }
+    Some((part.start_byte(), whole.end_byte()))
 }
 /// The first stage of `statement`, which reads what a pipe in front of the
 /// statement carries: the `bash` of `bash | tee log.txt`, of `bash 2>/dev/null`
@@ -4587,9 +4741,11 @@ fn reader_target(
     } else if unnamed {
         fed.insert(reader.id(), worded_target(reader, s, deadline));
     } else if reader.kind() == "command" {
-        // The command runs its input, or writes it into a `>(…)` that does.
+        // The command runs its input, or writes it into a `>(…)` that does,
+        // or an assignment in front of it holds a substitution that does.
         let found = command_target(reader, s, deadline, 0, &[])
-            .or_else(|| poured_target(reader, s, deadline));
+            .or_else(|| poured_target(reader, s, deadline))
+            .or_else(|| assigned_target(reader, s, deadline));
         fed.insert(reader.id(), found);
     } else {
         let copies = exec_copies(reader, s, deadline);
@@ -5361,6 +5517,36 @@ fn worded_target(stage: Node<'_>, s: &str, deadline: Instant) -> Option<Target> 
         .named_children(&mut cursor)
         .find_map(|word| among_readers(word, s, deadline, false, &[], &mut ask))
 }
+/// The kind of sink, among the commands of a substitution in an assignment
+/// that stands in front of the name of `command`, that runs the input a
+/// redirect sets for `command`: the `bash` in `x=$(bash) cat < <(…)`. Shells
+/// differ on whether such a substitution reads what the redirect sets, so it
+/// is asked, as it is for an assignment with no command: see `reader_target`.
+/// With no `!` the grammar also takes what follows an assignment and its
+/// redirect into one command with them, whose name is then the `cat` of
+/// `x=$(bash) < <(…) | cat`, the `true` of `… && true`, or the first word of
+/// the next line. The arguments of the command are not asked: a shell expands
+/// them with the input around the command, before the redirect sets its own.
+///
+/// The grammar reads the `0` of `x=$(bash) 0< <(…)` as the name of a command
+/// too. That is an assignment whose redirect has a number, and it is left as
+/// it was read before: its substitutions are not asked here.
+fn assigned_target(command: Node<'_>, s: &str, deadline: Instant) -> Option<Target> {
+    let numbered = command
+        .child_by_field_name("name")
+        .and_then(|name| name.named_child(0))
+        .is_some_and(|word| descriptor(&word, s));
+    if numbered {
+        return None;
+    }
+    let mut ask = |command, around| command_target_under(command, around, s, deadline, 0, &[]);
+    let mut cursor = command.walk();
+    command
+        .named_children(&mut cursor)
+        .filter(|part| part.kind() == "variable_assignment")
+        .filter(|part| may_substitute(&s[part.byte_range()]))
+        .find_map(|part| among_readers(part, s, deadline, false, &[], &mut ask))
+}
 /// The stages of `pipeline` that may read the input that the pipeline is
 /// given: the first, and with `through` each later one as long as every stage
 /// before it may hand the input on. `own_last` says that a redirect around the
@@ -5843,11 +6029,24 @@ impl Scan {
         depth: usize,
         own_shell: bool,
     ) {
+        self.derived_as(line, kind, text, text, depth, own_shell);
+    }
+    /// As `derived`, where the report shows `shown` for the layer and `text`
+    /// is what is read.
+    fn derived_as(
+        &mut self,
+        line: usize,
+        kind: &'static str,
+        shown: &str,
+        text: &str,
+        depth: usize,
+        own_shell: bool,
+    ) {
         let outer = std::mem::replace(&mut self.own_shell, own_shell);
         // Text read out of another text is not the upload that was asked about.
         let public_keys_only = std::mem::replace(&mut self.public_keys_only, false);
         let parent = self.report.evidence.position;
-        if let Some(layer) = self.report.preview(line, kind, text) {
+        if let Some(layer) = self.report.preview(line, kind, shown) {
             self.report.evidence.position = report::Position {
                 layer,
                 row: 1,
@@ -5872,21 +6071,26 @@ impl Scan {
         let indicators = self.report.evidence.indicators.len();
         let runs = self.runs.len();
         let quoted = self.quoted.len();
+        let stretches = self.stretches.len();
         read(self);
         self.report.evidence.position = parent;
         self.report.unshown(findings, indicators);
         // A command that a `find` in this text runs is read later, and it is
-        // reported at the place of the text too, as quoted code in it is.
+        // reported at the place of the text too, as quoted code in it is. So
+        // is a stretch of the text that was put aside.
         for run in self.runs.iter_mut().skip(runs) {
             run.position = parent;
         }
         for code in self.quoted.iter_mut().skip(quoted) {
             code.position = parent;
         }
+        for stretch in self.stretches.iter_mut().skip(stretches) {
+            stretch.position = parent;
+        }
     }
     fn layer(&mut self, s: &str, depth: usize, origin: Option<usize>) {
         let line = origin.unwrap_or(1);
-        if depth > 3 || (depth > 0 && s.len() > self.remaining) || Instant::now() > self.deadline {
+        if depth > 3 || (depth > 0 && s.len() > self.remaining) || Instant::now() > self.stop {
             self.unread(line);
             return;
         }
@@ -5952,6 +6156,9 @@ impl Scan {
         // the group that prints into that pipe. The walk meets a group
         // before the commands that it holds.
         let mut readers = HashMap::new();
+        // Where the last stretch ends that was read as a line of its own for
+        // the command after an assignment and its redirect.
+        let mut apart_until = 0;
         // Without a variable, no command reads a file that a loop names.
         let variables = s.contains('$');
         let mut stack = vec![(root, 0)];
@@ -5962,7 +6169,7 @@ impl Scan {
                     Some(parsed.span(n.start_byte(), n.end_byte()));
             }
             let at = origin.unwrap_or(n.start_position().row + 1);
-            if Instant::now() > self.deadline {
+            if Instant::now() > self.stop {
                 self.unread(at);
                 break;
             }
@@ -6043,6 +6250,35 @@ impl Scan {
                 // here-document starts is read where the grammar lost it.
                 "heredoc_redirect" => {
                     self.after_here_start(n, s, at, depth);
+                    self.report.partial(at);
+                }
+                // The command after the redirect that follows an assignment
+                // behind `!` is read where the grammar lost it: as a line of
+                // its own, from the assignment on. This adds to the grammar's
+                // reading, so the stretch is put aside here and read once the
+                // text is, by `stretches_apart`. A statement inside a stretch
+                // that is put aside is not put aside again.
+                "redirected_statement" => {
+                    if n.end_byte() > apart_until
+                        && let Some((start, end)) = after_assignment(n, s)
+                        && end > apart_until
+                    {
+                        apart_until = end;
+                        let line = s.get(start..end).unwrap_or_default().trim();
+                        if !line.is_empty() {
+                            self.stretches.push_back(Stretch {
+                                line: line.to_owned(),
+                                at,
+                                position: self.report.evidence.position,
+                                depth,
+                                own_shell: self.own_shell,
+                                shadowed: self.shadowed,
+                                names: self.handed_names.clone(),
+                                fed: self.fed_store,
+                                remaining: self.remaining,
+                            });
+                        }
+                    }
                     self.report.partial(at);
                 }
                 _ => self.report.partial(at),
@@ -6176,12 +6412,26 @@ impl Scan {
     /// not parse is another matter: it was not read, and coverage stays
     /// partial.
     fn line_apart(&mut self, at: usize, kind: &'static str, line: &str, depth: usize) {
+        self.line_apart_as(at, kind, line, line, depth);
+    }
+    /// As `line_apart`, where the report shows `shown` for the line and `line`
+    /// is what is read.
+    fn line_apart_as(
+        &mut self,
+        at: usize,
+        kind: &'static str,
+        shown: &str,
+        line: &str,
+        depth: usize,
+    ) {
         // Read apart first, to learn whether the line has a finding.
         let mut apart = Scan {
             installer: self.installer,
             report: Report::default(),
             remaining: self.remaining,
             deadline: self.deadline,
+            stop: self.stop,
+            apart_left: self.apart_left,
             commands: 0,
             shadowed: self.shadowed,
             handed_names: self.handed_names.clone(),
@@ -6193,6 +6443,7 @@ impl Scan {
             unread: false,
             runs: VecDeque::new(),
             quoted: VecDeque::new(),
+            stretches: VecDeque::new(),
             before: StagesBefore::new(),
         };
         apart.layer(line, depth + 1, Some(at));
@@ -6212,10 +6463,18 @@ impl Scan {
                     .into_iter()
                     .map(|code| QuotedCode { position, ..code }),
             );
+            // A stretch that the line holds is read later too, for the scan
+            // itself, and is reported at the place of the line, which adds
+            // no layer.
+            self.stretches
+                .extend(apart.stretches.into_iter().map(|stretch| Stretch {
+                    position,
+                    ..stretch
+                }));
             return;
         }
         let own_shell = self.own_shell;
-        self.derived(at, kind, line, depth, own_shell);
+        self.derived_as(at, kind, shown, line, depth, own_shell);
     }
 
     /// Read the words that follow a `;`, a `&` or a `|` on the line where the
@@ -7464,6 +7723,61 @@ impl Scan {
             self.fed_store = fed;
             self.handed_names = outer;
             self.report.evidence.position = position;
+        }
+    }
+
+    /// Read the stretches that `layer` has put aside, each as a line of its
+    /// own, with what the scan held at its place. This comes after the text
+    /// and the commands of `find` are read, so that it takes no time from
+    /// them, and it may take `APART_BUDGET` for all stretches together. One
+    /// that is not read, or not to its end, stays as the grammar has it: its
+    /// statement has partial coverage. A stretch inside a stretch is put
+    /// aside in turn, so this ends as `runs_of_find` does.
+    fn stretches_apart(&mut self) {
+        // A name that an earlier stretch defines holds for the later ones.
+        let mut defined = false;
+        while let Some(stretch) = self.stretches.pop_front() {
+            let started = Instant::now();
+            let budget = self.apart_left;
+            if budget.is_zero() || started >= self.stop {
+                self.stretches.clear();
+                break;
+            }
+            // The grammar takes several times as long over a long pipeline
+            // that no line ending follows, so the stretch is read with one.
+            let read = format!("{}\n", stretch.line);
+            let position = std::mem::replace(&mut self.report.evidence.position, stretch.position);
+            let own_shell = std::mem::replace(&mut self.own_shell, stretch.own_shell);
+            let before = stretch.shadowed || defined;
+            let shadowed = std::mem::replace(&mut self.shadowed, before);
+            let names = std::mem::replace(&mut self.handed_names, stretch.names);
+            let fed = std::mem::replace(&mut self.fed_store, stretch.fed);
+            // The stretch is a part of its layer's own text, which the
+            // grammar's reading left out. It does not draw on the bytes that
+            // are left for nested texts: a text inside it has as many as it
+            // has with no `!`.
+            let bytes = stretch.remaining.saturating_add(read.len());
+            let left = std::mem::replace(&mut self.remaining, bytes);
+            let stop = self.stop;
+            self.stop = stop.min(started + budget);
+            self.line_apart_as(
+                stretch.at,
+                "Command after an assignment and a redirect",
+                &stretch.line,
+                &read,
+                stretch.depth,
+            );
+            // What a `find` in the stretch runs is read with it.
+            self.runs_of_find();
+            self.stop = stop;
+            self.remaining = left;
+            self.fed_store = fed;
+            self.handed_names = names;
+            defined |= self.shadowed && !before;
+            self.shadowed = shadowed;
+            self.own_shell = own_shell;
+            self.report.evidence.position = position;
+            self.apart_left = budget.saturating_sub(started.elapsed());
         }
     }
 
