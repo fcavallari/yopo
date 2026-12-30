@@ -4005,7 +4005,15 @@ fn here_texts(n: Node<'_>, s: &str) -> Vec<Here> {
         {
             return Here::Written(text);
         }
-        let quotes = (word.start_byte() + 1, word.end_byte().saturating_sub(1));
+        // Behind some commands the grammar gives a string whose closing quote
+        // is missing, and not an error. That string runs to its end.
+        let closing = word
+            .child(word.child_count().saturating_sub(1))
+            .filter(|quote| quote.kind() == "\"" && !quote.is_missing());
+        let quotes = (
+            word.start_byte() + 1,
+            closing.map_or(word.end_byte(), |quote| quote.start_byte()),
+        );
         Some(word)
             .filter(|word| word.kind() == "string" && quotes.0 <= quotes.1)
             .and_then(|word| expanded(word, quotes, s))

