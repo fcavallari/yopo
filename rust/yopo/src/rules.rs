@@ -1047,9 +1047,9 @@ fn is_form(option: &str) -> bool {
 }
 
 /// The file that the value of an upload option names, if it names one. Some
-/// options take a path. `--data-raw` sends its value as written. In any other
-/// value the path follows `@`, or `<` in a form field, up to the settings that
-/// follow a `;`.
+/// options take a path. `--data-raw` sends its value as written, and so do the
+/// data options of `wget`. In any other value the path follows `@`, or `<` in a
+/// form field, up to the settings that follow a `;`.
 fn named_file<'a>(option: &str, value: &'a str) -> Option<&'a str> {
     if ["-T", "--upload-file", "--post-file", "--body-file"]
         .iter()
@@ -1057,7 +1057,10 @@ fn named_file<'a>(option: &str, value: &'a str) -> Option<&'a str> {
     {
         return Some(value);
     }
-    if option.starts_with("--data-raw") {
+    if ["--data-raw", "--post-data", "--body-data"]
+        .iter()
+        .any(|written| option.starts_with(written))
+    {
         return None;
     }
     let marks: &[char] = if is_form(option) { &['@', '<'] } else { &['@'] };
@@ -1381,10 +1384,6 @@ fn globbed_names(option: &str, value: &str, left: &mut usize) -> Option<Vec<Stri
 /// of standard input, is `-` in a form field or in a file option of `wget`, or
 /// is `.`, which `curl -T` reads as it reads `-`.
 fn reads_stdin(option: &str, value: &str) -> bool {
-    // `wget` sends the data of these as written, so an `@` there names no file.
-    if option.starts_with("--post-data") || option.starts_with("--body-data") {
-        return false;
-    }
     let files = named_files(option, value);
     if files.iter().any(|file| standard_input(file)) {
         return true;
@@ -1928,7 +1927,7 @@ fn command_reads_store(
             .map(|word| &s[word.byte_range()])
             .collect();
         let alone = words.iter().position(|word| *word == "-c");
-        let at = super::shell_code(&words)
+        let at = super::shell_code(&stage.name, &words)
             .flatten()
             .or(alone.map(|at| at + 1));
         let code = at
@@ -2789,30 +2788,32 @@ impl Feeds {
             }
             names_store("", &words, s) || self.print_names(printed, s, deadline)?
         } else {
-            // A redirect after `done` hangs on a statement around the loop.
-            let around = looped.parent().filter(|around| {
-                around.kind() == "redirected_statement"
-                    && around
-                        .child_by_field_name("body")
-                        .is_some_and(|body| body.id() == looped.id())
-            });
-            if let Some(around) = around {
-                let mut cursor = around.walk();
-                for redirect in around.children_by_field_name("redirect", &mut cursor) {
-                    // `<` with no descriptor, or with that of standard input.
-                    let mut parts = redirect.walk();
-                    let input = redirect.kind() == "file_redirect"
-                        && redirect.children(&mut parts).any(|part| part.kind() == "<")
-                        && redirect
-                            .child_by_field_name("descriptor")
-                            .is_none_or(|descriptor| &s[descriptor.byte_range()] == "0");
-                    let inner = redirect
-                        .child_by_field_name("destination")
-                        .filter(|target| input && target.kind() == "process_substitution");
-                    if let Some(inner) = inner {
-                        printed.extend(super::children(inner));
+            // A redirect after `done` hangs on a statement around the loop, or
+            // around the list or the pipeline that the loop is the last part
+            // of. A part that is not the last one ends the way up at once, so
+            // a long list of loops costs one step for each.
+            let mut around = None;
+            let mut part = looped;
+            while let Some(parent) = part.parent() {
+                match parent.kind() {
+                    "redirected_statement" => {
+                        if part.id() == looped.id() {
+                            around = Some(parent);
+                        }
+                        let mut cursor = parent.walk();
+                        for redirect in parent.children_by_field_name("redirect", &mut cursor) {
+                            if let Some(target) = redirect.child_by_field_name("destination")
+                                && super::sets_standard_input(redirect, target, s)
+                            {
+                                printed.extend(super::children(target));
+                            }
+                        }
                     }
+                    "list" | "pipeline" | "negated_command"
+                        if parent.end_byte() == part.end_byte() => {}
+                    _ => break,
                 }
+                part = parent;
             }
             // The names that are piped into a group reach the loop that is
             // all the group holds.
@@ -3186,41 +3187,31 @@ impl Feeds {
         });
         if first
             && self.read.insert(stage.id())
-            && let Some(previous) = super::hung_stage_before(n, s, deadline)
-            && let Some(previous) = stage_command(previous, s)
+            && let Some(before) = super::hung_stage_before(n, s, deadline)
         {
+            let previous = stage_command(before, s);
             let command = stage_command(stage, s);
-            let worded = takes_words(stage, command.as_ref(), s);
-            self.follows(stage.id(), &previous, command.as_ref(), worded, s);
+            // As in the walk above, a stage that is no command is walked only
+            // for one that can send what it prints.
+            let sends = command
+                .as_ref()
+                .is_some_and(|stage| matches!(stage.name.as_str(), "curl" | "wget"));
+            if prints_held(before, previous.as_ref(), sends, s, deadline, self) {
+                // Behind `xargs`, a command takes the stage before as arguments.
+                let stages = if command.as_ref().is_some_and(|stage| stage.reads_pipe) {
+                    &mut self.handed
+                } else {
+                    &mut self.fed
+                };
+                stages.insert(stage.id());
+            }
+            if takes_words(stage, command.as_ref(), s)
+                && previous.is_some_and(|stage| names_store(&stage.name, &stage.words, s))
+            {
+                self.named.insert(stage.id());
+            }
         }
         Some(stage.id())
-    }
-
-    /// Record what the stage `id`, which runs `command`, is fed by `previous`,
-    /// the stage before it. `worded` says that `xargs` hands the command what
-    /// that stage prints, as words.
-    fn follows(
-        &mut self,
-        id: usize,
-        previous: &Stage<'_>,
-        command: Option<&Stage<'_>>,
-        worded: bool,
-        s: &str,
-    ) {
-        let Stage { name, words, .. } = previous;
-        // Behind `xargs`, a command takes the stage before as arguments.
-        let reads = !command.is_some_and(|stage| stage.reads_pipe);
-        if reads_store(name, words, s) {
-            let stages = if reads {
-                &mut self.fed
-            } else {
-                &mut self.handed
-            };
-            stages.insert(id);
-        }
-        if worded && names_store(name, words, s) {
-            self.named.insert(id);
-        }
     }
 }
 
