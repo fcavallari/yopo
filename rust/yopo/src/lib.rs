@@ -352,6 +352,7 @@ pub(crate) fn analyze_local(input: &str, input_kind: Input) -> Report {
         own_shell: true,
         unread: false,
         runs: VecDeque::new(),
+        stretches: VecDeque::new(),
         before: StagesBefore::new(),
     };
     scan.report.evidence.position.row = 1;
@@ -361,6 +362,7 @@ pub(crate) fn analyze_local(input: &str, input_kind: Input) -> Report {
         scan.layer(input, 0, None);
     }
     scan.runs_of_find();
+    scan.stretches_apart();
     scan.report
         .findings
         .sort_by_key(|f| std::cmp::Reverse((f.level, f.id != "partial")));
@@ -382,8 +384,7 @@ struct Scan {
     /// its redirect, which has what is left of `apart_left`.
     stop: Instant,
     /// The time that is left for reading such stretches, of `APART_BUDGET`
-    /// for the scan. They are read on top of the grammar's reading, so a scan
-    /// takes at most this much longer than it does without them.
+    /// for the scan.
     apart_left: Duration,
     commands: usize,
     /// Whether the text read so far defines a function or an alias with the
@@ -414,6 +415,11 @@ struct Scan {
     /// The commands that `find` runs, to read once the text around them is
     /// read. They then take no layer, size or time from it.
     runs: VecDeque<FindRun>,
+    /// The commands after an assignment and its redirect behind `!`, to read
+    /// as lines of their own once the text and what `find` runs are read, for
+    /// the same reason: a text that needs nearly all of a scan's time reads
+    /// as it does without them.
+    stretches: VecDeque<Stretch>,
     /// The stage in front of each stage of a pipeline with comment lines
     /// between its stages, for the text being read. Emptied for each text
     /// that is parsed, because the ids of its nodes can come again.
@@ -437,6 +443,23 @@ struct FindRun {
     /// Whether the `find` is fed what a store holds, which the command that
     /// it runs then reads.
     fed: bool,
+}
+
+/// The command after an assignment and its redirect behind `!`, from the
+/// assignment on, which is read as a line of its own: with the line, the
+/// position and the depth of its statement, and what the scan held where the
+/// statement stands.
+struct Stretch {
+    line: String,
+    at: usize,
+    position: report::Position,
+    depth: usize,
+    own_shell: bool,
+    shadowed: bool,
+    names: Option<String>,
+    fed: bool,
+    /// The bytes that were left for nested texts.
+    remaining: usize,
 }
 
 #[derive(Default)]
@@ -598,11 +621,11 @@ const REPAIR_BUDGET: usize = LIMIT;
 /// than the text did as written, and many layers can each need one. What is
 /// left is for reading the rest of the text, as the grammar reads it.
 const REPAIR_RESERVE: Duration = Duration::from_secs(1);
-/// How much of a scan's time may go into reading stretches of a layer as lines
-/// of their own, for the command after an assignment and its redirect behind
-/// `!`: all of them together, with the texts inside them. A walk that is not
-/// done by the deadline leaves the rest unread, so what is added to it is a
-/// small part of that time.
+/// How much time a scan may add for reading stretches of a layer as lines of
+/// their own, for the command after an assignment and its redirect behind
+/// `!`: all of them together, with the texts inside them. They are read once
+/// the text is, so this takes no time from the reading of the text itself:
+/// it is what a scan may take longer for them.
 const APART_BUDGET: Duration = Duration::from_millis(500);
 
 /// Whether the space between two parts of a statement holds a line break that
@@ -5988,13 +6011,18 @@ impl Scan {
         let findings = self.report.findings.len();
         let indicators = self.report.evidence.indicators.len();
         let runs = self.runs.len();
+        let stretches = self.stretches.len();
         read(self);
         self.report.evidence.position = parent;
         self.report.unshown(findings, indicators);
         // A command that a `find` in this text runs is read later, and it is
-        // reported at the place of the text too.
+        // reported at the place of the text too. So is a stretch of the text
+        // that was put aside.
         for run in self.runs.iter_mut().skip(runs) {
             run.position = parent;
+        }
+        for stretch in self.stretches.iter_mut().skip(stretches) {
+            stretch.position = parent;
         }
     }
     fn layer(&mut self, s: &str, depth: usize, origin: Option<usize>) {
@@ -6157,55 +6185,28 @@ impl Scan {
                 // The command after the redirect that follows an assignment
                 // behind `!` is read where the grammar lost it: as a line of
                 // its own, from the assignment on. This adds to the grammar's
-                // reading. A statement inside a stretch that was read is not
-                // read again.
+                // reading, so the stretch is put aside here and read once the
+                // text is, by `stretches_apart`. A statement inside a stretch
+                // that is put aside is not put aside again.
                 "redirected_statement" => {
-                    // Reading a stretch apart takes time that the grammar's
-                    // reading did not: `APART_BUDGET` for all of them, and
-                    // none once `REPAIR_RESERVE` of the scan's time is all
-                    // that is left. A stretch that is not read, or not to its
-                    // end, is left as the grammar has it, with partial
-                    // coverage.
-                    let in_time = !self.apart_left.is_zero()
-                        && self
-                            .deadline
-                            .checked_sub(REPAIR_RESERVE)
-                            .is_some_and(|by| Instant::now() <= by);
-                    if in_time
-                        && n.end_byte() > apart_until
+                    if n.end_byte() > apart_until
                         && let Some((start, end)) = after_assignment(n, s)
                         && end > apart_until
                     {
                         apart_until = end;
                         let line = s.get(start..end).unwrap_or_default().trim();
                         if !line.is_empty() {
-                            let started = Instant::now();
-                            // The grammar takes several times as long over a
-                            // long pipeline that no line ending follows, so
-                            // the stretch is read with one.
-                            let read = format!("{line}\n");
-                            // The stretch is a part of this layer's own text,
-                            // which the grammar's reading left out. It does
-                            // not draw on the bytes that are left for nested
-                            // texts: a text inside it has as many as it has
-                            // with no `!`, and one that comes later is read
-                            // as it was.
-                            let left = self.remaining;
-                            let stop = self.stop;
-                            let budget = self.apart_left;
-                            self.stop = stop.min(started + budget);
-                            self.remaining = left.saturating_add(read.len());
-                            self.line_apart_as(
+                            self.stretches.push_back(Stretch {
+                                line: line.to_owned(),
                                 at,
-                                "Command after an assignment and a redirect",
-                                line,
-                                &read,
+                                position: self.report.evidence.position,
                                 depth,
-                            );
-                            self.remaining = left;
-                            self.stop = stop;
-                            // A stretch inside this one drew on the same time.
-                            self.apart_left = budget.saturating_sub(started.elapsed());
+                                own_shell: self.own_shell,
+                                shadowed: self.shadowed,
+                                names: self.handed_names.clone(),
+                                fed: self.fed_store,
+                                remaining: self.remaining,
+                            });
                         }
                     }
                     self.report.partial(at);
@@ -6370,11 +6371,15 @@ impl Scan {
             own_shell: self.own_shell,
             unread: false,
             runs: VecDeque::new(),
+            stretches: VecDeque::new(),
             before: StagesBefore::new(),
         };
         apart.layer(line, depth + 1, Some(at));
         apart.runs_of_find();
-        if apart.report.findings.iter().all(|f| f.id == "partial") {
+        // A stretch that the line holds is read later, for the scan itself:
+        // the line is read for real, which puts that stretch aside.
+        let put_aside = !apart.stretches.is_empty();
+        if !put_aside && apart.report.findings.iter().all(|f| f.id == "partial") {
             if apart.unread {
                 self.unread(at);
             }
@@ -7578,6 +7583,61 @@ impl Scan {
             self.fed_store = fed;
             self.handed_names = outer;
             self.report.evidence.position = position;
+        }
+    }
+
+    /// Read the stretches that `layer` has put aside, each as a line of its
+    /// own, with what the scan held at its place. This comes after the text
+    /// and the commands of `find` are read, so that it takes no time from
+    /// them, and it may take `APART_BUDGET` for all stretches together. One
+    /// that is not read, or not to its end, stays as the grammar has it: its
+    /// statement has partial coverage. A stretch inside a stretch is put
+    /// aside in turn, so this ends as `runs_of_find` does.
+    fn stretches_apart(&mut self) {
+        // A name that an earlier stretch defines holds for the later ones.
+        let mut defined = false;
+        while let Some(stretch) = self.stretches.pop_front() {
+            let started = Instant::now();
+            let budget = self.apart_left;
+            if budget.is_zero() || started >= self.stop {
+                self.stretches.clear();
+                break;
+            }
+            // The grammar takes several times as long over a long pipeline
+            // that no line ending follows, so the stretch is read with one.
+            let read = format!("{}\n", stretch.line);
+            let position = std::mem::replace(&mut self.report.evidence.position, stretch.position);
+            let own_shell = std::mem::replace(&mut self.own_shell, stretch.own_shell);
+            let before = stretch.shadowed || defined;
+            let shadowed = std::mem::replace(&mut self.shadowed, before);
+            let names = std::mem::replace(&mut self.handed_names, stretch.names);
+            let fed = std::mem::replace(&mut self.fed_store, stretch.fed);
+            // The stretch is a part of its layer's own text, which the
+            // grammar's reading left out. It does not draw on the bytes that
+            // are left for nested texts: a text inside it has as many as it
+            // has with no `!`.
+            let bytes = stretch.remaining.saturating_add(read.len());
+            let left = std::mem::replace(&mut self.remaining, bytes);
+            let stop = self.stop;
+            self.stop = stop.min(started + budget);
+            self.line_apart_as(
+                stretch.at,
+                "Command after an assignment and a redirect",
+                &stretch.line,
+                &read,
+                stretch.depth,
+            );
+            // What a `find` in the stretch runs is read with it.
+            self.runs_of_find();
+            self.stop = stop;
+            self.remaining = left;
+            self.fed_store = fed;
+            self.handed_names = names;
+            defined |= self.shadowed && !before;
+            self.shadowed = shadowed;
+            self.own_shell = own_shell;
+            self.report.evidence.position = position;
+            self.apart_left = budget.saturating_sub(started.elapsed());
         }
     }
 
