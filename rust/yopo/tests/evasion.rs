@@ -7878,9 +7878,11 @@ fn a_string_that_env_does_not_split_plainly_is_read_as_shell_text() {
     for sample in samples {
         assert_eq!(check(sample).coverage(), "Partial", "{sample}");
     }
-    // Code in double quotes that holds a variable is not one text that is
-    // written out, here as anywhere.
-    leaves_keychain(&["env -S 'sh -c \"security dump-keychain; echo $x\"'"]);
+    // Code in double quotes that holds a variable is read, here as anywhere,
+    // with partial coverage.
+    let quoted = "env -S 'sh -c \"security dump-keychain; echo $x\"'";
+    reads_keychain(&[quoted]);
+    assert_eq!(check(quoted).coverage(), "Partial");
 }
 
 #[test]
