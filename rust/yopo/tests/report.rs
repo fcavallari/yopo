@@ -155,6 +155,35 @@ fn a_group_closed_on_one_line_keeps_its_line_and_span() {
 }
 
 #[test]
+fn a_group_behind_a_word_or_with_one_more_brace_keeps_its_line_and_span() {
+    // The text is read with blanks for `time` and `repeat 2`, and with a
+    // group more inside the one that bash reads on. Both leave every line
+    // and span where the text has it.
+    let risky = "security dump-keychain";
+    let sample = format!(
+        "ls -la # 🚦\ntime {{{risky}}}\nrepeat 2 {{ {risky}; }}\n{{ls; {risky}}}\nls\n}}\n{{ {risky} }}\n}}; {risky}"
+    );
+    let report = check(&sample);
+    let view = report.local_view();
+    let found: Vec<_> = view["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|step| step["id"] == "keychain-access")
+        .map(|step| {
+            let span = &step["span"];
+            let text =
+                &sample[span[0].as_u64().unwrap() as usize..span[1].as_u64().unwrap() as usize];
+            (step["line"].as_u64().unwrap(), text)
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [(2, risky), (3, risky), (4, risky), (7, risky), (8, risky)]
+    );
+}
+
+#[test]
 fn evidence_runs_to_the_words_written_after_a_redirect() {
     // The grammar hangs these words on the redirect. They are the command's
     // arguments, so the evidence for the command holds them.
