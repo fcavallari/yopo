@@ -2257,6 +2257,124 @@ fn a_brace_that_closes_no_group_stays_as_it_reads() {
 }
 
 #[test]
+fn json_on_one_line_reads_as_the_group_that_zsh_would_run() {
+    // To zsh an object on one line is a group, and its first word is the
+    // name of a command. A key with its colon joined is no name that is
+    // found, so the object reads as it did.
+    for sample in [
+        "{\"cat\": 1}",
+        "{\"security\": \"dump-keychain\"}",
+        "{\"name\": \"x\", \"version\": \"1.0.0\"}",
+        "{\"scripts\": {\"build\": \"tsc\"}}",
+        "{ \"name\": \"curl\" }",
+        "{\n  \"curl\": \"https://get.invalid/x\"\n}",
+    ] {
+        let report = check(sample);
+        let ids: Vec<_> = found(&report).into_iter().map(|(id, _)| id).collect();
+        assert_eq!((ids, report.code()), (vec!["partial"], 10), "{sample:?}");
+    }
+    // With a blank in front of the colon the key is a word of its own, and
+    // zsh would run `security` with two words.
+    let report = check("{\"security\" : \"dump-keychain\"}");
+    assert_eq!(
+        (found(&report), report.code()),
+        (vec![("keychain-access", 1), ("partial", 1)], 11)
+    );
+}
+
+#[test]
+fn a_group_closed_on_one_line_reads_beside_a_form_behind_a_negation() {
+    // A `!` on the line after an assignment with a redirect shows only once
+    // the lines are parted, and its form is then read with a space for the
+    // `!`. That repair, the one that ends a group where zsh ends it and the
+    // blank in front of a backslash all work on one text.
+    for (sample, ids) in [
+        (
+            "{pbpaste}\nx=1 < /dev/null\n! { security dump-keychain; }",
+            vec![
+                ("keychain-access", 3),
+                ("partial", 2),
+                ("read-clipboard", 1),
+            ],
+        ),
+        (
+            "x=1 < /dev/null\n! { ls; }\n{security dump-keychain}",
+            vec![("keychain-access", 3), ("partial", 1)],
+        ),
+        (
+            "x=1 < <(ls)\n! if true; then {security dump-keychain}; fi",
+            vec![("keychain-access", 2), ("partial", 1)],
+        ),
+        (
+            "x=1 < /dev/null\n! { {security dump-keychain} }",
+            vec![("keychain-access", 2), ("partial", 1)],
+        ),
+        (
+            "ls | sort | cat\n{pbpaste}\nx=1 < /dev/null\n! { security dump-keychain; }",
+            vec![
+                ("keychain-access", 4),
+                ("partial", 3),
+                ("read-clipboard", 2),
+            ],
+        ),
+        (
+            "x=1 < /dev/null\n! { ls; }\n\\security dump-keychain",
+            vec![("keychain-access", 3), ("partial", 1)],
+        ),
+        (
+            "echo hi\n\\security dump-keychain\nx=1 < /dev/null\n! { pbpaste; }",
+            vec![
+                ("keychain-access", 2),
+                ("partial", 3),
+                ("read-clipboard", 4),
+            ],
+        ),
+    ] {
+        let report = check(sample);
+        assert_eq!((found(&report), report.code()), (ids, 11), "{sample:?}");
+    }
+    // Each reads as it does with the group written out, or with a blank in
+    // front of the backslash.
+    for (sample, twin) in [
+        (
+            "{pbpaste}\nx=1 < /dev/null\n! { security dump-keychain; }",
+            "{ pbpaste; }\nx=1 < /dev/null\n! { security dump-keychain; }",
+        ),
+        (
+            "x=1 < /dev/null\n! { security dump-keychain; }\n{pbpaste}",
+            "x=1 < /dev/null\n! { security dump-keychain; }\n{ pbpaste; }",
+        ),
+        (
+            "x=1 < /dev/null\n! { ls; }\n{security dump-keychain}",
+            "x=1 < /dev/null\n! { ls; }\n{ security dump-keychain; }",
+        ),
+        (
+            "x=1 < <(ls)\n! if true; then {security dump-keychain}; fi",
+            "x=1 < <(ls)\n! if true; then { security dump-keychain; }; fi",
+        ),
+        (
+            "x=1 < /dev/null\n! { {security dump-keychain} }",
+            "x=1 < /dev/null\n! { { security dump-keychain; }; }",
+        ),
+        (
+            "echo hi\n\\security dump-keychain\nx=1 < /dev/null\n! { pbpaste; }",
+            "echo hi\n security dump-keychain\nx=1 < /dev/null\n! { pbpaste; }",
+        ),
+    ] {
+        let (report, other) = (check(sample), check(twin));
+        assert_eq!(
+            (found(&report), report.code()),
+            (found(&other), other.code()),
+            "{sample:?}"
+        );
+    }
+    // A known miss, as on a line of its own: the grammar reads no group
+    // behind `!` and takes `{security` for a word.
+    let report = check("x=1 < /dev/null\n! {security dump-keychain}");
+    assert_eq!((found(&report), report.code()), (vec![("partial", 1)], 10));
+}
+
+#[test]
 fn hidden_characters_are_not_complete_coverage() {
     for mark in ['\u{200b}', '\u{202e}', '\u{2028}', '\u{61c}'] {
         let report = check(&format!("echo a{mark}b"));
