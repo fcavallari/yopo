@@ -5603,6 +5603,48 @@ fn a_command_after_an_assignment_behind_a_negation_is_read_after_the_rest() {
 }
 
 #[test]
+fn a_harmless_command_after_an_assignment_behind_a_negation_adds_no_layer() {
+    let has = |report: &yopo_rs::Report, id: &str| report.findings.iter().any(|f| f.id == id);
+    let kind = "Command after an assignment and a redirect";
+    let shown = |report: &yopo_rs::Report| {
+        let export = report.export();
+        let layers = export["layers"].as_array().unwrap();
+        (
+            layers.iter().filter(|layer| layer["kind"] == kind).count(),
+            layers.len(),
+            export["truncated"] == true,
+        )
+    };
+    // A line with no finding of its own adds no layer to the report, also
+    // where the text that it hands to a shell holds another such line, which
+    // is read in turn. The report shows 32 layers: forty harmless lines must
+    // not use them up.
+    for harmless in [
+        "! A=1 2>/dev/null ls -la /tmp\n",
+        "! A=1 2>/dev/null bash -c '! B=1 2>/dev/null ls'\n",
+        "! A=1 2>/dev/null bash -c '! B=1 2>/dev/null ls; ! C=1 2>/dev/null ls'\n",
+        "! A=1 2>/dev/null bash -c '! B=1 2>/dev/null bash -c \"! C=1 2>/dev/null ls\"'\n",
+    ] {
+        let report = check(&harmless.repeat(40));
+        assert_eq!(report.code(), 10, "{harmless:?}: {:?}", report.findings);
+        assert_eq!(shown(&report), (0, 0, false), "{harmless:?}");
+        // A text after them that finds something still has its layer.
+        let report = check(&format!(
+            "{}bash -c 'security dump-keychain'\n",
+            harmless.repeat(40)
+        ));
+        assert_eq!(report.code(), 11, "{harmless:?}: {:?}", report.findings);
+        assert_eq!(shown(&report), (0, 1, false), "{harmless:?}");
+    }
+    // One that finds something is shown, with the line around it.
+    let report = check("! A=1 2>/dev/null bash -c '! B=1 2>/dev/null security dump-keychain'");
+    assert_eq!(report.code(), 11, "{:?}", report.findings);
+    assert!(has(&report, "keychain-access"), "{:?}", report.findings);
+    let (stretches, layers, truncated) = shown(&report);
+    assert!(stretches >= 1 && layers >= stretches && !truncated);
+}
+
+#[test]
 fn commands_after_an_assignment_and_a_redirect_leave_the_bytes_for_nested_texts() {
     let has = |report: &yopo_rs::Report, id: &str| report.findings.iter().any(|f| f.id == id);
     // Only so many bytes of nested text are read in one scan. A command that

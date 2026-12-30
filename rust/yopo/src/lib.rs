@@ -6376,13 +6376,19 @@ impl Scan {
         };
         apart.layer(line, depth + 1, Some(at));
         apart.runs_of_find();
-        // A stretch that the line holds is read later, for the scan itself:
-        // the line is read for real, which puts that stretch aside.
-        let put_aside = !apart.stretches.is_empty();
-        if !put_aside && apart.report.findings.iter().all(|f| f.id == "partial") {
+        if apart.report.findings.iter().all(|f| f.id == "partial") {
             if apart.unread {
                 self.unread(at);
             }
+            // A stretch that the line holds is read later, for the scan
+            // itself, and is reported at the place of the line, which adds
+            // no layer.
+            let position = self.report.evidence.position;
+            self.stretches
+                .extend(apart.stretches.into_iter().map(|stretch| Stretch {
+                    position,
+                    ..stretch
+                }));
             return;
         }
         let own_shell = self.own_shell;
