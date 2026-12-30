@@ -642,6 +642,12 @@ const LINE_REPAIRS: usize = 4;
 /// and one inside such a form shows only in the next tree, so this many are
 /// followed, one inside the other.
 const FRONT_REPAIRS: usize = 4;
+/// How many groups can be open, one inside the other, where a repair adds one
+/// more or takes the word in front of one away. The walk of a tree ends at 96
+/// nodes above each other, and what was read in a text as it is written would
+/// then stand below that. The grammar also takes long over a thousand groups
+/// that have no end. A text with more is read as it is written there.
+const GROUP_DEPTH: usize = 32;
 /// How many bytes one layer parses again, in all, to repair the lines where
 /// here-documents start, when it takes more than `LINE_REPAIRS` passes: a
 /// short text gets more passes than a long one.
@@ -793,6 +799,57 @@ fn ends_word(
     word.end_byte() == n.end_byte() && open == 0
 }
 
+/// Whether no word of the same command follows the `}` at `n`, where `above`
+/// gives the nodes above it from the nearest one on. zsh refuses a word behind
+/// the `}` of a group, but for the `always` of a second group, and bash reads
+/// on: in `{ curl …} -s | sh` and a `}` on the next line, `curl` is given two
+/// words, and what it prints goes to the shell. The words can also stand
+/// behind a redirect, and then the grammar hangs them on that. `inserted` is
+/// as for `ends_word`. `redirects` keeps, for each statement of this tree that
+/// was asked, the place of its last redirect with such words: a statement can
+/// have thousands of redirects and as many `}`.
+fn ends_command<'t>(
+    n: Node<'t>,
+    above: impl Iterator<Item = Node<'t>>,
+    s: &str,
+    inserted: &[usize],
+    redirects: &mut HashMap<usize, Option<usize>>,
+) -> bool {
+    let mut next = n.end_byte();
+    while inserted.binary_search(&next).is_ok() {
+        next += 1;
+    }
+    let mut rest = s[next..].trim_start_matches([' ', '\t']);
+    while let Some(line) = rest.strip_prefix("\\\n") {
+        rest = line.trim_start_matches([' ', '\t']);
+    }
+    let always = rest
+        .strip_prefix("always")
+        .is_some_and(|rest| rest.trim_start_matches([' ', '\t']).starts_with('{'));
+    let number = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+    let ends = rest.is_empty()
+        || rest.starts_with(['\n', '\r', ';', '|', '&', ')', '`', '}', '#'])
+        || number.starts_with(['<', '>']);
+    if !ends {
+        return always;
+    }
+    let mut statement = above
+        .take_while(|n| in_statement(n.kind()) && n.kind() != "compound_statement")
+        .filter(|n| n.kind() == "redirected_statement");
+    let Some(statement) = statement.next() else {
+        return true;
+    };
+    let last = *redirects.entry(statement.id()).or_insert_with(|| {
+        let more = |redirect: &Node<'_>| {
+            let words = children(*redirect).filter(|word| word.kind() != "file_descriptor");
+            redirect.kind() == "file_redirect" && words.count() > 1
+        };
+        let redirects = children(statement).filter(more);
+        redirects.map(|redirect| redirect.start_byte()).max()
+    });
+    last.is_none_or(|at| at < n.end_byte())
+}
+
 /// Where zsh ends groups that the grammar reads on, as places in the text that
 /// `parsed` was respelled from, in order.
 #[derive(Default)]
@@ -816,9 +873,11 @@ struct GroupEnds {
 /// `{security dump-keychain}` and a `}` on the next line, the grammar ends
 /// the group there and gives no error. The first `}` that ends a word of the
 /// group's own statements, and not of a form inside them, then ends the group
-/// for zsh, so each such group is counted for one `}` too. A group in front
-/// that has no end comes before it: the later `}` is then the end of that
-/// one. `known` holds the pairs that an earlier pass gave as `early`.
+/// for zsh, so each such group is counted for one `}` too, unless a word
+/// follows it (see `ends_command`) or more than `GROUP_DEPTH` groups are open.
+/// A group in front that has no end comes before it: the later `}` is then the
+/// end of that one. `known` holds the pairs that an earlier pass gave as
+/// `early`.
 ///
 /// Whether a group ends at such a place is for the caller to see, in the tree
 /// of the text with a `;` there: see `parse`. Nothing is found when the
@@ -831,6 +890,9 @@ fn group_ends(parsed: &Parsed, s: &str, known: &[(usize, usize)], deadline: Inst
     // a group with an end that no `}` was counted for, the place behind its
     // `{`.
     let mut above = Vec::<(Node<'_>, Option<usize>)>::new();
+    // How many of them are groups.
+    let mut depth = 0_usize;
+    let mut redirects = HashMap::new();
     loop {
         if Instant::now() > deadline {
             return GroupEnds::default();
@@ -858,11 +920,19 @@ fn group_ends(parsed: &Parsed, s: &str, known: &[(usize, usize)], deadline: Inst
                 if open > 0 {
                     found.open.push(end);
                     open -= 1;
-                } else if let Some(behind) = above
-                    .iter_mut()
-                    .rev()
-                    .take_while(|(n, _)| in_statement(n.kind()))
-                    .find_map(|(_, behind)| behind.take())
+                } else if depth <= GROUP_DEPTH
+                    && ends_command(
+                        n,
+                        above.iter().rev().map(|(n, _)| *n),
+                        s,
+                        &parsed.inserted,
+                        &mut redirects,
+                    )
+                    && let Some(behind) = above
+                        .iter_mut()
+                        .rev()
+                        .take_while(|(n, _)| in_statement(n.kind()))
+                        .find_map(|(_, behind)| behind.take())
                 {
                     found.early.push((behind, end));
                 }
@@ -877,6 +947,7 @@ fn group_ends(parsed: &Parsed, s: &str, known: &[(usize, usize)], deadline: Inst
             _ => (),
         }
         if cursor.goto_first_child() {
+            depth += usize::from(n.kind() == "compound_statement");
             above.push((n, None));
             continue;
         }
@@ -884,7 +955,8 @@ fn group_ends(parsed: &Parsed, s: &str, known: &[(usize, usize)], deadline: Inst
             if !cursor.goto_parent() {
                 return found;
             }
-            above.pop();
+            let left = above.pop();
+            depth -= usize::from(left.is_some_and(|(n, _)| n.kind() == "compound_statement"));
         }
     }
 }
@@ -1975,11 +2047,13 @@ fn unparsed_fronts(
 /// so mostly its `}`. With a `;` that `parse` added in front of it, that `}`
 /// can end a group around the two instead, and behind a form such as a branch
 /// it is an error. Such a `}` ends a word and stands in the same form as the
-/// `{`: not in an array, a substitution or a branch behind it. Each is counted for one `{`, the last one that is still open, and that
-/// can be one behind those of `starts`. This is asked before a text is parsed
-/// for a group, because the grammar takes long over many that have no end.
-/// Whether the group does end there, only that tree tells. `inserted` is as
-/// for `ends_word`. Nothing is found when the deadline passes.
+/// `{`: not in an array, a substitution or a branch behind it. Each is counted
+/// for one `{`, the last one that is still open, and that can be one behind
+/// those of `starts`. This is asked before a text is parsed for a group,
+/// because the grammar takes long over many that have no end. Whether the
+/// group does end there, only that tree tells. `inserted` is as for
+/// `ends_word`. Nothing is found when more than `GROUP_DEPTH` groups are open
+/// at one of `starts`, or when the deadline passes.
 fn may_end(
     root: Node<'_>,
     s: &str,
@@ -1995,8 +2069,11 @@ fn may_end(
     let mut cursor = root.walk();
     // The nodes from the root down to the one above the node at hand.
     let mut above = Vec::<Node<'_>>::new();
+    // How many groups are open: those of `open`, and those above the node.
+    let mut depth = 0_usize;
+    let mut redirects = HashMap::new();
     loop {
-        if Instant::now() > deadline {
+        if depth > GROUP_DEPTH && starts_group(cursor.node()) || Instant::now() > deadline {
             return HashSet::new();
         }
         let n = cursor.node();
@@ -2012,20 +2089,30 @@ fn may_end(
             // The `{` of groups that start together are one word.
             "word" if starts_group(n) => {
                 let open = open.entry(form()).or_default();
+                let more = count('{').saturating_sub(1);
                 open.push(Some(n.start_byte()));
-                open.extend(std::iter::repeat_n(None, count('{').saturating_sub(1)));
+                open.extend(std::iter::repeat_n(None, more));
+                depth += 1 + more;
                 0
             }
             _ if open.is_empty() => 0,
             // A group with no end in the tree.
             "{" if word.is_some_and(|n| !(n.kind() == "compound_statement" && closed(*n))) => {
                 open.entry(form()).or_default().push(None);
+                depth += 1;
                 0
             }
             // The `}` of groups that end together are one word too.
             "word"
                 if s[n.byte_range()].split_whitespace().all(|part| part == "}")
-                    && ends_word(n, word, s, inserted, word.is_some_and(|n| starts_group(*n))) =>
+                    && ends_word(n, word, s, inserted, word.is_some_and(|n| starts_group(*n)))
+                    && ends_command(
+                        n,
+                        above.iter().rev().copied(),
+                        s,
+                        inserted,
+                        &mut redirects,
+                    ) =>
             {
                 count('}')
             }
@@ -2044,9 +2131,12 @@ fn may_end(
             && let Some(open) = open.get_mut(&form())
         {
             let left = open.len().saturating_sub(ends);
+            depth -= open.len() - left;
             found.extend(open.drain(left..).flatten());
         }
+        let is_group = |n: Node<'_>| n.kind() == "compound_statement" && closed(n);
         if cursor.goto_first_child() {
+            depth += usize::from(is_group(n));
             above.push(n);
             continue;
         }
@@ -2054,7 +2144,7 @@ fn may_end(
             if !cursor.goto_parent() {
                 return found;
             }
-            above.pop();
+            depth -= usize::from(above.pop().is_some_and(is_group));
         }
     }
 }
