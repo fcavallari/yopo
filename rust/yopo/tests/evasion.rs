@@ -6207,6 +6207,49 @@ fn a_listed_installer_piped_to_a_shell_behind_a_negation_reads_inconclusive() {
 }
 
 #[test]
+fn a_listed_installer_behind_a_row_of_negations_reads_inconclusive_after_an_assignment_too() {
+    let ids = |report: &yopo_rs::Report| {
+        let mut ids: Vec<_> = report.findings.iter().map(|f| f.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    };
+    // Accepted on 2026-12-30. Behind a row of `!` this installer reads as it
+    // does behind one: the download is followed to the shell, and the `!`
+    // keeps coverage partial.
+    let installer =
+        "! ! curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.42.0/install.sh | bash";
+    let redirected = format!("{installer} 2>/dev/null");
+    for line in [installer, redirected.as_str()] {
+        let alone = check(line);
+        assert_eq!(alone.code(), 10, "{line:?}: {alone:?}");
+        assert_eq!(alone.risk(), "Inconclusive", "{line:?}: {alone:?}");
+        assert_eq!(ids(&alone), ["download-listed", "partial"], "{line:?}");
+        // On the line after an assignment with a redirect, the grammar joined
+        // the line to the assignment's command: the second `!` was a word of
+        // it, the installer was not seen, and the shell was one fed text that
+        // Yopo had not followed, which read Suspicious. Now the `!` shows,
+        // and the line reads as it does alone: the same code, and not clean.
+        for front in [
+            "x=1 < /dev/null\n",
+            "x=1 y=2 > /dev/null\n",
+            "x=1 < <(ls)\n",
+            "x=$(date) y=$(date) < <(ls)\n",
+        ] {
+            let after = format!("{front}{line}");
+            let report = check(&after);
+            assert_eq!(report.code(), 10, "{after:?}: {report:?}");
+            assert_eq!(report.risk(), "Inconclusive", "{after:?}: {report:?}");
+            assert_eq!(
+                ids(&report),
+                ["download-listed", "partial"],
+                "{after:?}: {report:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn names_of_a_store_reach_the_code_of_a_shell_behind_a_wrapper_and_xargs() {
     let has = |report: &yopo_rs::Report, id: &str| report.findings.iter().any(|f| f.id == id);
     // The finding ids but the one that `sudo` or `doas` adds.
