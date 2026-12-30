@@ -159,7 +159,9 @@ fn sends_each_name(words: &[Word<'_>]) -> bool {
 }
 
 /// The arguments of a `curl` that sends the named file to one address: the
-/// option that names it, the address and flags that take no value.
+/// option that names it, the address and flags that take no value. `-F` is not
+/// one of those options: `curl` ends the name of a file there at a `;` or a
+/// `,`, so a file named `id_rsa;.pub` would send the private key.
 fn uploads_the_name(mut words: &[Word<'_>]) -> bool {
     const FLAGS: [&str; 14] = [
         "-s",
@@ -182,16 +184,6 @@ fn uploads_the_name(mut words: &[Word<'_>]) -> bool {
         words = match after {
             [value, after @ ..]
                 if word.is_one_of(&["-T", "--upload-file"]) && value.text == "{}" =>
-            {
-                uploads += 1;
-                after
-            }
-            [value, after @ ..]
-                if word.is("-F")
-                    && value
-                        .text
-                        .strip_suffix("=@{}")
-                        .is_some_and(|field| made_of(field, "_")) =>
             {
                 uploads += 1;
                 after

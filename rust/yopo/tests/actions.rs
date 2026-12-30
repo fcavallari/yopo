@@ -1,6 +1,24 @@
 use yopo_rs::check_installer as check;
 
 #[test]
+fn a_command_that_names_a_browser_or_wallet_file_is_listed() {
+    // Also where the name is only looked for or left out, and a name that the
+    // file system opens whatever its case.
+    for input in [
+        "find ~ -name wallet.dat",
+        "find ~ -name Cookies",
+        "zip -r a.zip src -x wallet.dat",
+        "cat KEY4.DB",
+    ] {
+        let listed = check(input)
+            .actions()
+            .iter()
+            .any(|action| action.row()["heading"] == "Sensitive data");
+        assert!(listed, "{input}");
+    }
+}
+
+#[test]
 fn distinguishes_shell_execution_and_saving() {
     let save = check("curl -o setup.sh https://pkg.invalid/setup.sh\nsh setup.sh");
     assert_eq!(save.actions()[0].row()["heading"], "Save download");
@@ -115,6 +133,34 @@ fn guard_comes_only_from_the_condition() {
     assert_ne!(yes.actions()[0].key(), no.actions()[0].key());
     let unrelated = check("if true; then echo arm64; curl https://pkg.invalid/a; fi");
     assert!(!unrelated.actions()[0].row().to_string().contains("ARM64"));
+}
+
+#[test]
+fn quoted_shell_code_adds_no_row_to_the_installer_preview() {
+    // The preview lists commands as they are read, and this code is read after
+    // the rest, so its rows would stand behind those of later lines.
+    let code = "curl -o '/tmp/x' https://pkg.invalid/x";
+    for input in [
+        format!("bash -c \"{code}\"\nsh /tmp/x"),
+        format!("bash -c \"sh -c \\\"{code}\\\"\"\nsh /tmp/x"),
+        format!("find . -exec sh -c \"{code}\" \\;\nsh /tmp/x"),
+    ] {
+        let report = check(&input);
+        let lines: Vec<_> = report
+            .actions()
+            .iter()
+            .map(|action| action.row()["line"].as_u64())
+            .collect();
+        assert_eq!(lines, [Some(2)], "{input}");
+        assert!(report.actions_partial(), "{input}");
+        assert!(
+            report.findings.iter().any(|f| f.id == "download-unlisted"),
+            "{input}"
+        );
+    }
+    // Code in single quotes is read where it stands, and is listed.
+    let plain = check("bash -c 'curl -o /tmp/x https://pkg.invalid/x'\nsh /tmp/x");
+    assert_eq!(plain.actions().len(), 2);
 }
 
 #[test]

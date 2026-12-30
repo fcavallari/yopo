@@ -348,10 +348,12 @@ pub(crate) fn analyze_local(input: &str, input_kind: Input) -> Report {
         handed_names: None,
         public_keys_only: matches!(input_kind, Input::Shell)
             && public_keys::sends_only_public_keys(input),
+        globs_left: rules::GLOBBED_NAMES,
         fed_store: false,
         own_shell: true,
         unread: false,
         runs: VecDeque::new(),
+        quoted: VecDeque::new(),
         stretches: VecDeque::new(),
         before: StagesBefore::new(),
     };
@@ -362,7 +364,14 @@ pub(crate) fn analyze_local(input: &str, input_kind: Input) -> Report {
         scan.layer(input, 0, None);
     }
     scan.runs_of_find();
-    scan.stretches_apart();
+    // After the text, so that it takes no time or room that the text needs.
+    scan.read_quoted_code();
+    // Last, for the same reason. A stretch can hold quoted code and quoted
+    // code a stretch, each nested deeper than what holds it, so this ends.
+    while !scan.stretches.is_empty() {
+        scan.stretches_apart();
+        scan.read_quoted_code();
+    }
     scan.report
         .findings
         .sort_by_key(|f| std::cmp::Reverse((f.level, f.id != "partial")));
@@ -399,6 +408,8 @@ struct Scan {
     /// `ssh`, which the names of the folder they stand in do not make one of a
     /// store.
     public_keys_only: bool,
+    /// How many more names may be made of the globs of files to upload.
+    globs_left: usize,
     /// Whether the standard input of the layer being read is what a store
     /// holds: the layer is the code of a shell, or a command that `find`
     /// runs, and a stage before that shell or that `find` prints a store. A
@@ -415,10 +426,13 @@ struct Scan {
     /// The commands that `find` runs, to read once the text around them is
     /// read. They then take no layer, size or time from it.
     runs: VecDeque<FindRun>,
+    /// The code of shells that holds quotes, backslashes or expansions, to
+    /// read once the text is read, the commands of `find` included.
+    quoted: VecDeque<QuotedCode>,
     /// The commands after an assignment and its redirect behind `!`, to read
-    /// as lines of their own once the text and what `find` runs are read, for
-    /// the same reason: a text that needs nearly all of a scan's time reads
-    /// as it does without them.
+    /// as lines of their own once the text, what `find` runs and the quoted
+    /// code are read, for the same reason: a text that needs nearly all of a
+    /// scan's time reads as it does without them.
     stretches: VecDeque<Stretch>,
     /// The stage in front of each stage of a pipeline with comment lines
     /// between its stages, for the text being read. Emptied for each text
@@ -442,6 +456,20 @@ struct FindRun {
     names: Option<String>,
     /// Whether the `find` is fed what a store holds, which the command that
     /// it runs then reads.
+    fed: bool,
+}
+
+/// The code that a shell is given in a word that holds quotes, backslashes or
+/// what the outer shell expands, as the shell passes it on, with the line, the
+/// position and the depth of that shell.
+struct QuotedCode {
+    code: String,
+    line: usize,
+    position: report::Position,
+    depth: usize,
+    /// As `Scan::handed_names` is while this code is read.
+    names: Option<String>,
+    /// Whether the shell is fed what a store holds, which its code then reads.
     fed: bool,
 }
 
@@ -2033,6 +2061,29 @@ fn parse(s: &str, deadline: Instant) -> Option<Parsed> {
         parsed.unnegated.dedup();
     }
     Some(parsed)
+}
+
+/// Whether the word `word`, which a shell is given as its code and `literal`
+/// does not read, holds that code as text. What a `$'…'` or `$"…"` part stands
+/// for is not what its quotes enclose. A word that is one expansion or
+/// substitution holds no code: the outer shell puts it there, and what that
+/// runs is read where it stands.
+fn written_code(word: Node<'_>) -> bool {
+    let spelled = |part: Node<'_>| matches!(part.kind(), "ansi_c_string" | "translated_string");
+    let expansion = |part: Node<'_>| {
+        matches!(
+            part.kind(),
+            "simple_expansion" | "expansion" | "command_substitution"
+        )
+    };
+    let quoted_alone = word.kind() == "string"
+        && word.named_child_count() == 1
+        && word.named_child(0).is_some_and(|part| {
+            expansion(part)
+                && part.start_byte() == word.start_byte() + 1
+                && part.end_byte() + 1 == word.end_byte()
+        });
+    !quoted_alone && !expansion(word) && !spelled(word) && !children(word).any(spelled)
 }
 
 fn literal(s: &str) -> Option<&str> {
@@ -4108,7 +4159,15 @@ fn here_texts(n: Node<'_>, s: &str) -> Vec<Here> {
         {
             return Here::Written(text);
         }
-        let quotes = (word.start_byte() + 1, word.end_byte().saturating_sub(1));
+        // Behind some commands the grammar gives a string whose closing quote
+        // is missing, and not an error. That string runs to its end.
+        let closing = word
+            .child(word.child_count().saturating_sub(1))
+            .filter(|quote| quote.kind() == "\"" && !quote.is_missing());
+        let quotes = (
+            word.start_byte() + 1,
+            closing.map_or(word.end_byte(), |quote| quote.start_byte()),
+        );
         Some(word)
             .filter(|word| word.kind() == "string" && quotes.0 <= quotes.1)
             .and_then(|word| expanded(word, quotes, s))
@@ -6011,15 +6070,19 @@ impl Scan {
         let findings = self.report.findings.len();
         let indicators = self.report.evidence.indicators.len();
         let runs = self.runs.len();
+        let quoted = self.quoted.len();
         let stretches = self.stretches.len();
         read(self);
         self.report.evidence.position = parent;
         self.report.unshown(findings, indicators);
         // A command that a `find` in this text runs is read later, and it is
-        // reported at the place of the text too. So is a stretch of the text
-        // that was put aside.
+        // reported at the place of the text too, as quoted code in it is. So
+        // is a stretch of the text that was put aside.
         for run in self.runs.iter_mut().skip(runs) {
             run.position = parent;
+        }
+        for code in self.quoted.iter_mut().skip(quoted) {
+            code.position = parent;
         }
         for stretch in self.stretches.iter_mut().skip(stretches) {
             stretch.position = parent;
@@ -6096,6 +6159,8 @@ impl Scan {
         // Where the last stretch ends that was read as a line of its own for
         // the command after an assignment and its redirect.
         let mut apart_until = 0;
+        // Without a variable, no command reads a file that a loop names.
+        let variables = s.contains('$');
         let mut stack = vec![(root, 0)];
         while let Some((n, d)) = stack.pop() {
             self.report.evidence.position.row = n.start_position().row + 1;
@@ -6113,6 +6178,11 @@ impl Scan {
             if d > 96 {
                 self.unread(at);
                 continue;
+            }
+            // The walk meets a loop before the commands in its body, which
+            // can read the files that the loop names.
+            if variables && matches!(n.kind(), "for_statement" | "while_statement") {
+                layer.feeds.enter_loop(n, s, self.deadline);
             }
             match n.kind() {
                 "command" => {
@@ -6367,23 +6437,35 @@ impl Scan {
             handed_names: self.handed_names.clone(),
             // A text with more than one line is more than that upload.
             public_keys_only: false,
+            globs_left: self.globs_left,
             fed_store: self.fed_store,
             own_shell: self.own_shell,
             unread: false,
             runs: VecDeque::new(),
+            quoted: VecDeque::new(),
             stretches: VecDeque::new(),
             before: StagesBefore::new(),
         };
         apart.layer(line, depth + 1, Some(at));
         apart.runs_of_find();
         if apart.report.findings.iter().all(|f| f.id == "partial") {
+            // The line is not read again, so what it took is spent. Where it
+            // is read again below, that reading spends it.
+            self.globs_left = apart.globs_left;
             if apart.unread {
                 self.unread(at);
             }
-            // A stretch that the line holds is read later, for the scan
+            // Its quoted code was not read here, and is read with the rest.
+            let position = self.report.evidence.position;
+            self.quoted.extend(
+                apart
+                    .quoted
+                    .into_iter()
+                    .map(|code| QuotedCode { position, ..code }),
+            );
+            // A stretch that the line holds is read later too, for the scan
             // itself, and is reported at the place of the line, which adds
             // no layer.
-            let position = self.report.evidence.position;
             self.stretches
                 .extend(apart.stretches.into_iter().map(|stretch| Stretch {
                     position,
@@ -7218,8 +7300,38 @@ impl Scan {
                         _ => {
                             // What `cat`, `echo` or `printf` prints into the
                             // word is the code.
-                            for code in printed(code).iter().flat_map(|code| &code.texts) {
+                            let from_substitution = printed(code);
+                            for code in from_substitution.iter().flat_map(|code| &code.texts) {
                                 self.derived(line, "Text passed to the shell", code, depth, true);
+                            }
+                            // Any other word holds the code among its quotes,
+                            // backslashes and expansions. It is put aside as
+                            // the shell passes it on, with what the outer
+                            // shell would expand as written.
+                            if from_substitution.is_none()
+                                && let Some(&word) = raw.get(code)
+                                // A word that `env -S` split off a string has
+                                // no node of its own.
+                                && nodes
+                                    .get(code)
+                                    .filter(|node| text(**node) == word)
+                                    .is_none_or(|node| written_code(*node))
+                            {
+                                let named = xargs
+                                    .then(|| self.names_for_code(n, s, line, &mut layer.feeds))
+                                    .flatten();
+                                let unquoted = rules::path_text(word);
+                                self.quoted.push_back(QuotedCode {
+                                    code: match v {
+                                        "fish" => fish_code(&unquoted),
+                                        _ => unquoted,
+                                    },
+                                    line,
+                                    position: self.report.evidence.position,
+                                    depth,
+                                    names: named.or_else(|| self.handed_names.clone()),
+                                    fed: fed_store,
+                                });
                             }
                             self.report.partial(line);
                         }
@@ -7557,6 +7669,28 @@ impl Scan {
         let seen = std::mem::take(&mut self.report.observations);
         self.nested(line, kind, text, depth);
         self.report.observations = seen;
+    }
+
+    /// Read the code that was put aside for its quotes, backslashes or
+    /// expansions. A `find` in it adds commands, which are read before the
+    /// next of these, and code in it is added to these. Each is nested deeper
+    /// than the text that holds it, so this ends. The installer preview lists
+    /// commands as they are read, so it does not list these, which would
+    /// stand behind those of later lines.
+    fn read_quoted_code(&mut self) {
+        let listed = std::mem::take(&mut self.report.observations);
+        while let Some(quoted) = self.quoted.pop_front() {
+            let position = std::mem::replace(&mut self.report.evidence.position, quoted.position);
+            let names = std::mem::replace(&mut self.handed_names, quoted.names);
+            let fed = std::mem::replace(&mut self.fed_store, quoted.fed);
+            let kind = "Text passed to the shell";
+            self.derived(quoted.line, kind, &quoted.code, quoted.depth, true);
+            self.fed_store = fed;
+            self.handed_names = names;
+            self.report.evidence.position = position;
+            self.runs_of_find();
+        }
+        self.report.observations = listed;
     }
 
     /// Whether the standard input of the command `n` is what a store holds:
